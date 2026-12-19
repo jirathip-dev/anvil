@@ -13,11 +13,7 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/git/{*rest}", any(git_smart_http))
 }
 
-async fn git_smart_http(
-    State(st): State<AppState>,
-    Path(rest): Path<String>,
-    req: Request<Body>,
-) -> Response {
+async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, req: Request<Body>) -> Response {
     if rest.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
@@ -55,7 +51,7 @@ async fn git_smart_http(
     };
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body_bytes).await;
+        drop(stdin.write_all(&body_bytes).await);
     }
 
     let output = match child.wait_with_output().await {
@@ -78,8 +74,8 @@ async fn git_smart_http(
             .into_response();
     };
 
-    let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
-    let resp_body = raw[hdr_end + sep_len..].to_vec();
+    let hdr_text = String::from_utf8_lossy(raw.get(..hdr_end).unwrap_or_default());
+    let resp_body = raw.get(hdr_end + sep_len..).unwrap_or_default().to_vec();
 
     let mut status = StatusCode::OK;
     let mut builder = Response::builder();
@@ -99,10 +95,7 @@ async fn git_smart_http(
             }
             continue;
         }
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(key.as_bytes()),
-            HeaderValue::from_str(val),
-        ) {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(key.as_bytes()), HeaderValue::from_str(val)) {
             builder = builder.header(hn, hv);
         }
     }

@@ -1,8 +1,7 @@
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, RepoInfo,
-    WebhookSub,
+    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
 };
 use crate::webhook;
 use anyhow::{anyhow, bail, Result};
@@ -33,17 +32,14 @@ impl AnvilService {
     }
 
     fn with_store<R>(&self, f: impl FnOnce(&mut AnvilStore) -> Result<R>) -> Result<R> {
-        let mut guard = self
-            .store
-            .lock()
-            .map_err(|_| anyhow!("anvil store lock poisoned"))?;
+        let mut guard = self.store.lock().map_err(|_| anyhow!("anvil store lock poisoned"))?;
         f(&mut guard)
     }
 
-    fn emit(&self, repo: &str, kind: &str, actor: &str, data: Value) {
+    fn emit(&self, repo: &str, kind: &str, actor: &str, data: &Value) {
         let subs = self
             .with_store(|s| {
-                let _ = s.log_event(repo, kind, actor, data.clone())?;
+                let _ = s.log_event(repo, kind, actor, data)?;
                 s.matching_webhooks(repo, kind)
             })
             .unwrap_or_default();
@@ -59,7 +55,7 @@ impl AnvilService {
         })
         .to_string();
         for (url, secret) in subs {
-            webhook::deliver_async(url, secret, kind.to_string(), payload.clone());
+            webhook::deliver_async(url, &secret, kind.to_string(), payload.clone());
         }
     }
 
@@ -68,7 +64,12 @@ impl AnvilService {
         self.with_store(|s| {
             let mut out = Vec::with_capacity(bare.len());
             for b in bare {
-                let git::BareRepo { name, path, default_branch, branches } = b;
+                let git::BareRepo {
+                    name,
+                    path,
+                    default_branch,
+                    branches,
+                } = b;
                 let (open_issues, open_prs) = s.repo_counts(&name)?;
                 out.push(RepoInfo {
                     name,
@@ -85,7 +86,12 @@ impl AnvilService {
 
     pub fn create_repo(&self, name: &str, default_branch: &str, actor: &str) -> Result<RepoInfo> {
         let path = git::init_bare_repo(&self.forge_dir, name, default_branch)?;
-        self.emit(name, "repo.created", actor, json!({ "default_branch": default_branch }));
+        self.emit(
+            name,
+            "repo.created",
+            actor,
+            &json!({ "default_branch": default_branch }),
+        );
         Ok(RepoInfo {
             name: name.to_string(),
             path: path.display().to_string(),
@@ -110,26 +116,19 @@ impl AnvilService {
         self.with_store(|s| s.get_issue(repo, number))
     }
 
-    pub fn create_issue(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        labels: &[String],
-        actor: &str,
-    ) -> Result<Issue> {
+    pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String], actor: &str) -> Result<Issue> {
         git::validate_repo_name(repo)?;
         let issue = self.with_store(|s| s.create_issue(repo, title, body, labels))?;
         self.emit(
             repo,
             "issue.opened",
             actor,
-            json!({ "number": issue.number, "title": issue.title }),
+            &json!({ "number": issue.number, "title": issue.title }),
         );
         Ok(issue)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn update_issue(
         &self,
         repo: &str,
@@ -146,7 +145,7 @@ impl AnvilService {
             repo,
             "issue.updated",
             actor,
-            json!({ "number": issue.number, "state": issue.state }),
+            &json!({ "number": issue.number, "state": issue.state }),
         );
         Ok(issue)
     }
@@ -156,20 +155,14 @@ impl AnvilService {
         self.with_store(|s| s.list_comments(repo, number))
     }
 
-    pub fn add_comment(
-        &self,
-        repo: &str,
-        number: u64,
-        author: &str,
-        body: &str,
-    ) -> Result<IssueComment> {
+    pub fn add_comment(&self, repo: &str, number: u64, author: &str, body: &str) -> Result<IssueComment> {
         git::validate_repo_name(repo)?;
         let comment = self.with_store(|s| s.add_comment(repo, number, author, body))?;
         self.emit(
             repo,
             "issue.commented",
             author,
-            json!({ "number": number, "comment_id": comment.id }),
+            &json!({ "number": number, "comment_id": comment.id }),
         );
         Ok(comment)
     }
@@ -184,7 +177,7 @@ impl AnvilService {
         self.with_store(|s| s.get_pr(repo, number))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn create_pr(
         &self,
         repo: &str,
@@ -197,14 +190,12 @@ impl AnvilService {
     ) -> Result<PullRequest> {
         git::validate_repo_name(repo)?;
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
-        let pr = self.with_store(|s| {
-            s.create_pr(repo, issue, head_branch, base_branch, title, body, &head_sha)
-        })?;
+        let pr = self.with_store(|s| s.create_pr(repo, issue, head_branch, base_branch, title, body, &head_sha))?;
         self.emit(
             repo,
             "pr.opened",
             actor,
-            json!({ "number": pr.number, "head": head_branch, "base": base_branch, "sha": head_sha }),
+            &json!({ "number": pr.number, "head": head_branch, "base": base_branch, "sha": head_sha }),
         );
         Ok(pr)
     }
@@ -214,29 +205,25 @@ impl AnvilService {
         git::pr_diff(&self.forge_dir, repo, &pr.base_branch, &pr.head_branch)
     }
 
-    pub fn merge_pr(
-        &self,
-        repo: &str,
-        number: u64,
-        allow_main: bool,
-        actor: &str,
-    ) -> Result<PullRequest> {
+    pub fn merge_pr(&self, repo: &str, number: u64, allow_main: bool, actor: &str) -> Result<PullRequest> {
         let pr = self.get_pr(repo, number)?;
         if pr.state != "open" {
             bail!("PR {repo} #{number} is not open (state={})", pr.state);
         }
         if !allow_main && matches!(pr.base_branch.as_str(), "main" | "master") {
-            bail!("refusing to merge PR #{number} directly into `{}` without allow_main", pr.base_branch);
+            bail!(
+                "refusing to merge PR #{number} directly into `{}` without allow_main",
+                pr.base_branch
+            );
         }
         let msg = format!("Merge PR #{}: {}", pr.number, pr.title);
-        let merge_sha =
-            git::merge_branch(&self.forge_dir, repo, &pr.head_branch, &pr.base_branch, &msg)?;
+        let merge_sha = git::merge_branch(&self.forge_dir, repo, &pr.head_branch, &pr.base_branch, &msg)?;
         let updated = self.with_store(|s| s.mark_pr_merged(repo, number, &merge_sha))?;
         self.emit(
             repo,
             "pr.merged",
             actor,
-            json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
+            &json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
         );
         Ok(updated)
     }
@@ -261,7 +248,7 @@ impl AnvilService {
             repo,
             "check.updated",
             actor,
-            json!({ "sha": sha, "name": name, "state": run.state }),
+            &json!({ "sha": sha, "name": name, "state": run.state }),
         );
         Ok(run)
     }
@@ -279,7 +266,7 @@ impl AnvilService {
             repo,
             "repo.mirrored",
             actor,
-            json!({ "remote": remote_url, "branch": branch, "sha": sha }),
+            &json!({ "remote": remote_url, "branch": branch, "sha": sha }),
         );
         Ok(sha)
     }
@@ -288,13 +275,7 @@ impl AnvilService {
         self.with_store(|s| s.recent_events(repo, limit))
     }
 
-    pub fn add_webhook(
-        &self,
-        url: &str,
-        repo: Option<&str>,
-        events: &[String],
-        secret: &str,
-    ) -> Result<WebhookSub> {
+    pub fn add_webhook(&self, url: &str, repo: Option<&str>, events: &[String], secret: &str) -> Result<WebhookSub> {
         self.with_store(|s| s.add_webhook(url, repo, events, secret))
     }
 

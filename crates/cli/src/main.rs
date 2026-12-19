@@ -1,11 +1,20 @@
-use anyhow::Result;
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI binary prints user-facing output to stdout/stderr"
+)]
+
 use anvil_core::{default_db_path, default_forge_dir, AnvilService};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "anvil", about = "Headless local git forge with Git Smart HTTP, REST/SSE, webhooks, and MCP")]
+#[command(
+    name = "anvil",
+    about = "Headless local git forge with Git Smart HTTP, REST/SSE, webhooks, and MCP"
+)]
 struct Cli {
     #[arg(long, global = true)]
     forge_dir: Option<PathBuf>,
@@ -172,10 +181,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            ReposCmd::Create {
-                name,
-                default_branch,
-            } => {
+            ReposCmd::Create { name, default_branch } => {
                 let r = svc.create_repo(&name, &default_branch, "cli")?;
                 print_json(&r)?;
             }
@@ -275,7 +281,7 @@ async fn main() -> Result<()> {
             anvil_server::serve(svc, &bind).await?;
         }
         Cmd::Mcp => {
-            anvil_server::mcp::serve_stdio(svc)?;
+            anvil_server::mcp::serve_stdio(&svc)?;
         }
     }
     Ok(())

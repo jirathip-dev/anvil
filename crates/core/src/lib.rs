@@ -6,18 +6,18 @@ pub mod webhook;
 
 pub use service::AnvilService;
 
+#[must_use]
 pub fn default_forge_dir() -> std::path::PathBuf {
     home_dir().join("forge")
 }
 
+#[must_use]
 pub fn default_db_path() -> std::path::PathBuf {
     home_dir().join(".local/state/anvil/anvil.db")
 }
 
 fn home_dir() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+    std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from)
 }
 
 #[cfg(test)]
@@ -30,10 +30,7 @@ mod tests {
     fn hmac_sha256_matches_rfc_vector() {
         // RFC 4231 test case 2: key = "Jefe", data = "what do ya want for nothing?"
         let mac = webhook::hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            mac,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
+        assert_eq!(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     }
 
     #[test]
@@ -42,8 +39,7 @@ mod tests {
             "anvil-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .map_or(0, |d| d.as_nanos())
         ));
         let forge_dir = base.join("forge");
         let work = base.join("work");
@@ -52,10 +48,10 @@ mod tests {
         assert_eq!(repo.name, "demo");
 
         // Seed staging + feature branch in bare repo
-        let bare = forge_dir.join("demo.git");
+        let bare_repo = forge_dir.join("demo.git");
         let run = |args: &[&str], dir: &std::path::Path| -> Result<()> {
             let st = Command::new("git").current_dir(dir).args(args).status()?;
-            anyhow::ensure!(st.success(), "git {:?} failed", args);
+            anyhow::ensure!(st.success(), "git {args:?} failed");
             Ok(())
         };
         std::fs::create_dir_all(&work)?;
@@ -65,7 +61,7 @@ mod tests {
         std::fs::write(work.join("a.txt"), "hello\n")?;
         run(&["add", "."], &work)?;
         run(&["commit", "-m", "init"], &work)?;
-        run(&["remote", "add", "origin", &bare.to_string_lossy()], &work)?;
+        run(&["remote", "add", "origin", &bare_repo.to_string_lossy()], &work)?;
         run(&["push", "-u", "origin", "staging"], &work)?;
         run(&["checkout", "-b", "feat/1"], &work)?;
         std::fs::write(work.join("b.txt"), "world\n")?;
@@ -84,7 +80,7 @@ mod tests {
         assert_eq!(merged.state, "merged");
         assert!(merged.merge_sha.is_some());
 
-        let _ = std::fs::remove_dir_all(&base);
+        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 }

@@ -1,9 +1,11 @@
+#![allow(clippy::print_stderr, reason = "daemon prints listening address to stderr")]
+
 pub mod api;
 pub mod git_http;
 pub mod mcp;
 
-use anyhow::Result;
 use anvil_core::AnvilService;
+use anyhow::Result;
 use api::AppState;
 use axum::Router;
 use std::net::SocketAddr;
@@ -31,7 +33,7 @@ pub async fn serve(service: Arc<AnvilService>, bind: &str) -> Result<()> {
     eprintln!("anvil listening on http://{addr}");
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            drop(tokio::signal::ctrl_c().await);
         })
         .await?;
     Ok(())
@@ -90,7 +92,9 @@ mod tests {
         assert_eq!(authed.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(authed.into_body(), 1024 * 64).await?;
         let body: Value = serde_json::from_slice(&bytes)?;
-        let tools = body["result"]["tools"]
+        let tools = body
+            .pointer("/result/tools")
+            .unwrap_or(&Value::Null)
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("expected tools array"))?;
         assert_eq!(tools.len(), 14);

@@ -6,7 +6,7 @@ pub fn validate_repo_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 100 {
         bail!("invalid repo name `{name}`");
     }
-    if name.starts_with(".") || name.contains("..") {
+    if name.starts_with('.') || name.contains("..") {
         bail!("invalid repo name `{name}`");
     }
     if !name
@@ -70,8 +70,7 @@ pub fn list_bare_repos(forge_dir: &Path) -> Result<Vec<BareRepo>> {
             &["--git-dir", &path.to_string_lossy(), "symbolic-ref", "--short", "HEAD"],
             None,
         )
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "main".into());
+        .map_or_else(|_| "main".into(), |s| s.trim().to_string());
         let branches = run_git(
             &[
                 "--git-dir",
@@ -82,15 +81,19 @@ pub fn list_bare_repos(forge_dir: &Path) -> Result<Vec<BareRepo>> {
             ],
             None,
         )
-        .map(|s| {
+        .map_or_default(|s| {
             s.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .map(ToString::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
-        out.push(BareRepo { name: name.to_string(), path, default_branch, branches });
+        });
+        out.push(BareRepo {
+            name: name.to_string(),
+            path,
+            default_branch,
+            branches,
+        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -107,12 +110,9 @@ pub fn init_bare_repo(forge_dir: &Path, name: &str, default_branch: &str) -> Res
     } else {
         default_branch
     };
-    let _ = run_git(
-        &["init", "--bare", "-b", branch, &path.to_string_lossy()],
-        None,
-    )?;
+    let _ = run_git(&["init", "--bare", "-b", branch, &path.to_string_lossy()], None)?;
     // Enable git-http-backend receive-pack for tailnet pushes
-    let _ = run_git(
+    drop(run_git(
         &[
             "--git-dir",
             &path.to_string_lossy(),
@@ -121,7 +121,7 @@ pub fn init_bare_repo(forge_dir: &Path, name: &str, default_branch: &str) -> Res
             "true",
         ],
         None,
-    );
+    ));
     Ok(path)
 }
 
@@ -133,9 +133,9 @@ pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<Str
 }
 
 pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<String> {
-    let bare = bare_path(forge_dir, repo)?;
+    let repo_dir = bare_path(forge_dir, repo)?;
     let range = format!("refs/heads/{base}...refs/heads/{head}");
-    run_git(&["--git-dir", &bare.to_string_lossy(), "diff", &range], None)
+    run_git(&["--git-dir", &repo_dir.to_string_lossy(), "diff", &range], None)
 }
 
 /// Merge `head_branch` into `base_branch` in an isolated temporary clone and push back to bare repo.
@@ -154,11 +154,10 @@ pub fn merge_branch(
         "anvil-merge-{repo}-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_nanos())
     ));
     let cleanup = || {
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(std::fs::remove_dir_all(&tmp));
     };
     let res = (|| -> Result<String> {
         let bare_s = bare.to_string_lossy().to_string();
@@ -215,13 +214,7 @@ pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<Str
     Ok(hits)
 }
 
-pub fn mirror_push(
-    forge_dir: &Path,
-    repo: &str,
-    remote_url: &str,
-    branch: &str,
-    leak_check: bool,
-) -> Result<String> {
+pub fn mirror_push(forge_dir: &Path, repo: &str, remote_url: &str, branch: &str, leak_check: bool) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;
     if !bare.exists() {
         return Err(anyhow!("bare repo `{repo}` does not exist"));
@@ -229,10 +222,16 @@ pub fn mirror_push(
     if leak_check {
         let hits = check_leaks(forge_dir, repo, branch)?;
         if !hits.is_empty() {
-            bail!("mirror push refused — potential secret leak detected: {}", hits.join("; "));
+            bail!(
+                "mirror push refused — potential secret leak detected: {}",
+                hits.join("; ")
+            );
         }
     }
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let _ = run_git(&["--git-dir", &bare.to_string_lossy(), "push", remote_url, &refspec], None)?;
+    let _ = run_git(
+        &["--git-dir", &bare.to_string_lossy(), "push", remote_url, &refspec],
+        None,
+    )?;
     branch_head_sha(forge_dir, repo, branch)
 }

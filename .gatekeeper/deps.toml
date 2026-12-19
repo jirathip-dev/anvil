@@ -1,0 +1,13 @@
+growth = 10
+
+[cargo]
+anyhow = "required workspace dependency (anyhow)"
+axum = "required workspace dependency (axum)"
+clap = "required workspace dependency (clap)"
+rusqlite = "required workspace dependency (rusqlite)"
+serde = "required workspace dependency (serde)"
+serde_json = "required workspace dependency (serde_json)"
+sha2 = "required workspace dependency (sha2)"
+tokio = "required workspace dependency (tokio)"
+tokio-stream = "required workspace dependency (tokio-stream)"
+tower = "required workspace dependency (tower)"

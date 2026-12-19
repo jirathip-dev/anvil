@@ -1,6 +1,4 @@
-use crate::model::{
-    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub,
-};
+use crate::model::{AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub};
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -18,8 +16,7 @@ impl AnvilStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening anvil db {}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| format!("opening anvil db {}", path.display()))?;
         Self::init(conn)
     }
 
@@ -114,16 +111,16 @@ impl AnvilStore {
         Ok(Self { conn })
     }
 
+    #[must_use]
     pub fn now_ts() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
     }
 
-    pub fn log_event(&self, repo: &str, kind: &str, actor: &str, data: Value) -> Result<i64> {
+    pub fn log_event(&self, repo: &str, kind: &str, actor: &str, data: &Value) -> Result<i64> {
         let ts = Self::now_ts();
-        let raw = serde_json::to_string(&data)?;
+        let raw = serde_json::to_string(data)?;
         self.conn.execute(
             "INSERT INTO events (ts, repo, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![ts, repo, kind, actor, raw],
@@ -143,9 +140,9 @@ impl AnvilStore {
                 out.push(row?);
             }
         } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, ts, repo, kind, actor, data FROM events ORDER BY seq DESC LIMIT ?1",
-            )?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT seq, ts, repo, kind, actor, data FROM events ORDER BY seq DESC LIMIT ?1")?;
             let rows = stmt.query_map(params![lim], row_to_event)?;
             for row in rows {
                 out.push(row?);
@@ -214,13 +211,7 @@ impl AnvilStore {
             .ok_or_else(|| anyhow!("issue {repo} #{number} not found"))
     }
 
-    pub fn create_issue(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        labels: &[String],
-    ) -> Result<Issue> {
+    pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
         let number = self.next_number(repo)?;
         let now = Self::now_ts();
         let labels_json = serde_json::to_string(labels)?;
@@ -294,13 +285,7 @@ impl AnvilStore {
         Ok(out)
     }
 
-    pub fn add_comment(
-        &self,
-        repo: &str,
-        number: u64,
-        author: &str,
-        body: &str,
-    ) -> Result<IssueComment> {
+    pub fn add_comment(&self, repo: &str, number: u64, author: &str, body: &str) -> Result<IssueComment> {
         let now = Self::now_ts();
         self.conn.execute(
             "INSERT INTO issue_comments (repo, number, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -346,7 +331,10 @@ impl AnvilStore {
             .ok_or_else(|| anyhow!("PR {repo} #{number} not found"))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PR insert takes all normalized metadata columns directly"
+    )]
     pub fn create_pr(
         &self,
         repo: &str,
@@ -408,14 +396,7 @@ impl AnvilStore {
         Ok(out)
     }
 
-    pub fn set_check(
-        &self,
-        repo: &str,
-        sha: &str,
-        name: &str,
-        state: &str,
-        summary: &str,
-    ) -> Result<CheckRun> {
+    pub fn set_check(&self, repo: &str, sha: &str, name: &str, state: &str, summary: &str) -> Result<CheckRun> {
         let now = Self::now_ts();
         self.conn.execute(
             "INSERT INTO checks (repo, sha, name, state, summary, updated_at)
@@ -433,13 +414,7 @@ impl AnvilStore {
         })
     }
 
-    pub fn add_webhook(
-        &self,
-        url: &str,
-        repo: Option<&str>,
-        events: &[String],
-        secret: &str,
-    ) -> Result<WebhookSub> {
+    pub fn add_webhook(&self, url: &str, repo: Option<&str>, events: &[String], secret: &str) -> Result<WebhookSub> {
         let evs = serde_json::to_string(events)?;
         self.conn.execute(
             "INSERT INTO webhooks (url, repo, events, secret, active) VALUES (?1, ?2, ?3, ?4, 1)",
@@ -478,9 +453,9 @@ impl AnvilStore {
     }
 
     pub fn matching_webhooks(&self, repo: &str, event: &str) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT url, secret, repo, events FROM webhooks WHERE active = 1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url, secret, repo, events FROM webhooks WHERE active = 1")?;
         let rows = stmt.query_map([], |r| {
             let url: String = r.get(0)?;
             let secret: String = r.get(1)?;
@@ -505,9 +480,7 @@ impl AnvilStore {
     }
 
     pub fn remove_webhook(&self, id: i64) -> Result<bool> {
-        let n = self
-            .conn
-            .execute("DELETE FROM webhooks WHERE id = ?1", params![id])?;
+        let n = self.conn.execute("DELETE FROM webhooks WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
 
@@ -573,17 +546,15 @@ impl AnvilStore {
     /// Clean one-shot import of issues, comments, and PRs from a Drover v1 SQLite `state.db`.
     /// Maps old `drover` fleet -> `drover-archive` and normalizes states to lowercase.
     pub fn import_from_drover_v1(&mut self, v1_db: &Path) -> Result<ImportSummary> {
-        let src = Connection::open(v1_db)
-            .with_context(|| format!("opening v1 state db {}", v1_db.display()))?;
+        let src = Connection::open(v1_db).with_context(|| format!("opening v1 state db {}", v1_db.display()))?;
         let tx = self.conn.transaction()?;
         let mut issues_n = 0usize;
         let mut comments_n = 0usize;
         let mut prs_n = 0usize;
 
         {
-            let mut stmt = src.prepare(
-                "SELECT fleet, number, title, body, state, labels, created, updated, closed FROM issues",
-            )?;
+            let mut stmt =
+                src.prepare("SELECT fleet, number, title, body, state, labels, created, updated, closed FROM issues")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -620,9 +591,7 @@ impl AnvilStore {
         }
 
         {
-            let mut stmt = src.prepare(
-                "SELECT id, fleet, number, author, body, at FROM issue_comments",
-            )?;
+            let mut stmt = src.prepare("SELECT id, fleet, number, author, body, at FROM issue_comments")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,

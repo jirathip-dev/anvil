@@ -9,3 +9,12 @@ platform = "macos"
 [scope]
 graphs = ["cargo"]
 ignore = ["docs/**", "**/*.md"]
+
+[off]
+"core/actionlint" = "no .github/workflows in local Anvil repo yet"
+"rust/doctest" = "no doctest code blocks in workspace"
+
+[pin]
+version = "1.15.0"
+aarch64-apple-darwin = "206186c44e8645f6d61eb081f19c65ea4027fd099aed282ac05e5b2075ce2c44"
+x86_64-unknown-linux-gnu = "0c3e4b319c380b1040a3919752c93dbe2826221c82b6d22701998e7f7fe89fc4"

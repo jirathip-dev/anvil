@@ -1,8 +1,14 @@
-[layers]
-core = ["crates/core"]
-server = ["crates/server"]
-cli = ["crates/cli"]
+[[layer]]
+name = "core"
+paths = ["crates/core/**"]
+may_use = []
 
-[forbid]
-# core must never depend on server or cli
-core = ["anvil-server", "anvil"]
+[[layer]]
+name = "server"
+paths = ["crates/server/**"]
+may_use = ["core"]
+
+[[layer]]
+name = "cli"
+paths = ["crates/cli/**"]
+may_use = ["core", "server"]
