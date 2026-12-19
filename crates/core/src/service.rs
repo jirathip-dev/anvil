@@ -167,14 +167,32 @@ impl AnvilService {
         Ok(comment)
     }
 
+    fn refresh_open_pr_head(&self, pr: &mut PullRequest) {
+        if !pr.state.eq_ignore_ascii_case("open") {
+            return;
+        }
+        if let Ok(live_sha) = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch) {
+            if !live_sha.is_empty() && live_sha != pr.head_sha {
+                drop(self.with_store(|s| s.update_pr_head_sha(&pr.repo, pr.number, &live_sha)));
+                pr.head_sha = live_sha;
+            }
+        }
+    }
+
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
         git::validate_repo_name(repo)?;
-        self.with_store(|s| s.list_prs(repo, open_only))
+        let mut prs = self.with_store(|s| s.list_prs(repo, open_only))?;
+        for pr in &mut prs {
+            self.refresh_open_pr_head(pr);
+        }
+        Ok(prs)
     }
 
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         git::validate_repo_name(repo)?;
-        self.with_store(|s| s.get_pr(repo, number))
+        let mut pr = self.with_store(|s| s.get_pr(repo, number))?;
+        self.refresh_open_pr_head(&mut pr);
+        Ok(pr)
     }
 
     #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]

@@ -365,6 +365,15 @@ impl AnvilStore {
         self.get_pr(repo, number)
     }
 
+    pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, head_sha: &str) -> Result<()> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "UPDATE prs SET head_sha = ?1, updated_at = ?2 WHERE repo = ?3 AND number = ?4",
+            params![head_sha, now, repo, i64::try_from(number)?],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_pr_merged(&self, repo: &str, number: u64, merge_sha: &str) -> Result<PullRequest> {
         let now = Self::now_ts();
         self.conn.execute(
