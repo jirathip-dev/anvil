@@ -1,9 +1,10 @@
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, ImportSummary, Issue, IssueComment, PullRequest,
+    RepoInfo, WebhookSub,
 };
-use crate::webhook;
+use crate::{db, protect, webhook};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -128,6 +129,7 @@ impl AnvilService {
 
     pub fn create_repo(&self, name: &str, default_branch: &str, actor: &str) -> Result<RepoInfo> {
         let path = git::init_bare_repo(&self.forge_dir, name, default_branch)?;
+        self.install_protection_hook(name)?;
         self.emit(
             name,
             "repo.created",
@@ -322,8 +324,16 @@ impl AnvilService {
                 pr.base_branch
             );
         }
+        self.verify_required_checks(&pr)?;
         let msg = format!("Merge PR #{}: {}", pr.number, pr.title);
-        let merge_sha = git::merge_branch(&self.forge_dir, repo, &pr.head_branch, &pr.base_branch, &msg)?;
+        let merge_sha = git::merge_branch(
+            &self.forge_dir,
+            repo,
+            &pr.head_branch,
+            &pr.head_sha,
+            &pr.base_branch,
+            &msg,
+        )?;
         let updated = self.with_store(|s| s.mark_pr_merged(repo, number, &merge_sha))?;
         self.emit(
             repo,
@@ -332,6 +342,153 @@ impl AnvilService {
             &json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
         );
         Ok(updated)
+    }
+
+    /// Fail unless every required check recorded for `pr`'s live `head_sha` is `pass`. Reads stored results only;
+    /// nothing is re-run.
+    fn verify_required_checks(&self, pr: &PullRequest) -> Result<()> {
+        let required = self.get_protection(&pr.repo)?.require_checks;
+        if required.is_empty() {
+            return Ok(());
+        }
+        let runs = self.list_checks(&pr.repo, &pr.head_sha)?;
+        let failing: Vec<String> = required
+            .iter()
+            .filter_map(|name| match runs.iter().find(|r| &r.name == name) {
+                Some(run) if run.state == "pass" => None,
+                Some(run) => Some(format!("{name}={}", run.state)),
+                None => Some(format!("{name}=missing")),
+            })
+            .collect();
+        if failing.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "refusing to merge PR {} #{}: required checks not passing on head {}: {}",
+            pr.repo,
+            pr.number,
+            pr.head_sha,
+            failing.join(", ")
+        )
+    }
+
+    /// Protection settings for `repo`, falling back to the defaults when none are stored. Fails for an unknown repo.
+    pub fn get_protection(&self, repo: &str) -> Result<BranchProtection> {
+        let _ = self.existing_bare(repo)?;
+        Ok(self.with_store(|s| stored_protection(s, repo))?.0)
+    }
+
+    /// Whether `repo` names an existing bare repo in the forge dir.
+    #[must_use]
+    pub fn repo_exists(&self, repo: &str) -> bool {
+        self.existing_bare(repo).is_ok()
+    }
+
+    /// Validate protected branch patterns and required check names without touching anything.
+    pub fn validate_protection(branches: &[String], checks: &[String]) -> Result<()> {
+        for pattern in branches {
+            protect::validate_branch_pattern(pattern)?;
+        }
+        for name in checks {
+            protect::validate_check_name(name)?;
+        }
+        Ok(())
+    }
+
+    /// Replace `repo`'s protected branch patterns and/or required checks (`None` keeps the current value), persist
+    /// them, and regenerate the repo's `pre-receive` hook.
+    pub fn set_protection(
+        &self,
+        repo: &str,
+        protected_branches: Option<&[String]>,
+        require_checks: Option<&[String]>,
+        actor: &str,
+    ) -> Result<BranchProtection> {
+        let updated = self.update_protection(repo, |row| {
+            if let Some(branches) = protected_branches {
+                row.branches = branches.to_vec();
+            }
+            if let Some(checks) = require_checks {
+                row.checks = checks.to_vec();
+            }
+        })?;
+        self.emit(
+            repo,
+            "repo.protection",
+            actor,
+            &json!({ "protected_branches": updated.protected_branches, "require_checks": updated.require_checks }),
+        );
+        Ok(updated)
+    }
+
+    /// Mint a new owner promotion/hotfix token for `repo` (replacing any previous one) and return it. Only its
+    /// sha256 is stored; pass the token as `ANVIL_OWNER_TOKEN` or `git push -o anvil-owner-token=...`. On failure the
+    /// previous token stays valid in both the DB and the hook.
+    pub fn rotate_owner_token(&self, repo: &str, actor: &str) -> Result<String> {
+        let token = db::mint_token("anvo_")?;
+        let hash = db::sha256_hex(&token);
+        let _ = self.update_protection(repo, |row| row.owner = Some(hash))?;
+        self.emit(repo, "repo.owner_token_rotated", actor, &json!({}));
+        Ok(token)
+    }
+
+    /// Read-modify-write `repo`'s protection under the store lock, so concurrent updates cannot resurrect a stale
+    /// row. The hook is installed from the new settings before they are stored: a failed install leaves the DB as it
+    /// was, and a failed store write puts the previous hook back.
+    fn update_protection(&self, repo: &str, change: impl FnOnce(&mut ProtectionRow)) -> Result<BranchProtection> {
+        let bare = self.existing_bare(repo)?;
+        self.with_store(|s| {
+            let (current, owner) = stored_protection(s, repo)?;
+            let mut row = ProtectionRow {
+                branches: current.protected_branches.clone(),
+                checks: current.require_checks.clone(),
+                owner: owner.clone(),
+            };
+            change(&mut row);
+            Self::validate_protection(&row.branches, &row.checks)?;
+            protect::install_hook(&bare, &row.branches, row.owner.as_deref())?;
+            if let Err(err) = s.put_protection(repo, &row.branches, &row.checks, row.owner.as_deref()) {
+                if let Err(restore) = protect::install_hook(&bare, &current.protected_branches, owner.as_deref()) {
+                    return Err(err.context(format!("restoring the previous hook also failed: {restore:#}")));
+                }
+                return Err(err);
+            }
+            Ok(stored_protection(s, repo)?.0)
+        })
+    }
+
+    /// The bare repo path for `repo`, or an error when it does not exist.
+    fn existing_bare(&self, repo: &str) -> Result<PathBuf> {
+        let bare = git::bare_path(&self.forge_dir, repo)?;
+        if !bare.is_dir() {
+            bail!("repo `{repo}` not found");
+        }
+        Ok(bare)
+    }
+
+    /// (Re)write `repo`'s `pre-receive` hook from its stored (or default) protection settings.
+    fn install_protection_hook(&self, repo: &str) -> Result<()> {
+        let bare = git::bare_path(&self.forge_dir, repo)?;
+        self.with_store(|s| {
+            let (settings, owner_hash) = stored_protection(s, repo)?;
+            protect::install_hook(&bare, &settings.protected_branches, owner_hash.as_deref())
+        })
+    }
+
+    /// Install or refresh the protection hook on every bare repo in the forge dir (backfill/reconcile).
+    pub fn reconcile_protection(&self) -> Result<Vec<HookReport>> {
+        let repos = git::list_bare_repos(&self.forge_dir)?;
+        Ok(repos
+            .into_iter()
+            .map(|r| {
+                let res = self.install_protection_hook(&r.name);
+                HookReport {
+                    repo: r.name,
+                    installed: res.is_ok(),
+                    error: res.err().map(|e| format!("{e:#}")),
+                }
+            })
+            .collect())
     }
 
     pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
@@ -412,4 +569,25 @@ impl AnvilService {
     pub fn import_from_drover_v1(&self, v1_db: &Path) -> Result<ImportSummary> {
         self.with_store(|s| s.import_from_drover_v1(v1_db))
     }
+}
+
+/// Protection fields as stored, edited by [`AnvilService::update_protection`].
+struct ProtectionRow {
+    branches: Vec<String>,
+    checks: Vec<String>,
+    owner: Option<String>,
+}
+
+/// `repo`'s stored protection and owner token hash, or the defaults when nothing is stored.
+fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection, Option<String>)> {
+    Ok(store.get_protection(repo)?.unwrap_or_else(|| {
+        let defaults = BranchProtection {
+            repo: repo.to_string(),
+            protected_branches: protect::DEFAULT_PROTECTED.iter().map(ToString::to_string).collect(),
+            require_checks: Vec::new(),
+            owner_token_set: false,
+            updated_at: None,
+        };
+        (defaults, None)
+    }))
 }

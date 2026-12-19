@@ -387,9 +387,17 @@ mod tests {
         git(work, &["rev-parse", "HEAD"])
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn smart_http_push_updates_pr_head_and_emits_synchronize() -> Result<()> {
-        let base = std::env::temp_dir().join(format!("anvil-srv-push-{}", std::process::id()));
+    type Served = (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        Arc<AnvilService>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    );
+
+    /// Serve a fresh `demo` repo (default `staging`) over HTTP and return (base dir, work clone with `origin`
+    /// pointing at Smart HTTP, service, server task).
+    async fn serve_demo(tag: &str) -> Result<Served> {
+        let base = std::env::temp_dir().join(format!("anvil-srv-{tag}-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&base));
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
@@ -398,12 +406,120 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let remote = format!("http://{}/git/demo.git", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-
         std::fs::create_dir_all(&work)?;
-        git(&work, &["init", "-q", "-b", "staging"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
-        git(&work, &["remote", "add", "origin", &remote])?;
+        for args in [
+            &["init", "-q", "-b", "staging"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@local"],
+            &["remote", "add", "origin", &remote],
+        ] {
+            git(&work, args)?;
+        }
+        Ok((base, work, svc, server))
+    }
+
+    /// Run `git` and return whether it succeeded plus its stderr, without failing on a rejected push.
+    fn git_try(dir: &std::path::Path, args: &[&str]) -> Result<(bool, String)> {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env_remove("ANVIL_INTERNAL_MERGE")
+            .env_remove("ANVIL_OWNER_TOKEN")
+            .args(args)
+            .output()?;
+        Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn smart_http_push_enforces_branch_protection() -> Result<()> {
+        let (base, work, svc, server) = serve_demo("protect").await?;
+        let seeded = push_change(&work, "base")?;
+        let direct = push_change_try(&work, "direct")?;
+        assert!(!direct.0 && direct.1.contains("direct push"), "{}", direct.1);
+        git(&work, &["reset", "-q", "--hard", &seeded])?;
+        git(&work, &["commit", "-q", "--amend", "-m", "rewritten"])?;
+        let force = git_try(&work, &["push", "-q", "--force", "origin", "staging"])?;
+        assert!(!force.0 && force.1.contains("force-push"), "{}", force.1);
+        assert_eq!(
+            svc.get_protection("demo")?.protected_branches,
+            ["main", "master", "staging"]
+        );
+
+        // Feature branches go through; the owner token works as a push option over HTTP.
+        git(&work, &["checkout", "-q", "-b", "drover/issue-9"])?;
+        push_change(&work, "feature")?;
+        let token = svc.rotate_owner_token("demo", "test")?;
+        let opt = format!("anvil-owner-token={token}");
+        let promoted = git_try(&work, &["push", "-q", "-o", &opt, "origin", "+HEAD:staging"])?;
+        assert!(!promoted.0 && promoted.1.contains("force-push"), "{}", promoted.1);
+        git(&work, &["reset", "-q", "--hard", &seeded])?;
+        std::fs::write(work.join("f.txt"), "hotfix")?;
+        git(&work, &["commit", "-qam", "hotfix"])?;
+        let hotfix = git_try(&work, &["push", "-q", "-o", &opt, "origin", "HEAD:staging"])?;
+        assert!(hotfix.0, "{}", hotfix.1);
+
+        server.abort();
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    fn push_change_try(work: &std::path::Path, content: &str) -> Result<(bool, String)> {
+        std::fs::write(work.join("f.txt"), content)?;
+        git(work, &["commit", "-qam", content])?;
+        git_try(work, &["push", "-q", "origin", "HEAD"])
+    }
+
+    #[tokio::test]
+    async fn protection_api_reads_and_patches_settings() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("anvil-srv-protect-api-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
+        svc.create_repo("demo", "staging", "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let request = |method: &str, payload: Option<Value>| {
+            Request::builder()
+                .method(method)
+                .uri("/api/v1/repos/demo/protection")
+                .header("content-type", "application/json")
+                .body(payload.map_or_else(Body::empty, |p| Body::from(p.to_string())))
+        };
+
+        let resp = app.clone().oneshot(request("GET", None)?).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
+        let got: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(got.get("require_checks"), Some(&json!([])));
+
+        let patch = json!({ "require_checks": ["gatekeeper"] });
+        let resp = app.clone().oneshot(request("PATCH", Some(patch))?).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let stored = svc.get_protection("demo")?;
+        assert_eq!(stored.require_checks, ["gatekeeper"]);
+        assert_eq!(stored.protected_branches, ["main", "master", "staging"]);
+
+        let bad = json!({ "protected_branches": ["$(touch pwned)"] });
+        let resp = app.clone().oneshot(request("PATCH", Some(bad))?).await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        for (method, payload) in [("GET", None), ("PATCH", Some(json!({ "require_checks": [] })))] {
+            let req = Request::builder()
+                .method(method)
+                .uri("/api/v1/repos/missing/protection")
+                .header("content-type", "application/json")
+                .body(payload.map_or_else(Body::empty, |p: Value| Body::from(p.to_string())))?;
+            assert_eq!(
+                app.clone().oneshot(req).await?.status(),
+                StatusCode::NOT_FOUND,
+                "{method}"
+            );
+        }
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn smart_http_push_updates_pr_head_and_emits_synchronize() -> Result<()> {
+        let (base, work, svc, server) = serve_demo("push").await?;
         push_change(&work, "base")?;
         git(&work, &["checkout", "-q", "-b", "feat/1"])?;
         let first = push_change(&work, "one")?;

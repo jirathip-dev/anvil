@@ -94,3 +94,25 @@ pub struct ImportSummary {
     pub comments: usize,
     pub prs: usize,
 }
+
+/// Per-repo branch protection: enforced on push by the bare repo's `pre-receive` hook and on `merge_pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchProtection {
+    pub repo: String,
+    /// Branch names or shell globs that reject force-push, deletion and direct pushes.
+    pub protected_branches: Vec<String>,
+    /// Check names that must be `pass` on the PR's live head SHA before `merge_pr` merges it.
+    pub require_checks: Vec<String>,
+    /// Whether an owner promotion/hotfix token is configured for direct pushes.
+    pub owner_token_set: bool,
+    /// `None` while the repo still runs on the defaults.
+    pub updated_at: Option<i64>,
+}
+
+/// Outcome of (re)installing one repo's protection hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookReport {
+    pub repo: String,
+    pub installed: bool,
+    pub error: Option<String>,
+}

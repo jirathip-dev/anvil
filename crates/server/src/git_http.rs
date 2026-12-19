@@ -36,6 +36,9 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
         .env("GIT_PROJECT_ROOT", &st.service.forge_dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("REMOTE_USER", "anvil")
+        // Protection bypasses must never leak from the daemon's own env into a client push.
+        .env_remove(anvil_core::protect::INTERNAL_MERGE_ENV)
+        .env_remove(anvil_core::protect::OWNER_TOKEN_ENV)
         .env("REQUEST_METHOD", &method)
         .env("PATH_INFO", format!("/{rest}"))
         .env("QUERY_STRING", &query)

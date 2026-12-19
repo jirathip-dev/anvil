@@ -144,6 +144,32 @@ enum ReposCmd {
         #[arg(long, default_value = "main")]
         default_branch: String,
     },
+    /// Show or change branch protection and required checks, and (re)install the `pre-receive` hook
+    Protect {
+        /// Repository name; omit with `--all`
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        repo: Option<String>,
+        /// Protected branch name or glob; repeat to set the full list (replaces the current one)
+        #[arg(long = "branch", value_name = "PATTERN", conflicts_with = "no_protected_branches")]
+        branches: Vec<String>,
+        /// Clear the protected branch list (no branch is protected)
+        #[arg(long)]
+        no_protected_branches: bool,
+        /// Check that must be `pass` on a PR's head before merge; repeat to set the full list
+        #[arg(long = "require-check", value_name = "NAME", conflicts_with = "no_required_checks")]
+        require_checks: Vec<String>,
+        /// Clear the required checks
+        #[arg(long)]
+        no_required_checks: bool,
+        /// Mint a new owner promotion/hotfix token for direct pushes and print it once
+        #[arg(long)]
+        rotate_owner_token: bool,
+        /// Install or refresh the hook on every bare repo in the forge dir (backfill)
+        #[arg(long, conflicts_with_all = [
+            "branches", "no_protected_branches", "require_checks", "no_required_checks", "rotate_owner_token"
+        ])]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -275,6 +301,34 @@ async fn main() -> Result<()> {
                 let r = svc.create_repo(&name, &default_branch, "cli")?;
                 print_json(&r)?;
             }
+            ReposCmd::Protect {
+                repo,
+                branches,
+                no_protected_branches,
+                require_checks,
+                no_required_checks,
+                rotate_owner_token,
+                all,
+            } => {
+                if all {
+                    return backfill_protection(&svc);
+                }
+                let repo = repo.ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
+                let checks = (no_required_checks || !require_checks.is_empty()).then_some(require_checks);
+                let branches = (no_protected_branches || !branches.is_empty()).then_some(branches);
+                let p = svc.set_protection(&repo, branches.as_deref(), checks.as_deref(), "cli")?;
+                if rotate_owner_token {
+                    let token = svc.rotate_owner_token(&repo, "cli")?;
+                    eprintln!(
+                        "owner token for {repo} (shown once): push with `git push -o anvil-owner-token=<token> ...` \
+                         or {}=<token>",
+                        anvil_core::protect::OWNER_TOKEN_ENV
+                    );
+                    println!("{token}");
+                } else {
+                    print_json(&p)?;
+                }
+            }
         },
         Cmd::Issues { sub } => match sub {
             IssuesCmd::Ls { repo, all } => {
@@ -383,6 +437,11 @@ async fn main() -> Result<()> {
             print_json(&summary)?;
         }
         Cmd::Serve { bind, ui_dir } => {
+            for report in svc.reconcile_protection()? {
+                if let Some(err) = report.error {
+                    eprintln!("anvil: protection hook not installed on {}: {err}", report.repo);
+                }
+            }
             let ui_dir = ui_dir.or_else(|| {
                 std::env::var_os("ANVIL_UI_DIR")
                     .filter(|v| !v.is_empty())
@@ -461,6 +520,15 @@ fn timer_cmd(sub: &TimerCmd, forge_dir: Option<PathBuf>, db: Option<PathBuf>, js
     Ok(())
 }
 
+/// Install or refresh the protection hook on every bare repo; fails if any repo could not be protected.
+fn backfill_protection(svc: &AnvilService) -> Result<()> {
+    let reports = svc.reconcile_protection()?;
+    print_json(&reports)?;
+    let failed = reports.iter().filter(|r| !r.installed).count();
+    anyhow::ensure!(failed == 0, "{failed} repo(s) left unprotected");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +593,64 @@ mod tests {
             (repo, flag.as_deref(), issue, body.as_str()),
             (None, Some("anvil"), Some(1), "Fixes #1")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn repos_protect_parses_settings_and_backfill() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "repos",
+            "protect",
+            "anvil",
+            "--branch",
+            "main",
+            "--branch",
+            "release/*",
+            "--require-check",
+            "gatekeeper",
+        ])?;
+        let Cmd::Repos {
+            sub:
+                ReposCmd::Protect {
+                    repo,
+                    branches,
+                    require_checks,
+                    all,
+                    ..
+                },
+        } = cli.cmd
+        else {
+            anyhow::bail!("expected repos protect");
+        };
+        assert_eq!((repo.as_deref(), all), (Some("anvil"), false));
+        assert_eq!(
+            (branches, require_checks),
+            (vec!["main".into(), "release/*".into()], vec!["gatekeeper".into()])
+        );
+        assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "repos", "protect"]).is_err());
+        assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all", "--branch", "x"]).is_err());
+        let clear = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--no-protected-branches"])?;
+        assert!(matches!(
+            clear.cmd,
+            Cmd::Repos {
+                sub: ReposCmd::Protect {
+                    no_protected_branches: true,
+                    ..
+                }
+            }
+        ));
+        let both = [
+            "anvil",
+            "repos",
+            "protect",
+            "anvil",
+            "--no-protected-branches",
+            "--branch",
+            "x",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
         Ok(())
     }
 
