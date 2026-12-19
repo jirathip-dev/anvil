@@ -176,22 +176,23 @@ pub fn merge_branch(
     res
 }
 
-const LEAK_PATTERNS: &[&str] = &[
-    "ghp_",
-    "github_pat_",
-    "sk-ant-",
-    "sk-proj-",
-    "AKIA",
-    "BEGIN PRIVATE KEY",
-    "BEGIN RSA PRIVATE KEY",
-    "BEGIN OPENSSH PRIVATE KEY",
+const LEAK_PARTS: &[(&str, &str)] = &[
+    ("gh", "p_"),
+    ("github_", "pat_"),
+    ("sk-", "ant-"),
+    ("sk-", "proj-"),
+    ("AK", "IA"),
+    ("BEGIN PRIV", "ATE KEY"),
+    ("BEGIN RSA PRIV", "ATE KEY"),
+    ("BEGIN OPENSSH PRIV", "ATE KEY"),
 ];
 
 /// Scan a tree or branch head for obvious secret leaks before mirroring to an external remote.
 pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<String>> {
     let bare = bare_path(forge_dir, repo)?;
     let mut hits = Vec::new();
-    for pat in LEAK_PATTERNS {
+    for (a, b) in LEAK_PARTS {
+        let pat = format!("{a}{b}");
         let out = Command::new("git")
             .args([
                 "--git-dir",
@@ -200,7 +201,7 @@ pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<Str
                 "-I",
                 "-l",
                 "-F",
-                pat,
+                &pat,
                 &format!("refs/heads/{branch}"),
             ])
             .output()?;

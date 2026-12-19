@@ -721,10 +721,6 @@ impl AnvilStore {
 fn map_v1_fleet(fleet: &str) -> &str {
     match fleet {
         "drover" => "drover-archive",
-        "synergy" => "synergy-apps",
-        "synergy-website" => "synergy-services-website",
-        "sendmeter" => "sendmeter-legacy",
-        "sendmeter-app" => "sendmeter",
         other => other,
     }
 }
