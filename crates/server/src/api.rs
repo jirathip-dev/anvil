@@ -67,7 +67,7 @@ pub fn router() -> Router<AppState> {
             get(comments_list).post(comment_create),
         )
         .route("/api/v1/repos/{repo}/prs", get(prs_list).post(pr_create))
-        .route("/api/v1/repos/{repo}/prs/{number}", get(pr_get))
+        .route("/api/v1/repos/{repo}/prs/{number}", get(pr_get).patch(pr_update))
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
         .route(
             "/api/v1/repos/{repo}/prs/{number}/comments",
@@ -370,6 +370,32 @@ async fn pr_create(
             &body.body,
             &actor,
         )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::bad_request)?;
+    st.notify();
+    Ok(Json(serde_json::to_value(pr).map_err(ApiError::internal)?))
+}
+
+#[derive(Deserialize)]
+struct PrUpdateBody {
+    title: Option<String>,
+    body: Option<String>,
+    actor: Option<String>,
+}
+
+async fn pr_update(
+    State(st): State<AppState>,
+    Path((repo, number)): Path<(String, u64)>,
+    Json(body): Json<PrUpdateBody>,
+) -> Result<Json<Value>, ApiError> {
+    AnvilService::validate_pr_update(body.title.as_deref(), body.body.as_deref()).map_err(ApiError::bad_request)?;
+    require_pr(&st, &repo, number)?;
+    let svc = Arc::clone(&st.service);
+    let actor = body.actor.unwrap_or_else(|| "http".into());
+    let pr = tokio::task::spawn_blocking(move || {
+        svc.update_pr(&repo, number, body.title.as_deref(), body.body.as_deref(), &actor)
     })
     .await
     .map_err(ApiError::internal)?

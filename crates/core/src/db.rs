@@ -454,6 +454,26 @@ impl AnvilStore {
         self.get_pr(repo, number)
     }
 
+    /// Replace an open PR's `title` and/or `body`, leaving a `None` field as it was.
+    ///
+    /// The state check and the write are one conditional `UPDATE`, so a PR merged or closed
+    /// concurrently can't be edited. Errors if the PR does not exist or is not open.
+    pub fn update_pr(&self, repo: &str, number: u64, title: Option<&str>, body: Option<&str>) -> Result<PullRequest> {
+        let changed = self.conn.execute(
+            "UPDATE prs SET title = COALESCE(?1, title), body = COALESCE(?2, body), updated_at = ?3
+             WHERE repo = ?4 AND number = ?5 AND LOWER(state) = 'open'",
+            params![title, body, Self::now_ts(), repo, i64::try_from(number)?],
+        )?;
+        if changed == 0 {
+            let cur = self.get_pr(repo, number)?;
+            return Err(anyhow!(
+                "PR {repo} #{number} is {}; only open PRs can be edited",
+                cur.state
+            ));
+        }
+        self.get_pr(repo, number)
+    }
+
     /// Compare-and-swap an open PR's `head_sha` from `old_sha` to `new_sha`.
     ///
     /// Returns `true` only for the caller that actually moved the row, so concurrent readers

@@ -112,7 +112,7 @@ mod tests {
             .unwrap_or(&Value::Null)
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("expected tools array"))?;
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         Ok(())
     }
 
@@ -138,6 +138,13 @@ mod tests {
 
     /// `demo` repo with `main` (README.md, src/a.rs) and `drover/issue-3` one commit ahead.
     fn seeded_app(tag: &str) -> Result<(PathBuf, Router)> {
+        let (base, svc) = seeded_service(tag)?;
+        let (app, _) = build_router(svc);
+        Ok((base, app))
+    }
+
+    /// The service behind [`seeded_app`], for tests that also call it directly.
+    fn seeded_service(tag: &str) -> Result<(PathBuf, Arc<AnvilService>)> {
         let base = unique_dir(tag);
         let forge = base.join("forge");
         let work = base.join("work");
@@ -163,8 +170,7 @@ mod tests {
                 "drover/issue-3",
             ],
         )?;
-        let (app, _) = build_router(svc);
-        Ok((base, app))
+        Ok((base, svc))
     }
 
     async fn get_json(app: &Router, uri: &str) -> Result<Value> {
@@ -318,11 +324,15 @@ mod tests {
     }
 
     async fn post_json(app: &axum::Router, uri: &str, payload: &Value) -> Result<(StatusCode, Value)> {
+        send_json(app, "POST", uri, payload).await
+    }
+
+    async fn send_json(app: &axum::Router, method: &str, uri: &str, payload: &Value) -> Result<(StatusCode, Value)> {
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
+                    .method(method)
                     .uri(uri)
                     .header("content-type", "application/json")
                     .body(Body::from(payload.to_string()))?,
@@ -388,6 +398,70 @@ mod tests {
             "nonexistent explicit issue must be rejected: {err}"
         );
         assert!(err.to_string().contains("#999 not found"), "{err}");
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_pr_update_edits_title_and_body() -> Result<()> {
+        let (base, svc) = seeded_service("pr-update")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let (s, pr) = post_json(
+            &app,
+            "/api/v1/repos/demo/prs",
+            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b", "body": "Fixes #3" }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{pr}");
+        let n = pr.get("number").and_then(Value::as_u64).unwrap_or_default();
+        let uri = format!("/api/v1/repos/demo/prs/{n}");
+
+        let body = "## For humans\n\nAdds b.\n";
+        let (s, edited) = send_json(&app, "PATCH", &uri, &json!({ "body": body })).await?;
+        assert_eq!(s, StatusCode::OK, "{edited}");
+        assert_eq!(edited.get("body"), Some(&json!(body)));
+        assert_eq!(edited.get("title"), Some(&json!("b")));
+
+        let (s, retitled) = send_json(&app, "PATCH", &uri, &json!({ "title": "Add b", "actor": "lane" })).await?;
+        assert_eq!(s, StatusCode::OK, "{retitled}");
+        assert_eq!(retitled.get("title"), Some(&json!("Add b")));
+        assert_eq!(retitled.get("body"), Some(&json!(body)));
+        assert_eq!(get_json(&app, &uri).await?.get("title"), Some(&json!("Add b")));
+
+        let (s, e) = send_json(&app, "PATCH", &uri, &json!({})).await?;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        for missing in ["/api/v1/repos/demo/prs/999", "/api/v1/repos/nope/prs/1"] {
+            let (s, e) = send_json(&app, "PATCH", missing, &json!({ "body": "x" })).await?;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{missing}: {e}");
+        }
+
+        // The MCP tool edits the same record and reports a bad call as a tool error.
+        let call = |args: Value| mcp::RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: json!({ "name": "anvil_pr_update", "arguments": args }),
+        };
+        let resp = mcp::handle_request(
+            &svc,
+            "agent",
+            &call(json!({ "repo": "demo", "number": n, "body": "via mcp" })),
+        )
+        .and_then(|r| r.result)
+        .ok_or_else(|| anyhow::anyhow!("expected an MCP result"))?;
+        assert_eq!(resp.get("isError"), Some(&json!(false)), "{resp}");
+        assert_eq!(svc.get_pr("demo", n)?.body, "via mcp");
+        assert_eq!(svc.get_pr("demo", n)?.title, "Add b");
+        for bad in [
+            json!({ "repo": "demo", "number": n }),
+            json!({ "repo": "demo", "number": 999, "title": "x" }),
+        ] {
+            let resp = mcp::handle_request(&svc, "agent", &call(bad.clone()))
+                .and_then(|r| r.result)
+                .ok_or_else(|| anyhow::anyhow!("expected an MCP result"))?;
+            assert_eq!(resp.get("isError"), Some(&json!(true)), "{bad} -> {resp}");
+        }
 
         drop(std::fs::remove_dir_all(&base));
         Ok(())

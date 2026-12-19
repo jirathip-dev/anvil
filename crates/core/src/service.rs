@@ -412,6 +412,35 @@ impl AnvilService {
         Ok(pr)
     }
 
+    /// Edit an open PR's `title` and/or `body`; at least one must be given.
+    pub fn update_pr(
+        &self,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        actor: &str,
+    ) -> Result<PullRequest> {
+        Self::validate_pr_update(title, body)?;
+        git::validate_repo_name(repo)?;
+        let pr = self.with_store(|s| s.update_pr(repo, number, title, body))?;
+        self.emit(
+            repo,
+            "pr.edited",
+            actor,
+            &json!({ "number": pr.number, "title": title.is_some(), "body": body.is_some() }),
+        );
+        Ok(pr)
+    }
+
+    /// Refuse an edit that changes nothing: at least one of `title` or `body` is required.
+    pub fn validate_pr_update(title: Option<&str>, body: Option<&str>) -> Result<()> {
+        if title.is_none() && body.is_none() {
+            bail!("nothing to update: give a title and/or a body");
+        }
+        Ok(())
+    }
+
     pub fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
         let pr = self.get_pr(repo, number)?;
         git::pr_diff(&self.forge_dir, repo, &pr.base_branch, &pr.head_branch)

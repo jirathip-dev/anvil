@@ -5,7 +5,7 @@
 )]
 
 use anvil_core::{default_db_path, default_forge_dir, AnvilService};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -229,6 +229,18 @@ enum PrsCmd {
         #[arg(long)]
         issue: Option<u64>,
     },
+    /// Edit a pull request's title and/or body
+    Edit {
+        repo: String,
+        number: u64,
+        #[arg(long, required_unless_present_any = ["body", "body_file"])]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read the new body from a file (`-` for stdin)
+        #[arg(long, value_name = "PATH")]
+        body_file: Option<PathBuf>,
+    },
     Diff {
         repo: String,
         number: u64,
@@ -268,6 +280,16 @@ enum KeyCmd {
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(val)?);
     Ok(())
+}
+
+/// The contents of `path`, or of stdin when `path` is `-`.
+fn read_body_file(path: &std::path::Path) -> Result<String> {
+    if path.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+        return Ok(buf);
+    }
+    std::fs::read_to_string(path).with_context(|| format!("reading --body-file {}", path.display()))
 }
 
 #[tokio::main]
@@ -391,6 +413,20 @@ async fn main() -> Result<()> {
                     .or(repo_flag)
                     .ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
                 let p = svc.create_pr(&repo, issue, &head, &base, &title, &body, "cli")?;
+                print_json(&p)?;
+            }
+            PrsCmd::Edit {
+                repo,
+                number,
+                title,
+                body,
+                body_file,
+            } => {
+                let body = match body_file {
+                    Some(path) => Some(read_body_file(&path)?),
+                    None => body,
+                };
+                let p = svc.update_pr(&repo, number, title.as_deref(), body.as_deref(), "cli")?;
                 print_json(&p)?;
             }
             PrsCmd::Diff { repo, number } => {
@@ -593,6 +629,44 @@ mod tests {
             (repo, flag.as_deref(), issue, body.as_str()),
             (None, Some("anvil"), Some(1), "Fixes #1")
         );
+        Ok(())
+    }
+
+    type EditArgs = (Option<String>, Option<String>, Option<PathBuf>);
+
+    fn parse_edit(args: &[&str]) -> Result<EditArgs> {
+        match Cli::try_parse_from(args)?.cmd {
+            Cmd::Prs {
+                sub: PrsCmd::Edit {
+                    title, body, body_file, ..
+                },
+            } => Ok((title, body, body_file)),
+            _ => anyhow::bail!("expected prs edit"),
+        }
+    }
+
+    #[test]
+    fn prs_edit_needs_a_field_and_one_body_source() -> Result<()> {
+        let base = ["anvil", "pr", "edit", "anvil", "7"];
+        let with = |extra: &[&'static str]| [&base[..], extra].concat();
+        assert_eq!(parse_edit(&with(&["--body", "B"]))?, (None, Some("B".into()), None));
+        assert_eq!(parse_edit(&with(&["--title", "T"]))?, (Some("T".into()), None, None));
+        assert_eq!(
+            parse_edit(&with(&["--title", "T", "--body-file", "-"]))?,
+            (Some("T".into()), None, Some(PathBuf::from("-")))
+        );
+        assert!(parse_edit(&base).is_err(), "an edit with nothing to change is refused");
+        assert!(parse_edit(&with(&["--body", "B", "--body-file", "f"])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_body_file_reads_the_file() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("anvil-cli-body-{}", std::process::id()));
+        std::fs::write(&path, "## For humans\n")?;
+        assert_eq!(read_body_file(&path)?, "## For humans\n");
+        std::fs::remove_file(&path)?;
+        assert!(read_body_file(&path).is_err_and(|e| e.to_string().contains("--body-file")));
         Ok(())
     }
 

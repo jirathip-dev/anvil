@@ -71,6 +71,7 @@ Issues and pull requests share one number sequence per repo, so comments on a PR
 | `GET` | `/api/v1/repos/{repo}/prs` | `?open=true\|false` | pull requests |
 | `POST` | `/api/v1/repos/{repo}/prs` | `{"head_branch", "base_branch", "title", "body"?, "issue"?}` | the new PR |
 | `GET` | `/api/v1/repos/{repo}/prs/{n}` | | the PR |
+| `PATCH` | `/api/v1/repos/{repo}/prs/{n}` | `{"title"?, "body"?}` | the edited PR |
 | `GET` | `/api/v1/repos/{repo}/prs/{n}/diff` | | the unified diff |
 | `POST` | `/api/v1/repos/{repo}/prs/{n}/merge` | `{"allow_main"?}` | the merged PR |
 | `GET` | `/api/v1/repos/{repo}/checks/{sha}` | | check runs for a commit |
@@ -79,7 +80,8 @@ Issues and pull requests share one number sequence per repo, so comments on a PR
 A check's `state` is stored lowercased and is by convention `pending`, `pass` or `fail`; only `pass` satisfies a
 required check. Posting the same `name` for the same commit again replaces it. A merge refuses a
 `main` or `master` base without `"allow_main": true`, and refuses while any required check is not `pass` on the
-PR's live head. A PR's head is re-read from the branch whenever it is listed or fetched; when it moved, a
+PR's live head. A `PATCH` to a PR needs `title`, `body` or both (`400` otherwise, or if the PR is merged or closed; `404` for a missing PR).
+A PR's head is re-read from the branch whenever it is listed or fetched; when it moved, a
 `pr.synchronize` event is logged.
 
 ```sh
@@ -121,7 +123,7 @@ The stream sends an `update` event with data `init` on connect and `tick` after 
 keep-alive every 15 seconds. It carries no payload: on a tick, re-read what you show.
 
 Event kinds: `repo.created`, `repo.protection`, `repo.owner_token_rotated`, `repo.mirrored`, `issue.opened`,
-`issue.updated`, `issue.commented`, `pr.opened`, `pr.synchronize`, `pr.merged`, `check.updated`.
+`issue.updated`, `issue.commented`, `pr.opened`, `pr.edited`, `pr.synchronize`, `pr.merged`, `check.updated`.
 
 ## Webhooks
 
