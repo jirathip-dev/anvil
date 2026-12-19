@@ -10,9 +10,13 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod timer;
+mod update;
+
 #[derive(Parser)]
 #[command(
     name = "anvil",
+    version = env!("ANVIL_VERSION"),
     about = "Headless local git forge with Git Smart HTTP, REST/SSE, webhooks, and MCP"
 )]
 struct Cli {
@@ -74,6 +78,62 @@ enum Cmd {
         ui_dir: Option<PathBuf>,
     },
     Mcp,
+    /// Install the newest GitHub Release build (checked against SHA256SUMS) and restart `dev.anvil.serve`
+    SelfUpdate(SelfUpdateArgs),
+    /// Manage the `dev.anvil.serve` launchd/systemd job
+    Timer {
+        #[command(subcommand)]
+        sub: TimerCmd,
+    },
+}
+
+#[derive(clap::Args)]
+struct SelfUpdateArgs {
+    /// GitHub repository the `anvil` releases are published on
+    #[arg(long, default_value = "jirathip-dev/anvil")]
+    repo: String,
+    /// Follow `build-<sha7>` releases of main, or `build-staging-<sha7>` prereleases of staging
+    #[arg(long, value_enum, default_value = "main")]
+    channel: update::Channel,
+    /// Install this release tag of `anvil` instead of the channel's newest (`--ui-dir` still syncs the newest UI)
+    #[arg(long)]
+    tag: Option<String>,
+    /// Install even when the running build is the release's
+    #[arg(long)]
+    force: bool,
+    /// Print what would be installed without downloading
+    #[arg(long)]
+    dry_run: bool,
+    /// Do not restart `dev.anvil.serve` after swapping the binary
+    #[arg(long)]
+    no_restart: bool,
+    /// Binary to replace (default: this one); a swap still restarts this host's `dev.anvil.serve` unless
+    /// `--no-restart` is given
+    #[arg(long)]
+    bin: Option<PathBuf>,
+    /// Also sync the `anvil-ui` dist tarball into this directory
+    #[arg(long)]
+    ui_dir: Option<PathBuf>,
+    /// GitHub repository the `anvil-ui` releases are published on
+    #[arg(long, default_value = "jirathip-dev/anvil-ui")]
+    ui_repo: String,
+}
+
+#[derive(Subcommand)]
+enum TimerCmd {
+    /// Write and load `dev.anvil.serve` running this binary's `serve` (idempotent)
+    Install {
+        #[arg(long, default_value = timer::DEFAULT_BIND)]
+        bind: String,
+        /// Replace a job file that has other contents
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show whether `dev.anvil.serve` is written, current and loaded
+    Status {
+        #[arg(long, default_value = timer::DEFAULT_BIND)]
+        bind: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -187,11 +247,16 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let cmd = match cli.cmd {
+        Cmd::SelfUpdate(args) => return self_update(args),
+        Cmd::Timer { sub } => return timer_cmd(&sub, cli.forge_dir, cli.db, cli.json),
+        cmd => cmd,
+    };
     let forge_dir = cli.forge_dir.unwrap_or_else(default_forge_dir);
     let db_path = cli.db.unwrap_or_else(default_db_path);
     let svc = Arc::new(AnvilService::open(forge_dir, &db_path)?);
 
-    match cli.cmd {
+    match cmd {
         Cmd::Repos { sub } => match sub {
             ReposCmd::Ls => {
                 let repos = svc.list_repos()?;
@@ -328,6 +393,70 @@ async fn main() -> Result<()> {
         Cmd::Mcp => {
             anvil_server::mcp::serve_stdio(&svc)?;
         }
+        Cmd::SelfUpdate(_) | Cmd::Timer { .. } => {}
+    }
+    Ok(())
+}
+
+fn self_update(args: SelfUpdateArgs) -> Result<()> {
+    let explicit_bin = args.bin.is_some();
+    let exe = match args.bin {
+        Some(bin) => bin,
+        None => std::env::current_exe()?,
+    };
+    let exe = exe.canonicalize().unwrap_or(exe);
+    // `--bin` names another binary: compare the tag with what that binary says it is, not with this build.
+    let current = if explicit_bin {
+        update::build_sha_of(&exe)
+    } else {
+        Some(env!("ANVIL_BUILD_SHA7"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let plan = update::Plan {
+        repo: args.repo,
+        channel: args.channel,
+        tag: args.tag,
+        exe,
+        asset: format!("anvil-{}", env!("ANVIL_TARGET")),
+        current,
+        force: args.force,
+        dry_run: args.dry_run,
+        no_restart: args.no_restart,
+        ui_dir: args.ui_dir,
+        ui_repo: args.ui_repo,
+    };
+    let mut restart = || {
+        let serve = timer::ServeArgs {
+            bind: timer::DEFAULT_BIND.to_owned(),
+            ..timer::ServeArgs::default()
+        };
+        timer::restart_if_loaded(&timer::host_service(&serve)?)
+    };
+    let mut out = update::Outcome::default();
+    let done = update::run_pass(&update::Gh, &plan, &mut restart, &mut out);
+    for line in &out.lines {
+        println!("{line}");
+    }
+    done
+}
+
+fn timer_cmd(sub: &TimerCmd, forge_dir: Option<PathBuf>, db: Option<PathBuf>, json: bool) -> Result<()> {
+    let (TimerCmd::Install { bind, .. } | TimerCmd::Status { bind }) = sub;
+    let args = timer::ServeArgs::absolute(bind.clone(), forge_dir, db)?;
+    let service = timer::host_service(&args)?;
+    match sub {
+        TimerCmd::Install { force, .. } => println!("{}", timer::install(&service, *force)?),
+        TimerCmd::Status { .. } => {
+            let status = service.status()?;
+            if json {
+                print_json(&timer::status_json(&service, &status))?;
+            } else {
+                for line in timer::status_lines(&service, &status, &args) {
+                    println!("{line}");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -396,6 +525,34 @@ mod tests {
             (repo, flag.as_deref(), issue, body.as_str()),
             (None, Some("anvil"), Some(1), "Fixes #1")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn self_update_and_timer_parse() -> Result<()> {
+        let cli = Cli::try_parse_from(["anvil", "self-update", "--channel", "staging", "--ui-dir", "/srv/ui"])?;
+        let Cmd::SelfUpdate(a) = cli.cmd else {
+            anyhow::bail!("expected self-update");
+        };
+        assert_eq!(
+            (a.channel, a.repo.as_str()),
+            (update::Channel::Staging, "jirathip-dev/anvil")
+        );
+        assert_eq!(a.ui_dir, Some(PathBuf::from("/srv/ui")));
+        assert!(!a.force && !a.dry_run && !a.no_restart);
+        let cli = Cli::try_parse_from(["anvil", "--db", "/x.db", "timer", "install", "--force"])?;
+        let Cmd::Timer {
+            sub: TimerCmd::Install { bind, force },
+        } = cli.cmd
+        else {
+            anyhow::bail!("expected timer install");
+        };
+        assert_eq!(
+            (bind.as_str(), force, cli.db),
+            (timer::DEFAULT_BIND, true, Some(PathBuf::from("/x.db")))
+        );
+        assert!(Cli::try_parse_from(["anvil", "timer", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "self-update", "--channel", "dev"]).is_err());
         Ok(())
     }
 

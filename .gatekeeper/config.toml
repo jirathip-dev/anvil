@@ -11,7 +11,6 @@ graphs = ["cargo"]
 ignore = ["docs/**", "**/*.md"]
 
 [off]
-"core/actionlint" = "no .github/workflows in local Anvil repo yet"
 "rust/doctest" = "no doctest code blocks in workspace"
 
 [pin]

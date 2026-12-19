@@ -4,6 +4,7 @@ growth = 10
 anyhow = "required workspace dependency (anyhow)"
 axum = "required workspace dependency (axum)"
 clap = "required workspace dependency (clap)"
+farrier-service = "#7: writes, loads and restarts the launchd/systemd job of `anvil serve` (dev.anvil.serve)"
 rusqlite = "required workspace dependency (rusqlite)"
 serde = "required workspace dependency (serde)"
 serde_json = "required workspace dependency (serde_json)"
