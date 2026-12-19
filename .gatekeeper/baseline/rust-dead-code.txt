@@ -8,7 +8,6 @@ crates/core/src/git.rs: pub fn branch_head_sha: no other crate names it
 crates/core/src/git.rs: pub fn check_leaks: no other crate names it
 crates/core/src/git.rs: pub fn init_bare_repo: no other crate names it
 crates/core/src/git.rs: pub fn list_bare_repos: no other crate names it
-crates/core/src/git.rs: pub fn merge_branch: no other crate names it
 crates/core/src/git.rs: pub fn validate_repo_name: no other crate names it
 crates/core/src/webhook.rs: pub fn deliver_async: no other crate names it
 crates/core/src/webhook.rs: pub fn hex_encode: no other crate names it

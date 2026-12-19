@@ -4,7 +4,9 @@ description = "Headless local git forge core: bare repos, SQLite issues/PRs/comm
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
+autotests = false
 
 [lints]
 workspace = true
@@ -15,3 +17,7 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

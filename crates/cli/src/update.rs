@@ -437,13 +437,39 @@ fn stage_ui(releases: &dyn Releases, plan: &Plan, tag: &str, dl: &Path, staged: 
     fresh_dir(dl)?;
     releases.download(&plan.ui_repo, tag, &[UI_ASSET, SUMS], dl)?;
     let tarball = verify(dl, UI_ASSET)?;
-    fresh_dir(staged)?;
-    run(Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(staged))?;
-    if !staged.join("index.html").is_file() {
-        bail!("{UI_ASSET} of {tag} has no index.html at its root: refused");
-    }
+    remove(staged)?;
+    let unpack = sibling(staged, ".unpack");
+    let unpacked = unpack_ui(&tarball, tag, &unpack, staged);
+    let tidied = remove(&unpack);
+    unpacked.and(tidied)?;
     fs::write(staged.join(UI_MARKER), format!("{tag}\n")).context("writing the UI release marker")?;
     Ok(())
+}
+
+/// The directory under `unpack` holding the dist: `unpack` itself when `index.html` is at the tarball root, or its
+/// single top-level `dist/` when the tarball packs that directory (`dist/index.html`).
+fn ui_root(unpack: &Path) -> Result<Option<PathBuf>> {
+    if unpack.join("index.html").is_file() {
+        return Ok(Some(unpack.to_path_buf()));
+    }
+    let entries = fs::read_dir(unpack)
+        .with_context(|| format!("reading {}", unpack.display()))?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<Vec<_>>>()
+        .with_context(|| format!("reading {}", unpack.display()))?;
+    let dist = unpack.join("dist");
+    let single_dist = matches!(entries.as_slice(), [only] if only == "dist");
+    Ok((single_dist && dist.join("index.html").is_file()).then_some(dist))
+}
+
+/// Unpacks `tarball` into the scratch dir `unpack` and moves its dist root (see [`ui_root`]) to `staged`.
+fn unpack_ui(tarball: &Path, tag: &str, unpack: &Path, staged: &Path) -> Result<()> {
+    fresh_dir(unpack)?;
+    run(Command::new("tar").arg("-xzf").arg(tarball).arg("-C").arg(unpack))?;
+    let Some(root) = ui_root(unpack)? else {
+        bail!("{UI_ASSET} of {tag} has no index.html at its root or under a single dist/: refused");
+    };
+    fs::rename(&root, staged).with_context(|| format!("moving {} to {}", root.display(), staged.display()))
 }
 
 #[cfg(test)]
@@ -710,7 +736,11 @@ mod tests {
         let src = dir.join("ui-src");
         fresh_dir(&src)?;
         for (n, body) in files {
-            fs::write(src.join(n), body)?;
+            let path = src.join(n);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, body)?;
         }
         let out = dir.join("ui.tar.gz");
         run(Command::new("tar").arg("-czf").arg(&out).arg("-C").arg(&src).arg("."))?;
@@ -903,7 +933,58 @@ mod tests {
         let err = pass(&fake, &p).err().context("refused")?;
         assert!(err.to_string().contains("no index.html"), "{err}");
         assert_eq!(fs::read_to_string(ui.join("index.html"))?, "old");
-        assert!(!dir.join("dist.new").exists());
+        assert!(!dir.join("dist.new").exists() && !dir.join("dist.new.unpack").exists());
+        remove(&dir)
+    }
+
+    #[test]
+    fn ui_root_accepts_index_at_the_root_or_under_a_single_dist() -> Result<()> {
+        let dir = temp("uiroot")?;
+        let at_root = dir.join("root");
+        fs::create_dir_all(at_root.join("dist"))?;
+        fs::write(at_root.join("index.html"), "x")?;
+        assert_eq!(ui_root(&at_root)?, Some(at_root.clone()));
+        let nested = dir.join("nested");
+        fs::create_dir_all(nested.join("dist/@"))?;
+        fs::write(nested.join("dist/index.html"), "x")?;
+        assert_eq!(ui_root(&nested)?, Some(nested.join("dist")));
+        fs::write(nested.join("extra.txt"), "x")?;
+        assert_eq!(
+            ui_root(&nested)?,
+            None,
+            "dist/ beside other entries is not a single leading dist/"
+        );
+        let empty_dist = dir.join("emptydist");
+        fs::create_dir_all(empty_dist.join("dist"))?;
+        assert_eq!(ui_root(&empty_dist)?, None);
+        remove(&dir)
+    }
+
+    #[test]
+    fn a_ui_tarball_with_a_leading_dist_dir_is_unpacked_without_it() -> Result<()> {
+        let dir = temp("uidist")?;
+        let ui = dir.join("dist");
+        fs::create_dir_all(&ui)?;
+        fs::write(ui.join("index.html"), "old")?;
+        let mut p = plan(&dir);
+        p.current = Some(SHA.to_owned());
+        p.ui_dir = Some(ui.clone());
+        let tgz = tarball(&dir, &[("dist/index.html", "new"), ("dist/@/app.js", "js")])?;
+        let fake = Fake::default().release("o/anvil", TAG, &[], &[]).release(
+            "o/anvil-ui",
+            "build-66a4faf",
+            &[(UI_ASSET, tgz)],
+            &[UI_ASSET],
+        );
+        let out = pass(&fake, &p)?;
+        assert!(out
+            .lines
+            .contains(&format!("anvil-ui: synced build-66a4faf into {}", ui.display())));
+        assert_eq!(fs::read_to_string(ui.join("index.html"))?, "new");
+        assert_eq!(fs::read_to_string(ui.join("@/app.js"))?, "js");
+        assert!(!ui.join("dist").exists());
+        assert_eq!(fs::read_to_string(ui.join(UI_MARKER))?.trim(), "build-66a4faf");
+        assert!(!dir.join("dist.new").exists() && !dir.join("dist.new.unpack").exists());
         remove(&dir)
     }
 }

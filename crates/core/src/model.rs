@@ -32,6 +32,24 @@ pub struct IssueComment {
     pub author: String,
     pub body: String,
     pub created_at: i64,
+    /// Repo-relative file a PR diff line comment is anchored to; absent on general comments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// 1-based line number in `side` of the diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// `"old"` (base / removed lines) or `"new"` (head / added and context lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+}
+
+/// Where an inline PR diff comment sits: a line of one file on the old or new side of the diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineAnchor {
+    pub file_path: String,
+    pub line: u64,
+    /// `"old"` or `"new"`.
+    pub side: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
