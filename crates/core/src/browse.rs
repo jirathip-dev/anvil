@@ -377,8 +377,17 @@ impl Repo {
     }
 
     fn short_refs(&self) -> BrowseResult<Vec<String>> {
-        let out = self.text(&["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/tags"])?;
-        Ok(out.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
+        // `lstrip=2` (not `:short`): `:short` yields `heads/x` when a branch and tag share a name.
+        let out = self.text(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)",
+            "refs/heads",
+            "refs/tags",
+        ])?;
+        let mut refs: Vec<String> = out.lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
+        refs.sort_unstable();
+        refs.dedup();
+        Ok(refs)
     }
 }
 
@@ -420,8 +429,9 @@ fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// NUL-sniff only (like git): non-UTF-8 text such as Latin-1 is still shown, decoded lossily.
 fn is_binary(bytes: &[u8]) -> bool {
-    bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0) || std::str::from_utf8(bytes).is_err()
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
 }
 
 fn count_lines(text: &str) -> u64 {
@@ -437,7 +447,7 @@ pub fn list_branches(forge_dir: &Path, repo: &str) -> BrowseResult<Vec<Branch>> 
     let default = repo.default_branch();
     let out = repo.text(&[
         "for-each-ref",
-        "--format=%(refname:short)%00%(objectname)%00%(contents:subject)%00%(authorname)%00%(committerdate:unix)",
+        "--format=%(refname:lstrip=2)%00%(objectname)%00%(contents:subject)%00%(authorname)%00%(committerdate:unix)",
         "refs/heads",
     ])?;
     let default_ref = format!("refs/heads/{default}");
@@ -996,6 +1006,27 @@ mod tests {
         assert_eq!(bin.size, 6);
         drop(std::fs::remove_dir_all(&base));
         Ok(())
+    }
+
+    #[test]
+    fn branch_and_tag_sharing_a_name_still_browse() -> Result<()> {
+        let (base, forge) = fixture("same-name")?;
+        git(&forge.join("demo.git"), &["tag", "feat/x", "main"])?;
+        let branches = list_branches(&forge, "demo")?;
+        let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["main", "feat/x"]);
+        let refs = Repo::open(&forge, "demo")?.short_refs()?;
+        assert_eq!(refs, ["feat/x", "main"]);
+        let sub = tree(&forge, "demo", "feat/x/src")?;
+        assert_eq!((sub.git_ref.as_str(), sub.path.as_str()), ("feat/x", "src"));
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn non_utf8_text_is_not_binary() {
+        assert!(!is_binary(b"caf\xe9 au lait\n"));
+        assert!(is_binary(b"a\0b"));
     }
 
     #[test]

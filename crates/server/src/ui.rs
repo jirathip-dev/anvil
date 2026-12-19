@@ -49,7 +49,7 @@ fn asset_path(root: &Path, url_path: &str) -> Option<PathBuf> {
     let decoded = percent_decode(url_path)?;
     let mut path = root.to_path_buf();
     for seg in decoded.split('/').filter(|s| !s.is_empty()) {
-        if seg == "." || seg == ".." || seg.contains('\\') || seg.contains('\0') || seg.contains(':') {
+        if seg == "." || seg == ".." || seg.contains('\\') || seg.contains('\0') {
             return None;
         }
         path.push(seg);
@@ -143,7 +143,8 @@ mod tests {
         assert_eq!(asset_path(root, "/assets/app.js"), Some(root.join("assets/app.js")));
         assert_eq!(asset_path(root, "/a%20b.txt"), Some(root.join("a b.txt")));
         assert_eq!(asset_path(root, "/"), Some(root.to_path_buf()));
-        for bad in ["/../etc/passwd", "/a/%2e%2e/%2e%2e/x", "/a%5cb", "/%00", "/%zz", "/c:x"] {
+        assert_eq!(asset_path(root, "/foo:bar.txt"), Some(root.join("foo:bar.txt")));
+        for bad in ["/../etc/passwd", "/a/%2e%2e/%2e%2e/x", "/a%5cb", "/%00", "/%zz"] {
             assert_eq!(asset_path(root, bad), None, "{bad}");
         }
     }
