@@ -52,7 +52,16 @@ anvil pr merge <repo> <number> [--allow-main]
 - `create` takes the repo as a positional argument or as `--repo`. With no `--issue`, the PR links the first
   issue its body names with a closing keyword (`Fixes #N`, `Closes #N`, `Resolves #N` and their forms) that
   exists in the repo.
-- `merge` makes a `--no-ff` merge commit in a scratch clone and pushes it to the base branch. It refuses:
+- `merge` merges in a scratch clone and pushes the result to the base branch:
+  - a feature head (anything but `staging`, `main` or `master`) is squashed into one commit titled
+    `<title> (#<issue>)`, or `(#<pr>)` with no linked issue; its body lists the squashed commits, with AI
+    `Co-Authored-By:` trailers (Claude, Codex, Anthropic, OpenAI, Gemini) removed;
+  - a `staging`, `main` or `master` head (a promotion) gets a `--no-ff` merge commit, so the base keeps its full
+    history;
+  - commits are written as `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the host's global git `user.name` /
+    `user.email`, else `anvil <anvil@local>`.
+
+  It refuses:
   - a base of `main` or `master` without `--allow-main`;
   - when a required check is not `pass` on the PR's live head commit;
   - when the head branch moved after the checks were read (retry the merge).

@@ -54,6 +54,23 @@ fn parse_issue_token(token: &str, repo: &str) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
+/// Commit subject for merging `pr`: `<title> (#<issue or PR>)` for a squashed feature branch (left alone when the
+/// title already ends in that reference), `Merge PR #N: <title>` for a `staging`/`main`/`master` promotion.
+fn merge_message(pr: &PullRequest) -> String {
+    match git::MergeStrategy::for_head(&pr.head_branch) {
+        git::MergeStrategy::NoFf => format!("Merge PR #{}: {}", pr.number, pr.title),
+        git::MergeStrategy::Squash => {
+            let title = pr.title.trim();
+            let reference = format!("(#{})", pr.issue.unwrap_or(pr.number));
+            if title.ends_with(&reference) {
+                title.to_string()
+            } else {
+                format!("{title} {reference}")
+            }
+        }
+    }
+}
+
 /// Commits whose stats stay cached per repo; older rows are pruned on write.
 const STATS_CACHE_PER_REPO: u32 = 32;
 
@@ -412,7 +429,7 @@ impl AnvilService {
             );
         }
         self.verify_required_checks(&pr)?;
-        let msg = format!("Merge PR #{}: {}", pr.number, pr.title);
+        let msg = merge_message(&pr);
         let merge_sha = git::merge_branch(
             &self.forge_dir,
             repo,
@@ -420,6 +437,7 @@ impl AnvilService {
             &pr.head_sha,
             &pr.base_branch,
             &msg,
+            &git::CommitIdentity::from_host(),
         )?;
         let updated = self.with_store(|s| s.mark_pr_merged(repo, number, &merge_sha))?;
         self.emit(
