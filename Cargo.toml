@@ -1,0 +1,33 @@
+[workspace]
+members = ["crates/core", "crates/server", "crates/cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+
+[workspace.dependencies]
+anyhow = "1"
+anvil-core = { path = "crates/core" }
+anvil-server = { path = "crates/server" }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "process"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1"
+tower = { version = "0.5", features = ["util"] }

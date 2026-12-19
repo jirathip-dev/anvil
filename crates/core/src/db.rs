@@ -1,0 +1,781 @@
+use crate::model::{
+    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub,
+};
+use crate::webhook::hex_encode;
+use anyhow::{anyhow, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct AnvilStore {
+    conn: Connection,
+}
+
+impl AnvilStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening anvil db {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+
+             CREATE TABLE IF NOT EXISTS issues (
+               repo TEXT NOT NULL,
+               number INTEGER NOT NULL,
+               title TEXT NOT NULL,
+               body TEXT NOT NULL,
+               state TEXT NOT NULL,
+               labels TEXT NOT NULL DEFAULT '[]',
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               closed_at INTEGER,
+               PRIMARY KEY (repo, number)
+             );
+
+             CREATE TABLE IF NOT EXISTS issue_comments (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               repo TEXT NOT NULL,
+               number INTEGER NOT NULL,
+               author TEXT NOT NULL,
+               body TEXT NOT NULL,
+               created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_comments_issue ON issue_comments(repo, number);
+
+             CREATE TABLE IF NOT EXISTS prs (
+               repo TEXT NOT NULL,
+               number INTEGER NOT NULL,
+               issue INTEGER,
+               head_branch TEXT NOT NULL,
+               base_branch TEXT NOT NULL,
+               title TEXT NOT NULL,
+               body TEXT NOT NULL,
+               head_sha TEXT NOT NULL,
+               state TEXT NOT NULL,
+               labels TEXT NOT NULL DEFAULT '[]',
+               merge_sha TEXT,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               merged_at INTEGER,
+               PRIMARY KEY (repo, number)
+             );
+             CREATE INDEX IF NOT EXISTS idx_prs_branch ON prs(repo, head_branch);
+
+             CREATE TABLE IF NOT EXISTS checks (
+               repo TEXT NOT NULL,
+               sha TEXT NOT NULL,
+               name TEXT NOT NULL,
+               state TEXT NOT NULL,
+               summary TEXT NOT NULL DEFAULT '',
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY (repo, sha, name)
+             );
+
+             CREATE TABLE IF NOT EXISTS events (
+               seq INTEGER PRIMARY KEY AUTOINCREMENT,
+               ts INTEGER NOT NULL,
+               repo TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               actor TEXT NOT NULL,
+               data TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS webhooks (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               url TEXT NOT NULL,
+               repo TEXT,
+               events TEXT NOT NULL DEFAULT '[]',
+               secret TEXT NOT NULL DEFAULT '',
+               active INTEGER NOT NULL DEFAULT 1
+             );
+
+             CREATE TABLE IF NOT EXISTS agent_keys (
+               name TEXT PRIMARY KEY,
+               token_hash TEXT NOT NULL UNIQUE,
+               created_at INTEGER NOT NULL,
+               revoked_at INTEGER
+             );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn now_ts() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn log_event(&self, repo: &str, kind: &str, actor: &str, data: Value) -> Result<i64> {
+        let ts = Self::now_ts();
+        let raw = serde_json::to_string(&data)?;
+        self.conn.execute(
+            "INSERT INTO events (ts, repo, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![ts, repo, kind, actor, raw],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<ForgeEvent>> {
+        let lim = i64::try_from(limit.min(500)).unwrap_or(100);
+        let mut out = Vec::new();
+        if let Some(r) = repo {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq, ts, repo, kind, actor, data FROM events WHERE repo = ?1 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![r, lim], row_to_event)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq, ts, repo, kind, actor, data FROM events ORDER BY seq DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], row_to_event)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn next_number(&self, repo: &str) -> Result<u64> {
+        let max_i: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(number), 0) FROM issues WHERE repo = ?1",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        let max_p: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(number), 0) FROM prs WHERE repo = ?1",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(max_i.max(max_p) + 1).unwrap_or(1))
+    }
+
+    pub fn repo_counts(&self, repo: &str) -> Result<(u64, u64)> {
+        let open_issues: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM issues WHERE repo = ?1 AND LOWER(state) = 'open'",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        let open_prs: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM prs WHERE repo = ?1 AND LOWER(state) = 'open'",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        Ok((
+            u64::try_from(open_issues).unwrap_or(0),
+            u64::try_from(open_prs).unwrap_or(0),
+        ))
+    }
+
+    pub fn list_issues(&self, repo: &str, open_only: bool) -> Result<Vec<Issue>> {
+        let sql = if open_only {
+            "SELECT repo, number, title, body, state, labels, created_at, updated_at, closed_at
+             FROM issues WHERE repo = ?1 AND LOWER(state) = 'open' ORDER BY number DESC"
+        } else {
+            "SELECT repo, number, title, body, state, labels, created_at, updated_at, closed_at
+             FROM issues WHERE repo = ?1 ORDER BY number DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![repo], row_to_issue)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_issue(&self, repo: &str, number: u64) -> Result<Issue> {
+        self.conn
+            .query_row(
+                "SELECT repo, number, title, body, state, labels, created_at, updated_at, closed_at
+                 FROM issues WHERE repo = ?1 AND number = ?2",
+                params![repo, i64::try_from(number)?],
+                row_to_issue,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("issue {repo} #{number} not found"))
+    }
+
+    pub fn create_issue(
+        &self,
+        repo: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<Issue> {
+        let number = self.next_number(repo)?;
+        let now = Self::now_ts();
+        let labels_json = serde_json::to_string(labels)?;
+        self.conn.execute(
+            "INSERT INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?6, NULL)",
+            params![repo, i64::try_from(number)?, title, body, labels_json, now],
+        )?;
+        self.get_issue(repo, number)
+    }
+
+    pub fn update_issue(
+        &self,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        state: Option<&str>,
+        labels: Option<&[String]>,
+    ) -> Result<Issue> {
+        let cur = self.get_issue(repo, number)?;
+        let now = Self::now_ts();
+        let new_title = title.unwrap_or(&cur.title);
+        let new_body = body.unwrap_or(&cur.body);
+        let new_state = state.map(str::to_lowercase).unwrap_or(cur.state);
+        let new_labels = labels
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or(serde_json::to_string(&cur.labels)?);
+        let closed_at = if new_state == "closed" {
+            cur.closed_at.or(Some(now))
+        } else {
+            None
+        };
+        self.conn.execute(
+            "UPDATE issues SET title = ?1, body = ?2, state = ?3, labels = ?4, updated_at = ?5, closed_at = ?6
+             WHERE repo = ?7 AND number = ?8",
+            params![
+                new_title,
+                new_body,
+                new_state,
+                new_labels,
+                now,
+                closed_at,
+                repo,
+                i64::try_from(number)?
+            ],
+        )?;
+        self.get_issue(repo, number)
+    }
+
+    pub fn list_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo, number, author, body, created_at
+             FROM issue_comments WHERE repo = ?1 AND number = ?2 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![repo, i64::try_from(number)?], |r| {
+            Ok(IssueComment {
+                id: r.get(0)?,
+                repo: r.get(1)?,
+                number: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                author: r.get(3)?,
+                body: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        author: &str,
+        body: &str,
+    ) -> Result<IssueComment> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "INSERT INTO issue_comments (repo, number, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![repo, i64::try_from(number)?, author, body, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(IssueComment {
+            id,
+            repo: repo.to_string(),
+            number,
+            author: author.to_string(),
+            body: body.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
+        let sql = if open_only {
+            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at
+             FROM prs WHERE repo = ?1 AND LOWER(state) = 'open' ORDER BY number DESC"
+        } else {
+            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at
+             FROM prs WHERE repo = ?1 ORDER BY number DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![repo], row_to_pr)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
+        self.conn
+            .query_row(
+                "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at
+                 FROM prs WHERE repo = ?1 AND number = ?2",
+                params![repo, i64::try_from(number)?],
+                row_to_pr,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("PR {repo} #{number} not found"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pr(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        head_branch: &str,
+        base_branch: &str,
+        title: &str,
+        body: &str,
+        head_sha: &str,
+    ) -> Result<PullRequest> {
+        let number = self.next_number(repo)?;
+        let now = Self::now_ts();
+        self.conn.execute(
+            "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', '[]', NULL, ?9, ?9, NULL)",
+            params![
+                repo,
+                i64::try_from(number)?,
+                issue.map(i64::try_from).transpose()?,
+                head_branch,
+                base_branch,
+                title,
+                body,
+                head_sha,
+                now
+            ],
+        )?;
+        self.get_pr(repo, number)
+    }
+
+    pub fn mark_pr_merged(&self, repo: &str, number: u64, merge_sha: &str) -> Result<PullRequest> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "UPDATE prs SET state = 'merged', merge_sha = ?1, merged_at = ?2, updated_at = ?2
+             WHERE repo = ?3 AND number = ?4",
+            params![merge_sha, now, repo, i64::try_from(number)?],
+        )?;
+        self.get_pr(repo, number)
+    }
+
+    pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT repo, sha, name, state, summary, updated_at FROM checks WHERE repo = ?1 AND sha = ?2 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![repo, sha], |r| {
+            Ok(CheckRun {
+                repo: r.get(0)?,
+                sha: r.get(1)?,
+                name: r.get(2)?,
+                state: r.get(3)?,
+                summary: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_check(
+        &self,
+        repo: &str,
+        sha: &str,
+        name: &str,
+        state: &str,
+        summary: &str,
+    ) -> Result<CheckRun> {
+        let now = Self::now_ts();
+        self.conn.execute(
+            "INSERT INTO checks (repo, sha, name, state, summary, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo, sha, name) DO UPDATE SET state = excluded.state, summary = excluded.summary, updated_at = excluded.updated_at",
+            params![repo, sha, name, state.to_lowercase(), summary, now],
+        )?;
+        Ok(CheckRun {
+            repo: repo.to_string(),
+            sha: sha.to_string(),
+            name: name.to_string(),
+            state: state.to_lowercase(),
+            summary: summary.to_string(),
+            updated_at: now,
+        })
+    }
+
+    pub fn add_webhook(
+        &self,
+        url: &str,
+        repo: Option<&str>,
+        events: &[String],
+        secret: &str,
+    ) -> Result<WebhookSub> {
+        let evs = serde_json::to_string(events)?;
+        self.conn.execute(
+            "INSERT INTO webhooks (url, repo, events, secret, active) VALUES (?1, ?2, ?3, ?4, 1)",
+            params![url, repo, evs, secret],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(WebhookSub {
+            id,
+            url: url.to_string(),
+            repo: repo.map(ToString::to_string),
+            events: events.to_vec(),
+            active: true,
+        })
+    }
+
+    pub fn list_webhooks(&self) -> Result<Vec<WebhookSub>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, url, repo, events, active FROM webhooks ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            let ev_raw: String = r.get(3)?;
+            let events: Vec<String> = serde_json::from_str(&ev_raw).unwrap_or_default();
+            Ok(WebhookSub {
+                id: r.get(0)?,
+                url: r.get(1)?,
+                repo: r.get(2)?,
+                events,
+                active: r.get::<_, i64>(4)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn matching_webhooks(&self, repo: &str, event: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, secret, repo, events FROM webhooks WHERE active = 1",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let url: String = r.get(0)?;
+            let secret: String = r.get(1)?;
+            let sub_repo: Option<String> = r.get(2)?;
+            let ev_raw: String = r.get(3)?;
+            Ok((url, secret, sub_repo, ev_raw))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (url, secret, sub_repo, ev_raw) = row?;
+            if let Some(sr) = sub_repo {
+                if sr != repo {
+                    continue;
+                }
+            }
+            let events: Vec<String> = serde_json::from_str(&ev_raw).unwrap_or_default();
+            if events.is_empty() || events.iter().any(|e| e == "*" || e == event) {
+                out.push((url, secret));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn remove_webhook(&self, id: i64) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM webhooks WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn create_agent_key(&self, name: &str) -> Result<String> {
+        let now = Self::now_ts();
+        let mut seed = Sha256::new();
+        seed.update(name.as_bytes());
+        seed.update(now.to_le_bytes());
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            seed.update(d.as_nanos().to_le_bytes());
+        }
+        seed.update(std::process::id().to_le_bytes());
+        let raw_token = format!("anv_{}", hex_encode(&seed.finalize()));
+        let hash = hex_encode(&Sha256::digest(raw_token.as_bytes()));
+        self.conn.execute(
+            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
+             VALUES (?1, ?2, ?3, NULL)
+             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at, revoked_at = NULL",
+            params![name, hash, now],
+        )?;
+        Ok(raw_token)
+    }
+
+    pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
+        let hash = hex_encode(&Sha256::digest(token.as_bytes()));
+        let res = self
+            .conn
+            .query_row(
+                "SELECT name FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, created_at, revoked_at FROM agent_keys ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AgentKeyInfo {
+                name: r.get(0)?,
+                created_at: r.get(1)?,
+                revoked_at: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE agent_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
+            params![Self::now_ts(), name],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Clean one-shot import of issues, comments, and PRs from a Drover v1 SQLite `state.db`.
+    /// Maps old `drover` fleet -> `drover-archive` and normalizes states to lowercase.
+    pub fn import_from_drover_v1(&mut self, v1_db: &Path) -> Result<ImportSummary> {
+        let src = Connection::open(v1_db)
+            .with_context(|| format!("opening v1 state db {}", v1_db.display()))?;
+        let tx = self.conn.transaction()?;
+        let mut issues_n = 0usize;
+        let mut comments_n = 0usize;
+        let mut prs_n = 0usize;
+
+        {
+            let mut stmt = src.prepare(
+                "SELECT fleet, number, title, body, state, labels, created, updated, closed FROM issues",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                ))
+            })?;
+            for row in rows {
+                let (fleet, num, title, body, state, labels, created, updated, closed) = row?;
+                let repo = map_v1_fleet(&fleet);
+                tx.execute(
+                    "INSERT OR REPLACE INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        repo,
+                        num,
+                        title,
+                        body,
+                        state.to_lowercase(),
+                        labels,
+                        created,
+                        updated,
+                        closed
+                    ],
+                )?;
+                issues_n += 1;
+            }
+        }
+
+        {
+            let mut stmt = src.prepare(
+                "SELECT id, fleet, number, author, body, at FROM issue_comments",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, fleet, num, author, body, at) = row?;
+                let repo = map_v1_fleet(&fleet);
+                tx.execute(
+                    "INSERT OR REPLACE INTO issue_comments (id, repo, number, author, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, repo, num, author, body, at],
+                )?;
+                comments_n += 1;
+            }
+        }
+
+        {
+            let mut stmt = src.prepare(
+                "SELECT fleet, number, issue, branch, base, title, body, head_sha, state, labels, merge_sha, created, updated, merged FROM prs",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, Option<i64>>(13)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    fleet,
+                    num,
+                    issue,
+                    branch,
+                    base,
+                    title,
+                    body,
+                    head_sha,
+                    state,
+                    labels,
+                    merge_sha,
+                    created,
+                    updated,
+                    merged,
+                ) = row?;
+                let repo = map_v1_fleet(&fleet);
+                tx.execute(
+                    "INSERT OR REPLACE INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        repo,
+                        num,
+                        issue,
+                        branch,
+                        base,
+                        title,
+                        body,
+                        head_sha,
+                        state.to_lowercase(),
+                        labels,
+                        merge_sha,
+                        created,
+                        updated,
+                        merged
+                    ],
+                )?;
+                prs_n += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(ImportSummary {
+            issues: issues_n,
+            comments: comments_n,
+            prs: prs_n,
+        })
+    }
+}
+
+fn map_v1_fleet(fleet: &str) -> &str {
+    match fleet {
+        "drover" => "drover-archive",
+        "synergy" => "synergy-apps",
+        "synergy-website" => "synergy-services-website",
+        "sendmeter" => "sendmeter-legacy",
+        "sendmeter-app" => "sendmeter",
+        other => other,
+    }
+}
+
+fn row_to_issue(r: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
+    let labels_raw: String = r.get(5)?;
+    let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
+    Ok(Issue {
+        repo: r.get(0)?,
+        number: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+        title: r.get(2)?,
+        body: r.get(3)?,
+        state: r.get(4)?,
+        labels,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        closed_at: r.get(8)?,
+    })
+}
+
+fn row_to_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PullRequest> {
+    let labels_raw: String = r.get(9)?;
+    let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
+    let issue_opt: Option<i64> = r.get(2)?;
+    Ok(PullRequest {
+        repo: r.get(0)?,
+        number: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+        issue: issue_opt.and_then(|v| u64::try_from(v).ok()),
+        head_branch: r.get(3)?,
+        base_branch: r.get(4)?,
+        title: r.get(5)?,
+        body: r.get(6)?,
+        head_sha: r.get(7)?,
+        state: r.get(8)?,
+        labels,
+        merge_sha: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+        merged_at: r.get(13)?,
+    })
+}
+
+fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ForgeEvent> {
+    let data_raw: String = r.get(5)?;
+    let data: Value = serde_json::from_str(&data_raw).unwrap_or(Value::Null);
+    Ok(ForgeEvent {
+        seq: r.get(0)?,
+        ts: r.get(1)?,
+        repo: r.get(2)?,
+        kind: r.get(3)?,
+        actor: r.get(4)?,
+        data,
+    })
+}

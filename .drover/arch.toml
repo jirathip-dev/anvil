@@ -1,0 +1,8 @@
+[layers]
+core = ["crates/core"]
+server = ["crates/server"]
+cli = ["crates/cli"]
+
+[forbid]
+# core must never depend on server or cli
+core = ["anvil-server", "anvil"]

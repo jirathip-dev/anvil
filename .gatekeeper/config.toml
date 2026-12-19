@@ -1,0 +1,11 @@
+packs = ["core", "rust"]
+integration = "staging"
+
+[cache]
+
+[legs.macos]
+platform = "macos"
+
+[scope]
+graphs = ["cargo"]
+ignore = ["docs/**", "**/*.md"]

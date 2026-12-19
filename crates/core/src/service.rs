@@ -1,0 +1,328 @@
+use crate::db::AnvilStore;
+use crate::git;
+use crate::model::{
+    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, RepoInfo,
+    WebhookSub,
+};
+use crate::webhook;
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub struct AnvilService {
+    pub forge_dir: PathBuf,
+    store: Mutex<AnvilStore>,
+}
+
+impl AnvilService {
+    pub fn open(forge_dir: PathBuf, db_path: &Path) -> Result<Self> {
+        let store = AnvilStore::open(db_path)?;
+        Ok(Self {
+            forge_dir,
+            store: Mutex::new(store),
+        })
+    }
+
+    pub fn open_memory(forge_dir: PathBuf) -> Result<Self> {
+        let store = AnvilStore::open_memory()?;
+        Ok(Self {
+            forge_dir,
+            store: Mutex::new(store),
+        })
+    }
+
+    fn with_store<R>(&self, f: impl FnOnce(&mut AnvilStore) -> Result<R>) -> Result<R> {
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| anyhow!("anvil store lock poisoned"))?;
+        f(&mut guard)
+    }
+
+    fn emit(&self, repo: &str, kind: &str, actor: &str, data: Value) {
+        let subs = self
+            .with_store(|s| {
+                let _ = s.log_event(repo, kind, actor, data.clone())?;
+                s.matching_webhooks(repo, kind)
+            })
+            .unwrap_or_default();
+        if subs.is_empty() {
+            return;
+        }
+        let payload = json!({
+            "event": kind,
+            "repo": repo,
+            "actor": actor,
+            "ts": AnvilStore::now_ts(),
+            "data": data,
+        })
+        .to_string();
+        for (url, secret) in subs {
+            webhook::deliver_async(url, secret, kind.to_string(), payload.clone());
+        }
+    }
+
+    pub fn list_repos(&self) -> Result<Vec<RepoInfo>> {
+        let bare = git::list_bare_repos(&self.forge_dir)?;
+        self.with_store(|s| {
+            let mut out = Vec::with_capacity(bare.len());
+            for b in bare {
+                let git::BareRepo { name, path, default_branch, branches } = b;
+                let (open_issues, open_prs) = s.repo_counts(&name)?;
+                out.push(RepoInfo {
+                    name,
+                    path: path.display().to_string(),
+                    default_branch,
+                    branches,
+                    open_issues,
+                    open_prs,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn create_repo(&self, name: &str, default_branch: &str, actor: &str) -> Result<RepoInfo> {
+        let path = git::init_bare_repo(&self.forge_dir, name, default_branch)?;
+        self.emit(name, "repo.created", actor, json!({ "default_branch": default_branch }));
+        Ok(RepoInfo {
+            name: name.to_string(),
+            path: path.display().to_string(),
+            default_branch: if default_branch.is_empty() {
+                "main".into()
+            } else {
+                default_branch.into()
+            },
+            branches: Vec::new(),
+            open_issues: 0,
+            open_prs: 0,
+        })
+    }
+
+    pub fn list_issues(&self, repo: &str, open_only: bool) -> Result<Vec<Issue>> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.list_issues(repo, open_only))
+    }
+
+    pub fn get_issue(&self, repo: &str, number: u64) -> Result<Issue> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.get_issue(repo, number))
+    }
+
+    pub fn create_issue(
+        &self,
+        repo: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+        actor: &str,
+    ) -> Result<Issue> {
+        git::validate_repo_name(repo)?;
+        let issue = self.with_store(|s| s.create_issue(repo, title, body, labels))?;
+        self.emit(
+            repo,
+            "issue.opened",
+            actor,
+            json!({ "number": issue.number, "title": issue.title }),
+        );
+        Ok(issue)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_issue(
+        &self,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        state: Option<&str>,
+        labels: Option<&[String]>,
+        actor: &str,
+    ) -> Result<Issue> {
+        git::validate_repo_name(repo)?;
+        let issue = self.with_store(|s| s.update_issue(repo, number, title, body, state, labels))?;
+        self.emit(
+            repo,
+            "issue.updated",
+            actor,
+            json!({ "number": issue.number, "state": issue.state }),
+        );
+        Ok(issue)
+    }
+
+    pub fn list_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.list_comments(repo, number))
+    }
+
+    pub fn add_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        author: &str,
+        body: &str,
+    ) -> Result<IssueComment> {
+        git::validate_repo_name(repo)?;
+        let comment = self.with_store(|s| s.add_comment(repo, number, author, body))?;
+        self.emit(
+            repo,
+            "issue.commented",
+            author,
+            json!({ "number": number, "comment_id": comment.id }),
+        );
+        Ok(comment)
+    }
+
+    pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.list_prs(repo, open_only))
+    }
+
+    pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.get_pr(repo, number))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pr(
+        &self,
+        repo: &str,
+        issue: Option<u64>,
+        head_branch: &str,
+        base_branch: &str,
+        title: &str,
+        body: &str,
+        actor: &str,
+    ) -> Result<PullRequest> {
+        git::validate_repo_name(repo)?;
+        let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
+        let pr = self.with_store(|s| {
+            s.create_pr(repo, issue, head_branch, base_branch, title, body, &head_sha)
+        })?;
+        self.emit(
+            repo,
+            "pr.opened",
+            actor,
+            json!({ "number": pr.number, "head": head_branch, "base": base_branch, "sha": head_sha }),
+        );
+        Ok(pr)
+    }
+
+    pub fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
+        let pr = self.get_pr(repo, number)?;
+        git::pr_diff(&self.forge_dir, repo, &pr.base_branch, &pr.head_branch)
+    }
+
+    pub fn merge_pr(
+        &self,
+        repo: &str,
+        number: u64,
+        allow_main: bool,
+        actor: &str,
+    ) -> Result<PullRequest> {
+        let pr = self.get_pr(repo, number)?;
+        if pr.state != "open" {
+            bail!("PR {repo} #{number} is not open (state={})", pr.state);
+        }
+        if !allow_main && matches!(pr.base_branch.as_str(), "main" | "master") {
+            bail!("refusing to merge PR #{number} directly into `{}` without allow_main", pr.base_branch);
+        }
+        let msg = format!("Merge PR #{}: {}", pr.number, pr.title);
+        let merge_sha =
+            git::merge_branch(&self.forge_dir, repo, &pr.head_branch, &pr.base_branch, &msg)?;
+        let updated = self.with_store(|s| s.mark_pr_merged(repo, number, &merge_sha))?;
+        self.emit(
+            repo,
+            "pr.merged",
+            actor,
+            json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
+        );
+        Ok(updated)
+    }
+
+    pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.list_checks(repo, sha))
+    }
+
+    pub fn set_check(
+        &self,
+        repo: &str,
+        sha: &str,
+        name: &str,
+        state: &str,
+        summary: &str,
+        actor: &str,
+    ) -> Result<CheckRun> {
+        git::validate_repo_name(repo)?;
+        let run = self.with_store(|s| s.set_check(repo, sha, name, state, summary))?;
+        self.emit(
+            repo,
+            "check.updated",
+            actor,
+            json!({ "sha": sha, "name": name, "state": run.state }),
+        );
+        Ok(run)
+    }
+
+    pub fn mirror_push(
+        &self,
+        repo: &str,
+        remote_url: &str,
+        branch: &str,
+        leak_check: bool,
+        actor: &str,
+    ) -> Result<String> {
+        let sha = git::mirror_push(&self.forge_dir, repo, remote_url, branch, leak_check)?;
+        self.emit(
+            repo,
+            "repo.mirrored",
+            actor,
+            json!({ "remote": remote_url, "branch": branch, "sha": sha }),
+        );
+        Ok(sha)
+    }
+
+    pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<ForgeEvent>> {
+        self.with_store(|s| s.recent_events(repo, limit))
+    }
+
+    pub fn add_webhook(
+        &self,
+        url: &str,
+        repo: Option<&str>,
+        events: &[String],
+        secret: &str,
+    ) -> Result<WebhookSub> {
+        self.with_store(|s| s.add_webhook(url, repo, events, secret))
+    }
+
+    pub fn list_webhooks(&self) -> Result<Vec<WebhookSub>> {
+        self.with_store(|s| s.list_webhooks())
+    }
+
+    pub fn remove_webhook(&self, id: i64) -> Result<bool> {
+        self.with_store(|s| s.remove_webhook(id))
+    }
+
+    pub fn create_agent_key(&self, name: &str) -> Result<String> {
+        self.with_store(|s| s.create_agent_key(name))
+    }
+
+    pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
+        self.with_store(|s| s.verify_agent_key(token))
+    }
+
+    pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
+        self.with_store(|s| s.list_agent_keys())
+    }
+
+    pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
+        self.with_store(|s| s.revoke_agent_key(name))
+    }
+
+    pub fn import_from_drover_v1(&self, v1_db: &Path) -> Result<ImportSummary> {
+        self.with_store(|s| s.import_from_drover_v1(v1_db))
+    }
+}
