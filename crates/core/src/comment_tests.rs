@@ -184,3 +184,47 @@ fn old_database_gains_anchor_columns_and_keeps_its_comments() -> Result<()> {
     drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
+
+#[test]
+fn old_database_opened_by_many_processes_at_once_migrates_once() -> Result<()> {
+    let base = temp_dir("migrate-race");
+    std::fs::create_dir_all(&base)?;
+    let db = base.join("anvil.db");
+    {
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute_batch(
+            "CREATE TABLE issue_comments (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               repo TEXT NOT NULL,
+               number INTEGER NOT NULL,
+               author TEXT NOT NULL,
+               body TEXT NOT NULL,
+               created_at INTEGER NOT NULL
+             );",
+        )?;
+    }
+    // Like `anvil serve` and CLI commands starting together: each open checks then alters the old table.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (db, barrier) = (db.clone(), std::sync::Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                AnvilStore::open(&db).map(drop).map_err(|e| e.to_string())
+            })
+        })
+        .collect();
+    for h in handles {
+        let joined = h.join().map_err(|_| anyhow::anyhow!("open thread panicked"))?;
+        assert_eq!(joined, Ok(()), "a concurrent open failed");
+    }
+    let conn = rusqlite::Connection::open(&db)?;
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('issue_comments') WHERE name IN ('file_path', 'line', 'side')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(n, 3);
+    drop(std::fs::remove_dir_all(&base));
+    Ok(())
+}

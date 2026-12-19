@@ -465,6 +465,12 @@ impl AnvilService {
         Ok(self.with_store(|s| stored_protection(s, repo))?.0)
     }
 
+    /// Whether PR `number` exists in `repo`; `Err` for a bad repo name or a database failure.
+    pub fn pr_exists(&self, repo: &str, number: u64) -> Result<bool> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.pr_exists(repo, number))
+    }
+
     /// Whether `repo` names an existing bare repo in the forge dir.
     #[must_use]
     pub fn repo_exists(&self, repo: &str) -> bool {

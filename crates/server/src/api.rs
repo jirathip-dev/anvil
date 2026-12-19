@@ -127,6 +127,16 @@ fn require_repo(st: &AppState, repo: &str) -> Result<(), ApiError> {
     }
 }
 
+/// 404 unless PR `number` exists in `repo`; a lookup failure is a 500, never a 400.
+fn require_pr(st: &AppState, repo: &str, number: u64) -> Result<(), ApiError> {
+    require_repo(st, repo)?;
+    if st.service.pr_exists(repo, number).map_err(ApiError::internal)? {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(format!("PR {repo} #{number} not found")))
+    }
+}
+
 async fn protection_get(State(st): State<AppState>, Path(repo): Path<String>) -> Result<Json<Value>, ApiError> {
     require_repo(&st, &repo)?;
     let item = st.service.get_protection(&repo).map_err(ApiError::internal)?;
@@ -280,11 +290,8 @@ async fn pr_comments_list(
     State(st): State<AppState>,
     Path((repo, number)): Path<(String, u64)>,
 ) -> Result<Json<Value>, ApiError> {
-    require_repo(&st, &repo)?;
-    let items = st
-        .service
-        .list_pr_comments(&repo, number)
-        .map_err(ApiError::bad_request)?;
+    require_pr(&st, &repo, number)?;
+    let items = st.service.list_pr_comments(&repo, number).map_err(ApiError::internal)?;
     Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
 }
 
@@ -303,7 +310,7 @@ async fn pr_comment_create(
     Path((repo, number)): Path<(String, u64)>,
     Json(body): Json<PrCommentBody>,
 ) -> Result<Json<Value>, ApiError> {
-    require_repo(&st, &repo)?;
+    require_pr(&st, &repo, number)?;
     let anchor = AnvilService::line_anchor(body.file_path.as_deref(), body.line, body.side.as_deref())
         .map_err(ApiError::bad_request)?;
     let author = body.author.as_deref().unwrap_or("http");

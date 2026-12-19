@@ -395,6 +395,19 @@ impl AnvilStore {
         Ok(out)
     }
 
+    /// Whether PR `number` exists in `repo`; `Err` only for database failures.
+    pub fn pr_exists(&self, repo: &str, number: u64) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM prs WHERE repo = ?1 AND number = ?2",
+                params![repo, i64::try_from(number)?],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         self.conn
             .query_row(
@@ -828,16 +841,25 @@ impl AnvilStore {
 
 /// Additive migration: older databases get the nullable inline-comment anchor columns; existing rows stay general
 /// comments (all three `NULL`).
+///
+/// The column check and the `ALTER`s run in one `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up
+/// front: a second process opening the same old database at once waits (`busy_timeout`), then sees the columns and
+/// adds nothing, instead of failing with a duplicate-column error.
 fn migrate_comment_anchors(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('issue_comments')")?;
-    let cols = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let cols = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('issue_comments')")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        cols
+    };
     for (col, ty) in [("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")] {
         if !cols.iter().any(|c| c == col) {
-            conn.execute_batch(&format!("ALTER TABLE issue_comments ADD COLUMN {col} {ty}"))?;
+            tx.execute_batch(&format!("ALTER TABLE issue_comments ADD COLUMN {col} {ty}"))?;
         }
     }
+    tx.commit()?;
     Ok(())
 }
 

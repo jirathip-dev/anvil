@@ -465,7 +465,12 @@ mod tests {
             assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {e}");
         }
         let (s, _) = post_json(&app, "/api/v1/repos/demo/prs/999/comments", &json!({ "body": "x" })).await?;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(s, StatusCode::NOT_FOUND, "a missing PR is 404, not 400");
+        let (s, _, _) = get(&app, "/api/v1/repos/demo/prs/999/comments").await?;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // An anchor outside the diff is still the caller's mistake: 400.
+        let (s, e) = post_json(&app, &uri, &json!({ "body": "x", "file_path": "nope.rs", "line": 1 })).await?;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
         let (s, _, _) = get(&app, "/api/v1/repos/nope/prs/1/comments").await?;
         assert_eq!(s, StatusCode::NOT_FOUND);
         drop(std::fs::remove_dir_all(&base));

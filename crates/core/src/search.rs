@@ -240,6 +240,10 @@ fn search_lines(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseR
         };
         let line = read_field(out, b'\0', 32)?.unwrap_or_default();
         let text = read_field(out, b'\n', MAX_LINE_BYTES)?.unwrap_or_default();
+        // git always prints a 1-based line number; a record without one is malformed and skipped, not shown as 0.
+        let Some(line) = parse_line_number(&line) else {
+            return Ok(Step::Next);
+        };
         if matches.len() >= limit {
             return Ok(Step::Full);
         }
@@ -247,12 +251,22 @@ fn search_lines(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseR
         matches.push(LineMatch {
             repo: repo.name.clone(),
             path: name.strip_prefix(&prefix).unwrap_or(&name).to_string(),
-            line: String::from_utf8_lossy(&line).trim().parse().unwrap_or(0),
+            line,
             text: String::from_utf8_lossy(&text).into_owned(),
         });
         Ok(Step::Next)
     })?;
     Ok((matches, full))
+}
+
+/// A 1-based line number from `git grep -n`, or `None` when the field isn't one.
+fn parse_line_number(raw: &[u8]) -> Option<u64> {
+    std::str::from_utf8(raw)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
 }
 
 enum Step {
@@ -588,6 +602,15 @@ mod tests {
         );
         drop(std::fs::remove_dir_all(&base));
         Ok(())
+    }
+
+    #[test]
+    fn line_numbers_must_be_positive_integers() {
+        assert_eq!(parse_line_number(b"12"), Some(12));
+        assert_eq!(parse_line_number(b" 3 "), Some(3));
+        for bad in [&b""[..], b"0", b"-1", b"x", b"\xff"] {
+            assert_eq!(parse_line_number(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
