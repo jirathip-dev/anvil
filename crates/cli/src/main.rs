@@ -71,6 +71,11 @@ enum Cmd {
     Serve {
         #[arg(long, default_value = "127.0.0.1:7781")]
         bind: String,
+        #[arg(
+            long,
+            help = "Serve the web UI (SPA build output) from this directory [env: ANVIL_UI_DIR]"
+        )]
+        ui_dir: Option<PathBuf>,
     },
     Mcp,
     /// Install the newest GitHub Release build (checked against SHA256SUMS) and restart `dev.anvil.serve`
@@ -377,8 +382,13 @@ async fn main() -> Result<()> {
             let summary = svc.import_from_drover_v1(&v1_db)?;
             print_json(&summary)?;
         }
-        Cmd::Serve { bind } => {
-            anvil_server::serve(svc, &bind).await?;
+        Cmd::Serve { bind, ui_dir } => {
+            let ui_dir = ui_dir.or_else(|| {
+                std::env::var_os("ANVIL_UI_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
+            anvil_server::serve(svc, &bind, ui_dir).await?;
         }
         Cmd::Mcp => {
             anvil_server::mcp::serve_stdio(&svc)?;

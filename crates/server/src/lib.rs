@@ -1,14 +1,17 @@
 #![allow(clippy::print_stderr, reason = "daemon prints listening address to stderr")]
 
 pub mod api;
+mod browse;
 pub mod git_http;
 pub mod mcp;
+mod ui;
 
 use anvil_core::AnvilService;
 use anyhow::Result;
 use api::AppState;
 use axum::Router;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -20,17 +23,29 @@ pub fn build_router(service: Arc<AnvilService>) -> (Router, broadcast::Sender<()
     };
     let router = Router::new()
         .merge(api::router())
+        .merge(browse::router())
         .merge(git_http::router())
         .merge(mcp::router())
         .with_state(state);
     (router, events_tx)
 }
 
-pub async fn serve(service: Arc<AnvilService>, bind: &str) -> Result<()> {
+/// Serve the API, git and MCP routes; with `ui_dir`, also serve the SPA from it (see [`ui`]).
+pub async fn serve(service: Arc<AnvilService>, bind: &str, ui_dir: Option<PathBuf>) -> Result<()> {
     let (router, _) = build_router(service);
+    let router = match &ui_dir {
+        Some(dir) => {
+            anyhow::ensure!(dir.is_dir(), "--ui-dir {} is not a directory", dir.display());
+            ui::attach(router, dir.clone())
+        }
+        None => router,
+    };
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("anvil listening on http://{addr}");
+    if let Some(dir) = &ui_dir {
+        eprintln!("anvil serving ui from {}", dir.display());
+    }
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             drop(tokio::signal::ctrl_c().await);
@@ -98,6 +113,181 @@ mod tests {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("expected tools array"))?;
         assert_eq!(tools.len(), 14);
+        Ok(())
+    }
+
+    async fn get(app: &Router, uri: &str) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+            .await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+        Ok((status, headers, bytes.to_vec()))
+    }
+
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("anvil-srv-{tag}-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        dir
+    }
+
+    /// `demo` repo with `main` (README.md, src/a.rs) and `drover/issue-3` one commit ahead.
+    fn seeded_app(tag: &str) -> Result<(PathBuf, Router)> {
+        let base = unique_dir(tag);
+        let forge = base.join("forge");
+        let work = base.join("work");
+        let svc = Arc::new(AnvilService::open_memory(forge.clone())?);
+        svc.create_repo("demo", "main", "test")?;
+        std::fs::create_dir_all(work.join("src"))?;
+        git(&work, &["init", "-b", "main"])?;
+        git(&work, &["config", "user.name", "t"])?;
+        git(&work, &["config", "user.email", "t@local"])?;
+        std::fs::write(work.join("README.md"), "# hi\n")?;
+        std::fs::write(work.join("src/a.rs"), "a\n")?;
+        git(&work, &["add", "."])?;
+        git(&work, &["commit", "-m", "init"])?;
+        git(&work, &["checkout", "-b", "drover/issue-3"])?;
+        std::fs::write(work.join("src/a.rs"), "a\nb\n")?;
+        git(&work, &["commit", "-am", "more"])?;
+        git(
+            &work,
+            &[
+                "push",
+                &forge.join("demo.git").to_string_lossy(),
+                "main",
+                "drover/issue-3",
+            ],
+        )?;
+        let (app, _) = build_router(svc);
+        Ok((base, app))
+    }
+
+    async fn get_json(app: &Router, uri: &str) -> Result<Value> {
+        let (s, _, b) = get(app, uri).await?;
+        anyhow::ensure!(s == StatusCode::OK, "{uri}: {s} {}", String::from_utf8_lossy(&b));
+        Ok(serde_json::from_slice(&b)?)
+    }
+
+    #[tokio::test]
+    async fn browse_branches_tree_blob_over_http() -> Result<()> {
+        let (base, app) = seeded_app("browse-tree")?;
+        let br = get_json(&app, "/api/v1/repos/demo/branches").await?;
+        assert_eq!(br.pointer("/0/name"), Some(&json!("main")));
+        assert_eq!(br.pointer("/0/default"), Some(&json!(true)));
+        assert_eq!(br.pointer("/1/ahead"), Some(&json!(1)));
+        assert_eq!(br.pointer("/1/behind"), Some(&json!(0)));
+
+        let t = get_json(&app, "/api/v1/repos/demo/tree/main").await?;
+        assert_eq!(t.pointer("/entries/0/kind"), Some(&json!("tree")));
+        assert_eq!(t.pointer("/readme/content"), Some(&json!("# hi\n")));
+        let sub = get_json(&app, "/api/v1/repos/demo/tree/drover/issue-3/src").await?;
+        assert_eq!(sub.pointer("/entries/0/path"), Some(&json!("src/a.rs")));
+
+        let bl = get_json(&app, "/api/v1/repos/demo/blob/drover%2Fissue-3/src/a.rs").await?;
+        assert_eq!(bl.pointer("/lines"), Some(&json!(2)));
+        assert_eq!(bl.pointer("/binary"), Some(&json!(false)));
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browse_commits_commit_compare_over_http() -> Result<()> {
+        let (base, app) = seeded_app("browse-log")?;
+        let log = get_json(&app, "/api/v1/repos/demo/commits/drover/issue-3?limit=1").await?;
+        assert_eq!(log.pointer("/commits/0/summary"), Some(&json!("more")));
+        assert_eq!(log.pointer("/has_more"), Some(&json!(true)));
+        let sha = log
+            .pointer("/commits/0/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("no sha"))?
+            .to_string();
+
+        let c = get_json(&app, &format!("/api/v1/repos/demo/commit/{sha}")).await?;
+        assert_eq!(c.pointer("/sha"), Some(&json!(sha)));
+        assert_eq!(c.pointer("/files/0/additions"), Some(&json!(1)));
+        assert!(c
+            .pointer("/diff")
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.contains("+b")));
+
+        let cmp = get_json(&app, "/api/v1/repos/demo/compare/main...drover/issue-3").await?;
+        assert_eq!(cmp.pointer("/ahead_by"), Some(&json!(1)));
+        assert_eq!(cmp.pointer("/stats/files_changed"), Some(&json!(1)));
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browse_errors_map_to_status_codes() -> Result<()> {
+        let (base, app) = seeded_app("browse-err")?;
+        for (uri, want) in [
+            ("/api/v1/repos/demo/tree/main/nope", StatusCode::NOT_FOUND),
+            ("/api/v1/repos/nope/branches", StatusCode::NOT_FOUND),
+            ("/api/v1/repos/demo/tree/main/%2e%2e/x", StatusCode::BAD_REQUEST),
+            ("/api/v1/repos/demo/commit/--all", StatusCode::BAD_REQUEST),
+            ("/api/v1/repos/demo/compare/main", StatusCode::BAD_REQUEST),
+            ("/api/v1/repos/..%2Fetc/branches", StatusCode::BAD_REQUEST),
+        ] {
+            let (s, _, _) = get(&app, uri).await?;
+            assert_eq!(s, want, "{uri}");
+        }
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ui_dir_serves_assets_with_spa_fallback() -> Result<()> {
+        let base = unique_dir("ui");
+        let ui_dir = base.join("ui");
+        std::fs::create_dir_all(ui_dir.join("assets"))?;
+        std::fs::write(ui_dir.join("index.html"), "<!doctype html><div id=app></div>")?;
+        std::fs::write(ui_dir.join("assets/app.js"), "console.log(1)")?;
+        std::fs::write(base.join("secret.txt"), "nope")?;
+        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
+        let (app, _) = build_router(svc);
+        let app = ui::attach(app, ui_dir);
+
+        let (s, h, b) = get(&app, "/assets/app.js").await?;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b, b"console.log(1)");
+        assert_eq!(
+            h.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            h.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store, must-revalidate")
+        );
+
+        for spa in [
+            "/",
+            "/demo/pulls/3",
+            "/demo/issues/1",
+            "/demo/tree/main/src/lib.rs",
+            "/../secret.txt",
+        ] {
+            let (s, h, b) = get(&app, spa).await?;
+            assert_eq!(s, StatusCode::OK, "{spa}");
+            assert!(b.starts_with(b"<!doctype html>"), "{spa}");
+            assert_eq!(
+                h.get("cache-control").and_then(|v| v.to_str().ok()),
+                Some("no-store, must-revalidate")
+            );
+        }
+
+        let (s, _, _) = get(&app, "/api/v1/health").await?;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, b) = get(&app, "/api/v1/nope").await?;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(!b.starts_with(b"<!doctype html>"));
+        let (s, _, _) = get(&app, "/git").await?;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
