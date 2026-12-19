@@ -4,7 +4,7 @@ use crate::model::{
     AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, ImportSummary, Issue, IssueComment, LineAnchor,
     PullRequest, RepoInfo, WebhookSub,
 };
-use crate::{browse, db, protect, webhook};
+use crate::{browse, db, diff_lines, protect, webhook};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -249,7 +249,8 @@ impl AnvilService {
         })
     }
 
-    /// Comment on PR `number`; with `anchor`, on one line of its diff. Errors when the PR doesn't exist.
+    /// Comment on PR `number`; with `anchor`, on one line of its diff. Errors when the PR doesn't exist, or when
+    /// `anchor` names a file or line the PR's current diff (base...head) doesn't show.
     pub fn add_pr_comment(
         &self,
         repo: &str,
@@ -261,6 +262,17 @@ impl AnvilService {
         git::validate_repo_name(repo)?;
         if body.trim().is_empty() {
             bail!("comment body is empty");
+        }
+        if let Some(a) = anchor {
+            let diff = self.pr_diff(repo, number)?;
+            if !diff_lines::diff_shows(&diff, a) {
+                bail!(
+                    "PR {repo} #{number}'s diff has no {} line {} in `{}`",
+                    a.side,
+                    a.line,
+                    a.file_path
+                );
+            }
         }
         let comment = self.with_store(|s| {
             s.get_pr(repo, number)?;

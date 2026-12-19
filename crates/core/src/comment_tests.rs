@@ -51,9 +51,9 @@ fn line_anchor_validates_fields() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
-    let base = temp_dir("pr");
+/// A service with repo `demo` and an open PR `feat` → `main` whose diff turns `a.rs` from `a` into `a` + `b`.
+fn demo_pr(tag: &str) -> Result<(PathBuf, AnvilService, u64)> {
+    let base = temp_dir(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?;
     svc.create_repo("demo", "main", "test")?;
@@ -71,19 +71,25 @@ fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
     git(&work, &["push", "-q", &origin, "main", "feat"])?;
     let pr = svc.create_pr("demo", None, "feat", "main", "Add b", "", "test")?;
 
-    let general = svc.add_pr_comment("demo", pr.number, "alice", "looks good", None)?;
+    Ok((base, svc, pr.number))
+}
+
+#[test]
+fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
+    let (base, svc, number) = demo_pr("pr")?;
+    let general = svc.add_pr_comment("demo", number, "alice", "looks good", None)?;
     assert_eq!(
         (general.file_path.as_deref(), general.line, general.side.as_deref()),
         (None, None, None)
     );
     let anchor = AnvilService::line_anchor(Some("a.rs"), Some(2), Some("new"))?;
-    let inline = svc.add_pr_comment("demo", pr.number, "bob", "nit: b?", anchor.as_ref())?;
+    let inline = svc.add_pr_comment("demo", number, "bob", "nit: b?", anchor.as_ref())?;
     assert_eq!(inline.file_path.as_deref(), Some("a.rs"));
 
-    let listed = svc.list_pr_comments("demo", pr.number)?;
+    let listed = svc.list_pr_comments("demo", number)?;
     assert_eq!(listed, vec![general.clone(), inline]);
     assert_eq!(
-        svc.list_comments("demo", pr.number)?.len(),
+        svc.list_comments("demo", number)?.len(),
         2,
         "issue endpoint sees the same thread"
     );
@@ -96,7 +102,7 @@ fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
     assert!(svc.add_pr_comment("demo", 999, "x", "hi", None).is_err(), "unknown PR");
     assert!(svc.list_pr_comments("demo", 999).is_err(), "unknown PR");
     assert!(
-        svc.add_pr_comment("demo", pr.number, "x", "  ", None).is_err(),
+        svc.add_pr_comment("demo", number, "x", "  ", None).is_err(),
         "empty body"
     );
     let kinds: Vec<String> = svc
@@ -105,6 +111,33 @@ fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
         .map(|e| e.kind)
         .collect();
     assert!(kinds.iter().any(|k| k == "pr.commented"), "{kinds:?}");
+    drop(std::fs::remove_dir_all(&base));
+    Ok(())
+}
+
+#[test]
+fn pr_comment_anchors_must_be_in_the_diff() -> Result<()> {
+    let (base, svc, number) = demo_pr("anchor")?;
+    // Anchors must point at a line the PR diff shows: `a.rs` is `a` (context) then `+b`.
+    for (path, line, side) in [
+        ("does/not/exist.rs", 1, "new"),
+        ("a.rs", 99_999, "new"),
+        ("a.rs", 2, "old"),
+        ("a.rs", 3, "new"),
+    ] {
+        let anchor = AnvilService::line_anchor(Some(path), Some(line), Some(side))?;
+        let err = svc.add_pr_comment("demo", number, "x", "orphan", anchor.as_ref());
+        assert!(err.is_err(), "{path}:{line} {side} is not in the diff");
+    }
+    let context = AnvilService::line_anchor(Some("a.rs"), Some(1), Some("old"))?;
+    assert!(svc
+        .add_pr_comment("demo", number, "x", "context line", context.as_ref())
+        .is_ok());
+    assert_eq!(
+        svc.list_pr_comments("demo", number)?.len(),
+        1,
+        "rejected anchors store nothing"
+    );
     drop(std::fs::remove_dir_all(&base));
     Ok(())
 }

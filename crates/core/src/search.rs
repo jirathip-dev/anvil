@@ -59,9 +59,19 @@ pub struct GlobalSearch {
     pub query: String,
     pub files: Vec<FileHit>,
     pub matches: Vec<LineMatch>,
+    /// `true` when either list hit the limit and more results exist in some repo.
     pub truncated: bool,
     /// Repos that were searched (empty repos without a default branch are skipped).
     pub repos_searched: usize,
+    /// Repos that could not be searched (corrupt or unreadable); their results are missing, the rest are kept.
+    pub repos_failed: Vec<RepoFailure>,
+}
+
+/// A repo the cross-repo search had to skip, and why.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RepoFailure {
+    pub repo: String,
+    pub error: String,
 }
 
 /// Validate a search query: 1..=[`MAX_QUERY_BYTES`] bytes, not blank, no control characters.
@@ -99,19 +109,23 @@ pub fn search_repo(
         .filter(|r| !r.is_empty())
         .map_or_else(|| repo.default_branch(), ToString::to_string);
     let commit = repo.resolve_commit(&git_ref)?;
-    let found = search_commit(&repo, &commit, query, limit, limit)?;
+    let (files, files_more) = search_files(&repo, &commit, query, limit)?;
+    let (matches, matches_more) = search_lines(&repo, &commit, query, limit)?;
     Ok(RepoSearch {
         repo: repo.name.clone(),
         git_ref,
         commit,
         query: query.to_string(),
-        files: found.files,
-        matches: found.matches,
-        truncated: found.truncated,
+        files,
+        matches,
+        truncated: files_more || matches_more,
     })
 }
 
 /// Search every hosted bare repo at its default branch, in repo-name order, until both lists hold `limit` rows.
+///
+/// Once a list is full, later repos are still probed for one more hit of that kind so `truncated` is only set when
+/// more results really exist. A repo that fails is recorded in `repos_failed` and skipped, never failing the search.
 pub fn search_all(forge_dir: &Path, query: &str, limit: Option<usize>) -> BrowseResult<GlobalSearch> {
     validate_query(query)?;
     let limit = clamp_limit(limit);
@@ -122,56 +136,60 @@ pub fn search_all(forge_dir: &Path, query: &str, limit: Option<usize>) -> Browse
         matches: Vec::new(),
         truncated: false,
         repos_searched: 0,
+        repos_failed: Vec::new(),
     };
+    let (mut files_more, mut matches_more) = (false, false);
     for bare in repos {
-        let file_room = limit.saturating_sub(out.files.len());
-        let match_room = limit.saturating_sub(out.matches.len());
-        if file_room == 0 && match_room == 0 {
-            out.truncated = true;
+        if files_more && matches_more {
             break;
         }
-        let Ok(repo) = Repo::open(forge_dir, &bare.name) else {
-            continue;
+        let opened =
+            Repo::open(forge_dir, &bare.name).and_then(|r| r.resolve_commit(&bare.default_branch).map(|c| (r, c)));
+        let (repo, commit) = match opened {
+            Ok(found) => found,
+            // Empty repos have no default branch commit yet: nothing to search.
+            Err(BrowseError::NotFound(_)) => continue,
+            Err(e) => {
+                out.repos_failed.push(RepoFailure {
+                    repo: bare.name,
+                    error: e.to_string(),
+                });
+                continue;
+            }
         };
-        // Empty repos have no default branch commit yet: nothing to search.
-        let Ok(commit) = repo.resolve_commit(&bare.default_branch) else {
-            continue;
+        // A list with no room left is searched with limit 0: it returns no rows, only whether another hit exists.
+        let files = (!files_more)
+            .then(|| search_files(&repo, &commit, query, limit.saturating_sub(out.files.len())))
+            .transpose();
+        let matches = (!matches_more)
+            .then(|| search_lines(&repo, &commit, query, limit.saturating_sub(out.matches.len())))
+            .transpose();
+        let (files, matches) = match (files, matches) {
+            (Ok(f), Ok(m)) => (f, m),
+            (Err(e), _) | (_, Err(e)) => {
+                out.repos_failed.push(RepoFailure {
+                    repo: bare.name,
+                    error: e.to_string(),
+                });
+                continue;
+            }
         };
-        let found = search_commit(&repo, &commit, query, file_room, match_room)?;
         out.repos_searched = out.repos_searched.saturating_add(1);
-        out.truncated |= found.truncated;
-        out.files.extend(found.files);
-        out.matches.extend(found.matches);
+        if let Some((rows, more)) = files {
+            files_more |= more;
+            out.files.extend(rows);
+        }
+        if let Some((rows, more)) = matches {
+            matches_more |= more;
+            out.matches.extend(rows);
+        }
     }
+    out.truncated = files_more || matches_more;
     Ok(out)
 }
 
-struct Found {
-    files: Vec<FileHit>,
-    matches: Vec<LineMatch>,
-    truncated: bool,
-}
-
-/// Filename and content hits at `commit`, at most `file_limit` / `match_limit` of each (`0` skips that search).
-fn search_commit(repo: &Repo, commit: &str, query: &str, file_limit: usize, match_limit: usize) -> BrowseResult<Found> {
-    let (files, files_full) = if file_limit > 0 {
-        search_files(repo, commit, query, file_limit)?
-    } else {
-        (Vec::new(), false)
-    };
-    let (matches, matches_full) = if match_limit > 0 {
-        search_lines(repo, commit, query, match_limit)?
-    } else {
-        (Vec::new(), false)
-    };
-    Ok(Found {
-        files,
-        matches,
-        truncated: files_full || matches_full,
-    })
-}
-
-/// Paths at `commit` containing `query` (case-insensitive), at most `limit`; `true` when more exist.
+/// Paths at `commit` containing `query` (case-insensitive), at most `limit`; `true` when more exist. With `limit`
+/// 0 it returns no rows and only reports whether any hit exists.
 fn search_files(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseResult<(Vec<FileHit>, bool)> {
     let needle = query.to_lowercase();
     let args = ["ls-tree", "-r", "-z", "--name-only", "--end-of-options", commit];
@@ -197,7 +215,7 @@ fn search_files(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseR
 }
 
 /// Lines of text files at `commit` containing `query` literally (case-insensitive), at most `limit`; `true` when
-/// more exist.
+/// more exist. With `limit` 0 it returns no rows and only reports whether any hit exists.
 fn search_lines(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseResult<(Vec<LineMatch>, bool)> {
     // `<commit>:<path>\0<line>\0<text>\n` per match with `-z`; `-I` skips binary files.
     let args = [
@@ -512,6 +530,62 @@ mod tests {
         assert_eq!(capped.matches.len(), 1);
         assert_eq!(capped.files.len(), 1);
         assert!(capped.truncated);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn global_truncated_is_set_only_when_a_later_repo_has_more() -> Result<()> {
+        let (base, forge) = fixture("global-truncated")?;
+        // alpha fills `matches` exactly at 3; beta's NEEDLE line is a fourth hit that must flag truncation.
+        let full = search_all(&forge, "needle", Some(3))?;
+        assert_eq!(full.matches.len(), 3);
+        assert!(full.matches.iter().all(|m| m.repo == "alpha"));
+        assert_eq!(full.files.len(), 1, "beta is still searched for files");
+        assert!(full.truncated, "beta has a fourth content hit");
+
+        // Every hit fits: nothing is left over, so not truncated.
+        let exact = search_all(&forge, "needle", Some(4))?;
+        assert_eq!((exact.matches.len(), exact.files.len()), (4, 1));
+        assert!(!exact.truncated);
+
+        // Both lists full after alpha but no later repo has more hits: not truncated.
+        let widget = search_all(&forge, "widget", Some(1))?;
+        assert_eq!((widget.files.len(), widget.matches.len()), (1, 1));
+        assert!(!widget.truncated);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn global_search_skips_and_reports_a_failing_repo() -> Result<()> {
+        let (base, forge) = fixture("global-failing")?;
+        // `corrupt` has a valid default-branch commit whose root tree object is gone, so git fails on it.
+        let corrupt = forge.join("corrupt.git");
+        git(&forge, &["init", "-q", "--bare", "-b", "main", "corrupt.git"])?;
+        git(
+            &base.join("work-beta"),
+            &["push", "-q", &corrupt.to_string_lossy(), "main"],
+        )?;
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&corrupt)
+            .args(["rev-parse", "main^{tree}"])
+            .output()?;
+        let tree = String::from_utf8(out.stdout)?.trim().to_string();
+        let (dir, file) = tree.split_at(2);
+        std::fs::remove_file(corrupt.join("objects").join(dir).join(file))?;
+
+        let g = search_all(&forge, "needle", None)?;
+        assert_eq!(g.repos_searched, 2);
+        let failed: Vec<&str> = g.repos_failed.iter().map(|f| f.repo.as_str()).collect();
+        assert_eq!(failed, vec!["corrupt"]);
+        let repos: Vec<&str> = g.matches.iter().map(|m| m.repo.as_str()).collect();
+        assert_eq!(
+            repos,
+            vec!["alpha", "alpha", "alpha", "beta"],
+            "other repos still return results"
+        );
         drop(std::fs::remove_dir_all(&base));
         Ok(())
     }

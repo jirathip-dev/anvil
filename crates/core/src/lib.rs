@@ -2,6 +2,7 @@ pub mod browse;
 #[cfg(test)]
 mod comment_tests;
 pub mod db;
+mod diff_lines;
 pub mod git;
 pub mod model;
 pub mod protect;
