@@ -1,0 +1,153 @@
+# Commands
+
+`anvil` is one binary: the CLI, the server and the MCP server. Every command takes these global flags:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--forge-dir <DIR>` | `~/forge` | Where the bare repos (`<name>.git`) live |
+| `--db <FILE>` | `~/.local/state/anvil/anvil.db` | The SQLite file holding issues, PRs, checks, events, keys |
+| `--json` | off | JSON output for list commands (`repos ls`, `issues ls`, `prs ls`, `timer status`) |
+
+Commands that change state print the new record as JSON and log an event with the actor `cli`.
+
+## Repositories
+
+```sh
+anvil repos ls
+anvil repos create <name> [--default-branch main]
+anvil repos protect <repo>                                  # show the current settings
+anvil repos protect <repo> --branch main --branch 'release/*'   # replace the protected list
+anvil repos protect <repo> --no-protected-branches
+anvil repos protect <repo> --require-check gatekeeper       # replace the required checks
+anvil repos protect <repo> --no-required-checks
+anvil repos protect <repo> --rotate-owner-token             # print a new owner token once
+anvil repos protect --all                                   # install or refresh the hook on every repo
+```
+
+A new repo is created bare under the forge dir with `http.receivepack` on and the protection hook installed.
+With no settings of its own, a repo protects `main`, `master` and `staging`. See
+[Branch protection](#branch-protection) below.
+
+## Issues
+
+```sh
+anvil issues ls <repo> [--all]                 # open issues; --all includes closed
+anvil issues get <repo> <number>               # the issue and its comments
+anvil issues new <repo> --title T [--body B] [--label L]...
+anvil issues comment <repo> <number> <body>
+anvil issues close <repo> <number>
+```
+
+## Pull requests
+
+`anvil prs` and `anvil pr` are the same command.
+
+```sh
+anvil pr ls <repo> [--all]
+anvil pr create --repo <repo> --head <branch> --base <branch> --title T [--body B] [--issue N]
+anvil pr diff <repo> <number>                  # unified diff base...head
+anvil pr merge <repo> <number> [--allow-main]
+```
+
+- `create` takes the repo as a positional argument or as `--repo`. With no `--issue`, the PR links the first
+  issue its body names with a closing keyword (`Fixes #N`, `Closes #N`, `Resolves #N` and their forms) that
+  exists in the repo.
+- `merge` makes a `--no-ff` merge commit in a scratch clone and pushes it to the base branch. It refuses:
+  - a base of `main` or `master` without `--allow-main`;
+  - when a required check is not `pass` on the PR's live head commit;
+  - when the head branch moved after the checks were read (retry the merge).
+
+## Branch protection
+
+Protection lives in each bare repo's `hooks/pre-receive`, a POSIX shell script anvil writes, so it covers local
+filesystem pushes and Git Smart HTTP alike. On a protected branch it:
+
+- always refuses deletion and force-pushes (non-fast-forward updates);
+- refuses direct pushes, except anvil's own merge (`anvil pr merge`) or a push carrying the repo's owner token;
+- refuses creating the branch by direct push, except while the repo has no branches yet (so a fresh repo can be
+  seeded) or with the owner token.
+
+Feature branches match no pattern and the hook exits at once. A `pre-receive` hook that was there before anvil's is
+kept as `pre-receive.chained` and runs after anvil's checks pass. `anvil serve` reinstalls the hook on every repo at
+start.
+
+The owner token is for promotions and hotfixes. Only its sha256 is stored; give it on a push as either:
+
+```sh
+git push -o anvil-owner-token=<token> origin staging:main     # local and Smart HTTP
+ANVIL_OWNER_TOKEN=<token> git push origin staging:main        # local filesystem remotes
+```
+
+Required checks (`--require-check`) are read from the checks recorded for the PR's head commit
+(`POST /api/v1/repos/{repo}/checks/{sha}` or the `anvil_check_set` MCP tool); nothing is re-run.
+
+## Mirrors
+
+```sh
+anvil mirror <repo> <remote-url> [--branch main] [--no-leak-check]
+```
+
+Pushes `refs/heads/<branch>` to the remote. First it scans the branch for strings that look like GitHub, OpenAI,
+Anthropic or AWS access keys and PEM private keys, and refuses to push when any match. `--no-leak-check` skips the
+scan; use it only when you know why it matched.
+
+## Webhooks and agent keys
+
+```sh
+anvil webhook ls
+anvil webhook add <url> [--repo R] [--event E]... [--secret S]
+anvil webhook rm <id>
+
+anvil key create <name>       # prints a Bearer key once; only its hash is stored
+anvil key ls
+anvil key revoke <name>
+```
+
+A webhook with no `--event` (or with `*`) gets every event; with no `--repo`, every repo. See
+[Webhooks](api.md#webhooks) for the payload and signature.
+
+## Serving
+
+```sh
+anvil serve [--bind 127.0.0.1:7781] [--ui-dir DIR]
+anvil mcp                     # MCP over stdio
+```
+
+`serve` runs the REST API, the event stream, Git Smart HTTP and MCP over HTTP on one port. With `--ui-dir` (or
+`ANVIL_UI_DIR`) it also serves a single-page app from that directory, falling back to its `index.html`; API, git
+and MCP routes win.
+
+## The background service
+
+```sh
+anvil timer install [--bind 127.0.0.1:7781] [--force]
+anvil timer status [--bind 127.0.0.1:7781] [--json]
+```
+
+`install` writes and loads the user job `dev.anvil.serve` (launchd on macOS, systemd on Linux) running this
+binary's `serve`, with the global `--forge-dir` and `--db` made absolute. It is idempotent; `--force` replaces a
+job file that has other contents. `status` says whether the job is written, current and loaded, and how to fix it.
+
+## Self-update
+
+```sh
+anvil self-update [--channel main|staging] [--tag TAG] [--dry-run] [--force] [--no-restart]
+                  [--bin PATH] [--ui-dir DIR] [--repo OWNER/NAME] [--ui-repo OWNER/NAME]
+```
+
+- Finds the channel's newest published release (`build-<sha7>` for `main`, the `build-staging-<sha7>` prerelease
+  for `staging`; drafts are skipped) on `jirathip-dev/anvil`, or the release `--tag` names. It uses the `gh` CLI.
+- Downloads `anvil-<target>` beside the binary as `anvil.new`, checks it against the release's `SHA256SUMS` and
+  against its own `--version`, keeps the old one as `anvil.old` and renames the new one into place.
+- Restarts `dev.anvil.serve` if it is loaded, unless `--no-restart`. Does nothing when the running build already
+  is the release's, unless `--force`.
+- `--ui-dir` also installs the newest `anvil-ui-dist.tar.gz` from `jirathip-dev/anvil-ui` into that directory
+  (`index.html` at the tarball's root or under one leading `dist/`).
+
+## Import
+
+```sh
+anvil import-drover <v1-state.db>
+```
+
+Imports issues, comments and PRs from a drover v1 SQLite state file and prints a summary.

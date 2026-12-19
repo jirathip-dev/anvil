@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the HTTP
+  API and the MCP tools (#17).
+
+### Changed
+
+- anvil is now dual-licensed `MIT OR Apache-2.0`, and the crates name their repository (#17).
+
+## [0.1.0]
+
+The first version: a headless local git forge in one binary.
+
+### Added
+
+- Bare repositories under a forge dir, served over Git Smart HTTP.
+- Issues, comments, pull requests, commit checks and an event log in one SQLite file, with an import from drover
+  v1's state file.
+- A REST API under `/api/v1`, a server-sent event stream and HMAC-SHA256-signed webhooks.
+- An MCP server with 14 tools over stdio and Streamable HTTP, with per-agent Bearer keys.
+- A read-only browse API for branches, trees, blobs, commits and compares, and `--ui-dir` to serve anvil-ui (#3, #6).
+- Branch protection: a generated `pre-receive` hook that refuses force-pushes, deletions and direct pushes to
+  protected branches, an owner token for promotions, and required checks on merge (#9, #10).
+- Mirroring a branch to an external remote behind a secret-leak scan.
+- GitHub release builds, `anvil self-update` with an optional anvil-ui sync, and `anvil timer install|status` for
+  the `dev.anvil.serve` user job (#7, #8, #15).
