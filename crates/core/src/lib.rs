@@ -4,6 +4,7 @@ pub mod git;
 pub mod model;
 pub mod protect;
 pub mod service;
+pub mod stats;
 pub mod webhook;
 
 pub use service::AnvilService;

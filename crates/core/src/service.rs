@@ -1,9 +1,11 @@
+use crate::browse::{BrowseError, BrowseResult};
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
     AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, ImportSummary, Issue, IssueComment, PullRequest,
     RepoInfo, WebhookSub,
 };
+use crate::stats::{self, ChecksSummary, RepoStats, StatsReport, STATS_VERSION};
 use crate::{db, protect, webhook};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -51,6 +53,9 @@ fn parse_issue_token(token: &str, repo: &str) -> Option<u64> {
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse::<u64>().ok().filter(|n| *n > 0)
 }
+
+/// Commits whose stats stay cached per repo; older rows are pruned on write.
+const STATS_CACHE_PER_REPO: u32 = 32;
 
 pub struct AnvilService {
     pub forge_dir: PathBuf,
@@ -514,6 +519,43 @@ impl AnvilService {
             &json!({ "sha": sha, "name": name, "state": run.state }),
         );
         Ok(run)
+    }
+
+    /// Code stats for `git_ref` (the repo's default branch when `None`), cached per resolved commit SHA so repeat
+    /// loads skip the tree walk; the commit's check summary is always read live.
+    pub fn repo_stats(&self, repo: &str, git_ref: Option<&str>) -> BrowseResult<StatsReport> {
+        let (git_ref, commit) = stats::resolve(&self.forge_dir, repo, git_ref)?;
+        let cached = self.cached_stats(repo, &commit);
+        let hit = cached.is_some();
+        let (stats, computed_at) = if let Some(found) = cached {
+            found
+        } else {
+            let st = stats::compute(&self.forge_dir, repo, &commit)?;
+            if let Ok(data) = serde_json::to_string(&st) {
+                // A failed cache write only costs a recompute on the next load.
+                drop(self.with_store(|s| s.put_repo_stats(repo, &commit, STATS_VERSION, &data, STATS_CACHE_PER_REPO)));
+            }
+            (st, AnvilStore::now_ts())
+        };
+        let runs = self
+            .list_checks(repo, &commit)
+            .map_err(|e| BrowseError::Git(e.to_string()))?;
+        Ok(StatsReport {
+            git_ref,
+            cached: hit,
+            computed_at,
+            stats,
+            checks: ChecksSummary::from_runs(runs),
+        })
+    }
+
+    /// Stats cached for `(repo, commit)` by the current stats version; an unreadable or outdated row is a miss.
+    fn cached_stats(&self, repo: &str, commit: &str) -> Option<(RepoStats, i64)> {
+        let (data, computed_at) = self
+            .with_store(|s| s.get_repo_stats(repo, commit, STATS_VERSION))
+            .ok()
+            .flatten()?;
+        serde_json::from_str(&data).ok().map(|st| (st, computed_at))
     }
 
     pub fn mirror_push(

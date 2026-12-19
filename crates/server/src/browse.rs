@@ -1,4 +1,5 @@
-//! Read-only git browsing endpoints under `/api/v1/repos/{repo}/…`, backed by `anvil_core::browse`.
+//! Read-only git browsing endpoints under `/api/v1/repos/{repo}/…`, backed by `anvil_core::browse`, plus the
+//! per-commit cached code stats endpoint (`/stats/{ref}`).
 
 use crate::api::{ApiError, AppState};
 use anvil_core::browse::{self, BrowseError, DEFAULT_LOG_LIMIT};
@@ -9,6 +10,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -18,6 +20,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/commits/{*git_ref}", get(commits))
         .route("/api/v1/repos/{repo}/commit/{sha}", get(commit))
         .route("/api/v1/repos/{repo}/compare/{*spec}", get(compare))
+        .route("/api/v1/repos/{repo}/stats", get(stats_default))
+        .route("/api/v1/repos/{repo}/stats/{*git_ref}", get(stats))
 }
 
 impl From<BrowseError> for ApiError {
@@ -87,4 +91,24 @@ async fn compare(
 ) -> Result<Json<Value>, ApiError> {
     let limit = q.limit.unwrap_or(browse::MAX_LOG_LIMIT);
     run(&st, move |fd| browse::compare(&fd, &repo, &spec, limit)).await
+}
+
+/// Code stats for `git_ref`, or the repo's default branch when `None`; cached per commit in the service.
+async fn repo_stats(st: &AppState, repo: String, git_ref: Option<String>) -> Result<Json<Value>, ApiError> {
+    let service = Arc::clone(&st.service);
+    let out = tokio::task::spawn_blocking(move || service.repo_stats(&repo, git_ref.as_deref()))
+        .await
+        .map_err(ApiError::internal)??;
+    Ok(Json(serde_json::to_value(out).map_err(ApiError::internal)?))
+}
+
+async fn stats_default(State(st): State<AppState>, Path(repo): Path<String>) -> Result<Json<Value>, ApiError> {
+    repo_stats(&st, repo, None).await
+}
+
+async fn stats(
+    State(st): State<AppState>,
+    Path((repo, git_ref)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    repo_stats(&st, repo, Some(git_ref)).await
 }
