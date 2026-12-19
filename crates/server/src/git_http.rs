@@ -101,6 +101,11 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
     }
 
     if method == "POST" && rest.ends_with("git-receive-pack") && status.is_success() {
+        if let Some(repo) = pushed_repo(&rest) {
+            let service = std::sync::Arc::clone(&st.service);
+            // Best-effort: reads also resolve the live tip, so a failed sweep self-heals on next read.
+            drop(tokio::task::spawn_blocking(move || service.sync_pr_heads(&repo, "git-push")).await);
+        }
         st.notify();
     }
 
@@ -108,4 +113,23 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
         .status(status)
         .body(Body::from(resp_body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Repo name from a Smart HTTP path such as `drover.git/git-receive-pack`.
+fn pushed_repo(rest: &str) -> Option<String> {
+    let (repo_dir, _) = rest.trim_start_matches('/').split_once('/')?;
+    repo_dir.strip_suffix(".git").map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pushed_repo;
+
+    #[test]
+    fn pushed_repo_parses_receive_pack_path() {
+        assert_eq!(pushed_repo("drover.git/git-receive-pack").as_deref(), Some("drover"));
+        assert_eq!(pushed_repo("/anvil.git/git-receive-pack").as_deref(), Some("anvil"));
+        assert_eq!(pushed_repo("git-receive-pack"), None);
+        assert_eq!(pushed_repo("drover/git-receive-pack"), None);
+    }
 }

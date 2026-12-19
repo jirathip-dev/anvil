@@ -167,31 +167,69 @@ impl AnvilService {
         Ok(comment)
     }
 
-    fn refresh_open_pr_head(&self, pr: &mut PullRequest) {
+    /// Make an open PR's `head_sha` follow its head branch in the bare repo.
+    ///
+    /// Pushes can land via Smart HTTP or straight into the bare repo on disk, so the branch ref is
+    /// the source of truth. When the tip moved, persist it and emit `pr.synchronize` so consumers
+    /// re-run checks and review at the new head. A missing branch keeps the stored SHA.
+    fn refresh_open_pr_head(&self, pr: &mut PullRequest, actor: &str) -> Result<()> {
         if !pr.state.eq_ignore_ascii_case("open") {
-            return;
+            return Ok(());
         }
-        if let Ok(live_sha) = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch) {
-            if !live_sha.is_empty() && live_sha != pr.head_sha {
-                drop(self.with_store(|s| s.update_pr_head_sha(&pr.repo, pr.number, &live_sha)));
-                pr.head_sha = live_sha;
-            }
+        let Ok(live_sha) = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch) else {
+            return Ok(());
+        };
+        if live_sha.is_empty() || live_sha == pr.head_sha {
+            return Ok(());
         }
+        let before = std::mem::replace(&mut pr.head_sha, live_sha);
+        let moved = self.with_store(|s| s.update_pr_head_sha(&pr.repo, pr.number, &before, &pr.head_sha))?;
+        if moved {
+            self.emit(
+                &pr.repo,
+                "pr.synchronize",
+                actor,
+                &json!({
+                    "number": pr.number,
+                    "head": pr.head_branch,
+                    "base": pr.base_branch,
+                    "before": before,
+                    "sha": pr.head_sha,
+                }),
+            );
+        }
+        Ok(())
     }
 
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
         git::validate_repo_name(repo)?;
         let mut prs = self.with_store(|s| s.list_prs(repo, open_only))?;
         for pr in &mut prs {
-            self.refresh_open_pr_head(pr);
+            self.refresh_open_pr_head(pr, "anvil")?;
         }
         Ok(prs)
+    }
+
+    /// Refresh `head_sha` on every open PR in `repo` (e.g. right after a push) and return the
+    /// PRs whose head moved. Each moved PR emits `pr.synchronize`.
+    pub fn sync_pr_heads(&self, repo: &str, actor: &str) -> Result<Vec<PullRequest>> {
+        git::validate_repo_name(repo)?;
+        let prs = self.with_store(|s| s.list_prs(repo, true))?;
+        let mut moved = Vec::new();
+        for mut pr in prs {
+            let before = pr.head_sha.clone();
+            self.refresh_open_pr_head(&mut pr, actor)?;
+            if pr.head_sha != before {
+                moved.push(pr);
+            }
+        }
+        Ok(moved)
     }
 
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         git::validate_repo_name(repo)?;
         let mut pr = self.with_store(|s| s.get_pr(repo, number))?;
-        self.refresh_open_pr_head(&mut pr);
+        self.refresh_open_pr_head(&mut pr, "anvil")?;
         Ok(pr)
     }
 
