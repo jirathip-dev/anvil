@@ -4,6 +4,7 @@ description = "Anvil HTTP /api/v1, Git Smart HTTP, SSE, and MCP server (stdio + 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [lints]

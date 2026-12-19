@@ -1,4 +1,5 @@
-//! Read-only git browsing endpoints under `/api/v1/repos/{repo}/…`, backed by `anvil_core::browse`.
+//! Read-only git browsing endpoints under `/api/v1/repos/{repo}/…`, backed by `anvil_core::browse`, plus the
+//! per-commit cached code stats endpoint (`/stats/{ref}`).
 
 use crate::api::{ApiError, AppState};
 use anvil_core::browse::{self, BrowseError, DEFAULT_LOG_LIMIT};
@@ -10,6 +11,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -21,6 +23,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/compare/{*spec}", get(compare))
         .route("/api/v1/repos/{repo}/search", get(search_repo))
         .route("/api/v1/search", get(search_all))
+        .route("/api/v1/repos/{repo}/stats", get(stats_default))
+        .route("/api/v1/repos/{repo}/stats/{*git_ref}", get(stats))
 }
 
 impl From<BrowseError> for ApiError {
@@ -116,4 +120,24 @@ async fn search_repo(
 /// `?q=&limit=`: filenames and content across every hosted repo at its default branch.
 async fn search_all(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Result<Json<Value>, ApiError> {
     run(&st, move |fd| search::search_all(&fd, &q.q, q.limit)).await
+}
+
+/// Code stats for `git_ref`, or the repo's default branch when `None`; cached per commit in the service.
+async fn repo_stats(st: &AppState, repo: String, git_ref: Option<String>) -> Result<Json<Value>, ApiError> {
+    let service = Arc::clone(&st.service);
+    let out = tokio::task::spawn_blocking(move || service.repo_stats(&repo, git_ref.as_deref()))
+        .await
+        .map_err(ApiError::internal)??;
+    Ok(Json(serde_json::to_value(out).map_err(ApiError::internal)?))
+}
+
+async fn stats_default(State(st): State<AppState>, Path(repo): Path<String>) -> Result<Json<Value>, ApiError> {
+    repo_stats(&st, repo, None).await
+}
+
+async fn stats(
+    State(st): State<AppState>,
+    Path((repo, git_ref)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    repo_stats(&st, repo, Some(git_ref)).await
 }

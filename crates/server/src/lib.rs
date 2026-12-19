@@ -223,6 +223,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repo_stats_over_http_default_ref_and_cache() -> Result<()> {
+        let (base, app) = seeded_app("stats")?;
+        let s = get_json(&app, "/api/v1/repos/demo/stats").await?;
+        assert_eq!(s.pointer("/ref"), Some(&json!("main")));
+        assert_eq!(s.pointer("/cached"), Some(&json!(false)));
+        assert_eq!(s.pointer("/loc/prod_loc"), Some(&json!(1)));
+        assert_eq!(s.pointer("/loc/docs_loc"), Some(&json!(1)));
+        // README.md and src/a.rs tie at one line each, so the order falls back to the language name.
+        assert_eq!(s.pointer("/languages/1/language"), Some(&json!("Rust")));
+        assert_eq!(s.pointer("/largest_files/0/path"), Some(&json!("src/a.rs")));
+        assert_eq!(s.pointer("/checks/state"), Some(&json!("none")));
+        let again = get_json(&app, "/api/v1/repos/demo/stats/main").await?;
+        assert_eq!(again.pointer("/cached"), Some(&json!(true)));
+        assert_eq!(again.pointer("/commit"), s.pointer("/commit"));
+        let branch = get_json(&app, "/api/v1/repos/demo/stats/drover/issue-3").await?;
+        assert_eq!(branch.pointer("/ref"), Some(&json!("drover/issue-3")));
+        assert_eq!(branch.pointer("/loc/prod_loc"), Some(&json!(2)));
+        let (missing, _, _) = get(&app, "/api/v1/repos/demo/stats/nope").await?;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+        let (no_repo, _, _) = get(&app, "/api/v1/repos/ghost/stats").await?;
+        assert_eq!(no_repo, StatusCode::NOT_FOUND);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn browse_errors_map_to_status_codes() -> Result<()> {
         let (base, app) = seeded_app("browse-err")?;
         for (uri, want) in [

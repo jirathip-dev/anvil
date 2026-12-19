@@ -8,6 +8,7 @@ pub mod model;
 pub mod protect;
 pub mod search;
 pub mod service;
+pub mod stats;
 pub mod webhook;
 
 pub use service::AnvilService;

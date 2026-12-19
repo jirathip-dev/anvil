@@ -277,7 +277,7 @@ impl Repo {
     }
 
     /// Run git and return raw stdout, or `None` when git exits non-zero.
-    fn try_bytes(&self, args: &[&str]) -> BrowseResult<Option<Vec<u8>>> {
+    pub(crate) fn try_bytes(&self, args: &[&str]) -> BrowseResult<Option<Vec<u8>>> {
         let out = self
             .command(args)
             .output()
@@ -285,7 +285,7 @@ impl Repo {
         Ok(out.status.success().then_some(out.stdout))
     }
 
-    fn bytes(&self, args: &[&str]) -> BrowseResult<Vec<u8>> {
+    pub(crate) fn bytes(&self, args: &[&str]) -> BrowseResult<Vec<u8>> {
         let out = self
             .command(args)
             .output()
@@ -346,7 +346,7 @@ impl Repo {
         Ok((out, false))
     }
 
-    fn text(&self, args: &[&str]) -> BrowseResult<String> {
+    pub(crate) fn text(&self, args: &[&str]) -> BrowseResult<String> {
         Ok(String::from_utf8_lossy(&self.bytes(args)?).into_owned())
     }
 
@@ -430,7 +430,7 @@ fn join_path(dir: &str, name: &str) -> String {
 }
 
 /// NUL-sniff only (like git): non-UTF-8 text such as Latin-1 is still shown, decoded lossily.
-fn is_binary(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
 }
 

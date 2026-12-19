@@ -1,0 +1,41 @@
+# Security
+
+Please report a vulnerability privately through
+[GitHub's private vulnerability reporting](https://github.com/jirathip-dev/anvil/security/advisories/new), not in
+a public issue. Include what you found, how to reproduce it and the version (`anvil --version`).
+
+You get an answer within a week. Only the latest release gets fixes.
+
+## The security model
+
+anvil is a forge for one owner and their agents on machines they control. Know what it does and does not guard.
+
+### Network: localhost or a private network only
+
+- `anvil serve` binds `127.0.0.1:7781` by default. The REST API (`/api/v1`) and Git Smart HTTP (`/git/...`) have
+  **no authentication**: anyone who can reach the port can read every repo, push feature branches, file issues,
+  record checks and merge pull requests.
+- Expose it only on loopback or on a private network you trust, such as a tailnet or a VPN, restricted to your own
+  devices. Never bind it to a public interface or put it behind a public reverse proxy.
+- MCP over HTTP (`/mcp`) needs a Bearer agent key (`anvil key create`). Only the key's sha256 is stored, a key is
+  shown once, and `anvil key revoke` ends it at once. Every MCP call is logged under the key's name.
+
+### Branch protection
+
+- Each repo's `pre-receive` hook runs inside `git receive-pack`, so it holds for Smart HTTP and for local pushes
+  alike. On a protected branch (by default `main`, `master` and `staging`) it refuses deletion, force-pushes and
+  direct pushes.
+- The only ways past it are anvil's own merge, which sets `ANVIL_INTERNAL_MERGE=1` on its push, and the repo's
+  owner token. The daemon strips both variables before it runs git for a client, so over HTTP the token must be
+  sent as `git push -o anvil-owner-token=<token>`. The token is random, shown once, and stored only as its sha256.
+- A merge also needs every required check (`anvil repos protect --require-check`) to be `pass` on the pull
+  request's live head commit, and refuses a `main` or `master` base unless `allow_main` is given.
+- Protection guards against mistakes and misbehaving agents on the network path. It does not guard against someone
+  with a shell as the forge's user: they can edit the hooks or the database directly.
+
+### Mirrors and webhooks
+
+- `anvil mirror` scans the branch for strings that look like access tokens and private keys before it pushes to a
+  remote, and refuses on a hit. The scan is a safety net, not a secret scanner: keep secrets out of the repo.
+- Webhooks are signed with HMAC-SHA256 over the raw body (`X-Anvil-Signature-256`) when given a secret; verify the
+  signature before acting on a payload.
