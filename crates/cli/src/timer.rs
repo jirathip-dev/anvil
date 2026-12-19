@@ -17,8 +17,44 @@ pub(crate) struct ServeArgs {
     pub db: Option<PathBuf>,
 }
 
+impl ServeArgs {
+    /// `forge_dir` and `db` made absolute against this process's cwd: the job runs from `/`, where a relative path
+    /// would name another directory.
+    pub fn absolute(bind: String, forge_dir: Option<PathBuf>, db: Option<PathBuf>) -> Result<Self> {
+        let abs = |p: Option<PathBuf>| {
+            p.map(|p| std::path::absolute(&p).with_context(|| format!("resolving {}", p.display())))
+                .transpose()
+        };
+        Ok(Self {
+            bind,
+            forge_dir: abs(forge_dir)?,
+            db: abs(db)?,
+        })
+    }
+
+    /// The `anvil … timer install --force` that writes the job from these args.
+    fn install_command(&self) -> String {
+        let mut cmd = "anvil".to_owned();
+        for (flag, path) in [("--forge-dir", &self.forge_dir), ("--db", &self.db)] {
+            if let Some(p) = path {
+                cmd.push_str(&format!(" {flag} {}", p.display()));
+            }
+        }
+        cmd.push_str(&format!(" timer install --force --bind {}", self.bind));
+        cmd
+    }
+}
+
 /// The `dev.anvil.serve` job running `exe serve` on `args`, logging to `~/.local/state/anvil/serve.log`.
 pub(crate) fn serve_job(exe: &Path, args: &ServeArgs, home: &Path) -> Result<Job> {
+    for path in [&args.forge_dir, &args.db].into_iter().flatten() {
+        if !path.is_absolute() {
+            bail!(
+                "{} is relative; the job runs from `/`, so give an absolute path",
+                path.display()
+            );
+        }
+    }
     let mut words: Vec<OsString> = vec![exe.into(), "serve".into(), "--bind".into(), args.bind.clone().into()];
     if let Some(dir) = &args.forge_dir {
         words.extend(["--forge-dir".into(), dir.into()]);
@@ -99,8 +135,9 @@ pub(crate) fn status_json(service: &Service, status: &Status) -> serde_json::Val
     })
 }
 
-/// `status` as lines for a person.
-pub(crate) fn status_lines(service: &Service, status: &Status) -> Vec<String> {
+/// `status` as lines for a person. `args` are the flags `service` was built from: the job is compared against them, so
+/// a job installed with other flags shows as differing, and the fix names those flags rather than silently defaults.
+pub(crate) fn status_lines(service: &Service, status: &Status, args: &ServeArgs) -> Vec<String> {
     let label = service.label();
     let mut lines: Vec<String> = service
         .files()
@@ -114,7 +151,12 @@ pub(crate) fn status_lines(service: &Service, status: &Status) -> Vec<String> {
     }
     match (status.files, status.loaded) {
         (Files::Same, true) => {}
-        (Files::Differs, _) => lines.push("fix: anvil timer install --force".to_owned()),
+        (Files::Differs, _) => {
+            lines.push(format!(
+                "{label}: differs from a job built with these flags; pass the flags it was installed with"
+            ));
+            lines.push(format!("fix: {}", args.install_command()));
+        }
         _ => lines.push("fix: anvil timer install".to_owned()),
     }
     lines
@@ -212,6 +254,30 @@ mod tests {
     }
 
     #[test]
+    fn relative_forge_dir_and_db_are_made_absolute_or_refused() -> Result<()> {
+        let home = Path::new("/home/u");
+        let mut a = args();
+        a.db = Some(PathBuf::from("state/anvil.db"));
+        let err = serve_job(Path::new("/bin/anvil"), &a, home).err().context("refused")?;
+        assert!(err.to_string().contains("state/anvil.db is relative"), "{err}");
+        let cwd = std::env::current_dir()?;
+        let abs = ServeArgs::absolute(
+            DEFAULT_BIND.to_owned(),
+            Some(PathBuf::from("forge")),
+            Some(PathBuf::from("/x.db")),
+        )?;
+        assert_eq!(abs.forge_dir, Some(cwd.join("forge")));
+        assert_eq!(abs.db, Some(PathBuf::from("/x.db")));
+        assert!(serve_job(Path::new("/bin/anvil"), &abs, home).is_ok());
+        let fix = format!(
+            "anvil --forge-dir {} --db /x.db timer install --force --bind 127.0.0.1:7781",
+            cwd.join("forge").display()
+        );
+        assert_eq!(abs.install_command(), fix);
+        Ok(())
+    }
+
+    #[test]
     fn install_is_idempotent_and_status_reads_back() -> Result<()> {
         let home = temp("install")?;
         let calls = Calls::default();
@@ -220,7 +286,7 @@ mod tests {
         assert_eq!(install(&svc, false)?, "dev.anvil.serve: written");
         let st = svc.status()?;
         assert_eq!((st.files, st.loaded, st.pid), (Files::Same, true, Some(42)));
-        assert!(status_lines(&svc, &st).iter().all(|l| !l.starts_with("fix:")));
+        assert!(status_lines(&svc, &st, &args()).iter().all(|l| !l.starts_with("fix:")));
         assert_eq!(svc.install()?, Installed::Unchanged);
         let json = status_json(&svc, &st);
         assert_eq!(json.get("state"), Some(&serde_json::json!("same")));
@@ -241,7 +307,8 @@ mod tests {
         std::fs::write(&path, "<plist>hand-written</plist>")?;
         let st = svc.status()?;
         assert_eq!(st.files, Files::Differs);
-        assert!(status_lines(&svc, &st).contains(&"fix: anvil timer install --force".to_owned()));
+        let fix = "fix: anvil timer install --force --bind 127.0.0.1:7781".to_owned();
+        assert!(status_lines(&svc, &st, &args()).contains(&fix));
         let err = install(&svc, false).err().context("refused")?;
         assert!(err.to_string().contains("--force"), "{err}");
         assert_eq!(std::fs::read_to_string(&path)?, "<plist>hand-written</plist>");

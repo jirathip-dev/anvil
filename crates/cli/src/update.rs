@@ -4,18 +4,25 @@
 //! each with one `anvil-<target>` binary per platform and a `SHA256SUMS`. An update downloads the asset beside the
 //! live binary as `anvil.new`, checks it against `SHA256SUMS`, checks that `anvil.new --version` names the tag's
 //! sha, then renames it over the live binary (one atomic rename; the previous binary stays as `anvil.old`) and
-//! restarts `dev.anvil.serve`. Any failure removes `anvil.new` and keeps the live binary.
+//! restarts `dev.anvil.serve`. Any failure removes `anvil.new` and keeps the live binary. A swap leaves
+//! `anvil.restart-pending` until the restart succeeds, so a failed or skipped restart is retried on the next pass.
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 pub(crate) const SUMS: &str = "SHA256SUMS";
 pub(crate) const UI_ASSET: &str = "anvil-ui-dist.tar.gz";
 /// Marks the release an `--ui-dir` holds, so an unchanged UI is not fetched again.
 pub(crate) const UI_MARKER: &str = ".anvil-ui-release";
+/// Beside the binary while a swapped-in build still waits for its `dev.anvil.serve` restart.
+pub(crate) const RESTART_PENDING: &str = ".restart-pending";
+/// How often a just-written executable that is still busy (`ETXTBSY`) is retried.
+const BUSY_RETRIES: u32 = 6;
 
 /// Which branch's builds to follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -40,6 +47,21 @@ fn is_sha7(s: &str) -> bool {
     s.len() == 7 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// The sha7 in an `anvil --version` line (`anvil 0.1.0 (abc1234)`); `None` for a dev build.
+pub(crate) fn version_sha(text: &str) -> Option<String> {
+    let (_, rest) = text.trim().rsplit_once('(')?;
+    let sha = rest.strip_suffix(')')?;
+    is_sha7(sha).then(|| sha.to_owned())
+}
+
+/// The build sha `exe --version` names, when it runs and is a release build.
+pub(crate) fn build_sha_of(exe: &Path) -> Option<String> {
+    run(Command::new(exe).arg("--version"))
+        .ok()
+        .as_deref()
+        .and_then(version_sha)
+}
+
 /// The commit a `build-…-<sha7>` tag was built from.
 pub(crate) fn tag_sha(tag: &str) -> Option<&str> {
     tag.rsplit('-').next().filter(|s| is_sha7(s))
@@ -56,8 +78,24 @@ pub(crate) trait Releases {
 /// The `gh` CLI, which also reaches private repositories with the host's login.
 pub(crate) struct Gh;
 
+/// `cmd.output()`, retried while the executable is busy: a file just written can stay open for writing in a child
+/// that another thread forked before it was closed, and `exec` fails with `ETXTBSY` until that child execs.
+fn output(cmd: &mut Command) -> io::Result<Output> {
+    let mut wait = Duration::from_millis(20);
+    for _ in 0..BUSY_RETRIES {
+        match cmd.output() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(wait);
+                wait = wait.saturating_mul(2);
+            }
+            done => return done,
+        }
+    }
+    cmd.output()
+}
+
 fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
+    let out = output(cmd).with_context(|| format!("running {cmd:?}"))?;
     if !out.status.success() {
         bail!("{cmd:?} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -175,6 +213,8 @@ pub(crate) struct Plan {
     pub current: Option<String>,
     pub force: bool,
     pub dry_run: bool,
+    /// Leave `dev.anvil.serve` alone; the restart stays pending for the next pass.
+    pub no_restart: bool,
     /// Also sync `anvil-ui`'s dist into this directory.
     pub ui_dir: Option<PathBuf>,
     pub ui_repo: String,
@@ -188,8 +228,9 @@ pub(crate) struct Outcome {
     pub swapped: bool,
 }
 
-/// Runs one pass into `out`: swaps the binary, then calls `restart` (for `dev.anvil.serve`) once it was swapped,
-/// then syncs the UI. The restart comes before the UI so a failed UI sync never leaves the old serve running.
+/// Runs one pass into `out`: swaps the binary, then calls `restart` (for `dev.anvil.serve`) while a swap waits for
+/// one, then syncs the UI. The restart comes before the UI so a failed UI sync never leaves the old serve running, and
+/// a failed restart still lets the UI sync run.
 pub(crate) fn run_pass(
     releases: &dyn Releases,
     plan: &Plan,
@@ -197,11 +238,32 @@ pub(crate) fn run_pass(
     out: &mut Outcome,
 ) -> Result<()> {
     update_binary(releases, plan, out)?;
-    if out.swapped {
-        out.lines.push(restart()?);
+    let restarted = restart_if_pending(plan, restart, out);
+    let ui = match &plan.ui_dir {
+        Some(dir) => update_ui(releases, plan, dir, out),
+        None => Ok(()),
+    };
+    match (restarted, ui) {
+        (Err(r), Err(u)) => Err(r.context(format!("anvil-ui sync also failed: {u:#}"))),
+        (r, u) => r.and(u),
     }
-    if let Some(dir) = &plan.ui_dir {
-        update_ui(releases, plan, dir, out)?;
+}
+
+fn restart_if_pending(plan: &Plan, restart: &mut dyn FnMut() -> Result<String>, out: &mut Outcome) -> Result<()> {
+    let pending = sibling(&plan.exe, RESTART_PENDING);
+    if !out.swapped && !pending.exists() {
+        return Ok(());
+    }
+    let serve = crate::timer::SERVE;
+    if plan.dry_run {
+        out.lines.push(format!("would restart {serve}"));
+    } else if plan.no_restart {
+        out.lines.push(format!(
+            "{serve}: not restarted (--no-restart); the next self-update restarts it"
+        ));
+    } else {
+        out.lines.push(restart()?);
+        remove(&pending)?;
     }
     Ok(())
 }
@@ -235,6 +297,8 @@ fn update_binary(releases: &dyn Releases, plan: &Plan, out: &mut Outcome) -> Res
         fs::copy(&plan.exe, &old).with_context(|| format!("keeping {}", old.display()))?;
     }
     fs::rename(&staged, &plan.exe).with_context(|| format!("swapping in {}", plan.exe.display()))?;
+    let pending = sibling(&plan.exe, RESTART_PENDING);
+    fs::write(&pending, format!("{tag}\n")).with_context(|| format!("writing {}", pending.display()))?;
     out.lines
         .push(format!("anvil: installed {tag} at {}", plan.exe.display()));
     out.swapped = true;
@@ -280,13 +344,36 @@ fn update_ui(releases: &dyn Releases, plan: &Plan, dir: &Path, out: &mut Outcome
         remove(&staged)?;
         return Err(e);
     }
-    remove(&old)?;
-    if dir.exists() {
-        fs::rename(dir, &old).with_context(|| format!("moving aside {}", dir.display()))?;
-    }
-    fs::rename(&staged, dir).with_context(|| format!("swapping in {}", dir.display()))?;
-    remove(&old)?;
+    swap_dir(&staged, dir, &old, &|from, to| fs::rename(from, to), out)?;
     out.lines.push(format!("anvil-ui: synced {tag} into {}", dir.display()));
+    Ok(())
+}
+
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
+
+/// Moves `live` aside to `old` and `staged` into `live`. When the second move fails, `old` goes back to `live`, so the
+/// previous dist keeps serving; an `old` left by an interrupted swap with no `live` is kept for that rollback.
+fn swap_dir(staged: &Path, live: &Path, old: &Path, rename: Rename<'_>, out: &mut Outcome) -> Result<()> {
+    if live.exists() {
+        remove(old)?;
+        rename(live, old).with_context(|| format!("moving aside {}", live.display()))?;
+    }
+    if let Err(e) = rename(staged, live) {
+        let err = anyhow::Error::new(e).context(format!("swapping in {}", live.display()));
+        if old.exists() {
+            if let Err(back) = rename(old, live) {
+                let (live, old) = (live.display(), old.display());
+                return Err(err.context(format!(
+                    "restoring {live} failed too ({back}); the previous dist is at {old}"
+                )));
+            }
+        }
+        return Err(err);
+    }
+    if let Err(e) = remove(old) {
+        out.lines
+            .push(format!("anvil-ui: could not remove {}: {e:#}", old.display()));
+    }
     Ok(())
 }
 
@@ -389,6 +476,7 @@ mod tests {
             current: Some("0000000".to_owned()),
             force: false,
             dry_run: false,
+            no_restart: false,
             ui_dir: None,
             ui_repo: "o/anvil-ui".to_owned(),
         }
@@ -562,6 +650,87 @@ mod tests {
         assert!(err.to_string().contains("no Main build release on o/anvil-ui"), "{err}");
         assert_eq!((out.swapped, restarts), (true, 1));
         assert_eq!(fs::read(&p.exe)?, script(SHA));
+        remove(&dir)
+    }
+
+    #[test]
+    fn version_sha_reads_release_builds_only() {
+        assert_eq!(version_sha("anvil 0.1.0 (abc1234)\n"), Some(SHA.to_owned()));
+        assert_eq!(version_sha("anvil 0.1.0 (dev)"), None);
+        assert_eq!(version_sha("anvil 0.1.0"), None);
+    }
+
+    #[test]
+    fn a_failed_restart_is_retried_on_the_next_pass_and_the_ui_still_syncs() -> Result<()> {
+        let dir = temp("restartfail")?;
+        let ui = dir.join("dist");
+        let mut p = plan(&dir);
+        p.ui_dir = Some(ui.clone());
+        fs::write(&p.exe, "old")?;
+        let tgz = tarball(&dir, &[("index.html", "new")])?;
+        let fake = Fake::default()
+            .release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET])
+            .release("o/anvil-ui", "build-ddddddd", &[(UI_ASSET, tgz)], &[UI_ASSET]);
+        let mut out = Outcome::default();
+        let err = run_pass(&fake, &p, &mut || anyhow::bail!("launchctl down"), &mut out)
+            .err()
+            .context("restart failed")?;
+        assert!(err.to_string().contains("launchctl down"), "{err}");
+        assert_eq!(fs::read_to_string(ui.join("index.html"))?, "new");
+        assert!(dir.join("anvil.restart-pending").exists());
+        p.current = Some(SHA.to_owned());
+        let again = pass(&fake, &p)?;
+        assert!(!again.swapped);
+        assert!(again.lines.contains(&RESTARTED.to_owned()), "{:?}", again.lines);
+        assert!(!dir.join("anvil.restart-pending").exists());
+        assert!(!pass(&fake, &p)?.lines.contains(&RESTARTED.to_owned()));
+        remove(&dir)
+    }
+
+    #[test]
+    fn no_restart_leaves_the_restart_pending() -> Result<()> {
+        let dir = temp("norestart")?;
+        let mut p = plan(&dir);
+        p.no_restart = true;
+        let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
+        let out = pass(&fake, &p)?;
+        assert!(out.swapped && !out.lines.contains(&RESTARTED.to_owned()));
+        assert!(dir.join("anvil.restart-pending").exists());
+        p.no_restart = false;
+        p.current = Some(SHA.to_owned());
+        assert!(pass(&fake, &p)?.lines.contains(&RESTARTED.to_owned()));
+        remove(&dir)
+    }
+
+    fn failing_swap_in(staged: &Path) -> impl Fn(&Path, &Path) -> io::Result<()> + '_ {
+        move |from, to| {
+            if from == staged {
+                return Err(io::Error::other("disk full"));
+            }
+            fs::rename(from, to)
+        }
+    }
+
+    #[test]
+    fn a_failed_ui_swap_puts_the_live_dist_back() -> Result<()> {
+        let dir = temp("uirollback")?;
+        let (live, staged, old) = (dir.join("dist"), dir.join("dist.new"), dir.join("dist.old"));
+        for (d, body) in [(&live, "old"), (&staged, "new")] {
+            fs::create_dir_all(d)?;
+            fs::write(d.join("index.html"), body)?;
+        }
+        let mut out = Outcome::default();
+        let err = swap_dir(&staged, &live, &old, &failing_swap_in(&staged), &mut out)
+            .err()
+            .context("swap failed")?;
+        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+        assert_eq!(fs::read_to_string(live.join("index.html"))?, "old");
+        assert!(!old.exists());
+        fs::remove_dir_all(&live)?;
+        fs::create_dir_all(&old)?;
+        fs::write(old.join("index.html"), "interrupted")?;
+        assert!(swap_dir(&staged, &live, &old, &failing_swap_in(&staged), &mut out).is_err());
+        assert_eq!(fs::read_to_string(live.join("index.html"))?, "interrupted");
         remove(&dir)
     }
 

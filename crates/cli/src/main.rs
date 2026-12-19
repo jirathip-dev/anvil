@@ -388,14 +388,20 @@ async fn main() -> Result<()> {
 }
 
 fn self_update(args: SelfUpdateArgs) -> Result<()> {
+    let explicit_bin = args.bin.is_some();
     let exe = match args.bin {
         Some(bin) => bin,
         None => std::env::current_exe()?,
     };
     let exe = exe.canonicalize().unwrap_or(exe);
-    let current = Some(env!("ANVIL_BUILD_SHA7"))
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    // `--bin` names another binary: compare the tag with what that binary says it is, not with this build.
+    let current = if explicit_bin {
+        update::build_sha_of(&exe)
+    } else {
+        Some(env!("ANVIL_BUILD_SHA7"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     let plan = update::Plan {
         repo: args.repo,
         channel: args.channel,
@@ -405,13 +411,11 @@ fn self_update(args: SelfUpdateArgs) -> Result<()> {
         current,
         force: args.force,
         dry_run: args.dry_run,
+        no_restart: args.no_restart,
         ui_dir: args.ui_dir,
         ui_repo: args.ui_repo,
     };
     let mut restart = || {
-        if args.no_restart {
-            return Ok(format!("{}: not restarted (--no-restart)", timer::SERVE));
-        }
         let serve = timer::ServeArgs {
             bind: timer::DEFAULT_BIND.to_owned(),
             ..timer::ServeArgs::default()
@@ -428,11 +432,8 @@ fn self_update(args: SelfUpdateArgs) -> Result<()> {
 
 fn timer_cmd(sub: &TimerCmd, forge_dir: Option<PathBuf>, db: Option<PathBuf>, json: bool) -> Result<()> {
     let (TimerCmd::Install { bind, .. } | TimerCmd::Status { bind }) = sub;
-    let service = timer::host_service(&timer::ServeArgs {
-        bind: bind.clone(),
-        forge_dir,
-        db,
-    })?;
+    let args = timer::ServeArgs::absolute(bind.clone(), forge_dir, db)?;
+    let service = timer::host_service(&args)?;
     match sub {
         TimerCmd::Install { force, .. } => println!("{}", timer::install(&service, *force)?),
         TimerCmd::Status { .. } => {
@@ -440,7 +441,7 @@ fn timer_cmd(sub: &TimerCmd, forge_dir: Option<PathBuf>, db: Option<PathBuf>, js
             if json {
                 print_json(&timer::status_json(&service, &status))?;
             } else {
-                for line in timer::status_lines(&service, &status) {
+                for line in timer::status_lines(&service, &status, &args) {
                     println!("{line}");
                 }
             }
