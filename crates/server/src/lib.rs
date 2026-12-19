@@ -125,28 +125,19 @@ mod tests {
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(forge_dir.clone())?);
         svc.create_repo("demo", "staging", "test")?;
-        let run = |args: &[&str]| -> Result<()> {
-            let st = std::process::Command::new("git")
-                .current_dir(&work)
-                .args(args)
-                .status()?;
-            anyhow::ensure!(st.success(), "git {args:?} failed");
-            Ok(())
-        };
         std::fs::create_dir_all(&work)?;
-        run(&["init", "-b", "staging"])?;
-        run(&["config", "user.name", "t"])?;
-        run(&["config", "user.email", "t@local"])?;
-        std::fs::write(work.join("a.txt"), "hello\n")?;
-        run(&["add", "."])?;
-        run(&["commit", "-m", "init"])?;
-        run(&["remote", "add", "origin", &forge_dir.join("demo.git").to_string_lossy()])?;
-        run(&["push", "-u", "origin", "staging"])?;
-        run(&["checkout", "-b", "feat/1"])?;
-        std::fs::write(work.join("b.txt"), "world\n")?;
-        run(&["add", "."])?;
-        run(&["commit", "-m", "feat"])?;
-        run(&["push", "-u", "origin", "feat/1"])?;
+        let origin = forge_dir.join("demo.git").to_string_lossy().into_owned();
+        for args in [
+            &["init", "-q", "-b", "staging"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@local"],
+            &["remote", "add", "origin", &origin],
+        ] {
+            git(&work, args)?;
+        }
+        push_change(&work, "base")?;
+        git(&work, &["checkout", "-q", "-b", "feat/1"])?;
+        push_change(&work, "one")?;
         svc.create_issue("demo", "Add b.txt", "", &[], "test")?;
         let (app, _) = build_router(Arc::clone(&svc));
 
@@ -161,6 +152,7 @@ mod tests {
             (pr_payload(json!({ "issue": 1 })), Some(1)),
             (pr_payload(json!({ "body": "Fixes #1" })), Some(1)),
             (pr_payload(json!({})), None),
+            (pr_payload(json!({ "body": "Fixes #999" })), None),
         ];
 
         for (payload, want) in cases {
@@ -173,6 +165,13 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("expected PR number"))?;
             assert_eq!(svc.get_pr("demo", number)?.issue, want);
         }
+
+        let (status, err) = post_json(&app, "/api/v1/repos/demo/prs", &pr_payload(json!({ "issue": 999 }))).await?;
+        assert!(
+            !status.is_success(),
+            "nonexistent explicit issue must be rejected: {err}"
+        );
+        assert!(err.to_string().contains("#999 not found"), "{err}");
 
         drop(std::fs::remove_dir_all(&base));
         Ok(())
