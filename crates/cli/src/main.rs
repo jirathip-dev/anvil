@@ -90,7 +90,7 @@ struct SelfUpdateArgs {
     /// Follow `build-<sha7>` releases of main, or `build-staging-<sha7>` prereleases of staging
     #[arg(long, value_enum, default_value = "main")]
     channel: update::Channel,
-    /// Install this release tag instead of the channel's newest
+    /// Install this release tag of `anvil` instead of the channel's newest (`--ui-dir` still syncs the newest UI)
     #[arg(long)]
     tag: Option<String>,
     /// Install even when the running build is the release's
@@ -102,7 +102,8 @@ struct SelfUpdateArgs {
     /// Do not restart `dev.anvil.serve` after swapping the binary
     #[arg(long)]
     no_restart: bool,
-    /// Binary to replace (default: this one)
+    /// Binary to replace (default: this one); a swap still restarts this host's `dev.anvil.serve` unless
+    /// `--no-restart` is given
     #[arg(long)]
     bin: Option<PathBuf>,
     /// Also sync the `anvil-ui` dist tarball into this directory

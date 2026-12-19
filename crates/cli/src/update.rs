@@ -23,6 +23,8 @@ pub(crate) const UI_MARKER: &str = ".anvil-ui-release";
 pub(crate) const RESTART_PENDING: &str = ".restart-pending";
 /// How often a just-written executable that is still busy (`ETXTBSY`) is retried.
 const BUSY_RETRIES: u32 = 6;
+/// Releases per page of the tag listing; `latest` reads pages until one holds a build of its channel.
+pub(crate) const TAGS_PAGE: usize = 100;
 
 /// Which branch's builds to follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -69,8 +71,8 @@ pub(crate) fn tag_sha(tag: &str) -> Option<&str> {
 
 /// Where releases come from; `Gh` in production, a fake in tests.
 pub(crate) trait Releases {
-    /// Release tags of `repo`, newest first.
-    fn tags(&self, repo: &str) -> Result<Vec<String>>;
+    /// Page `page` (from 1) of `repo`'s release tags, newest first, at most `TAGS_PAGE` long; empty past the end.
+    fn tags(&self, repo: &str, page: usize) -> Result<Vec<String>>;
     /// Downloads `assets` of release `tag` of `repo` into `dir`.
     fn download(&self, repo: &str, tag: &str, assets: &[&str], dir: &Path) -> Result<()>;
 }
@@ -103,10 +105,9 @@ fn run(cmd: &mut Command) -> Result<String> {
 }
 
 impl Releases for Gh {
-    fn tags(&self, repo: &str) -> Result<Vec<String>> {
-        let out = run(Command::new("gh")
-            .args(["release", "list", "-R", repo, "--limit", "100"])
-            .args(["--json", "tagName", "--jq", ".[].tagName"]))?;
+    fn tags(&self, repo: &str, page: usize) -> Result<Vec<String>> {
+        let url = format!("repos/{repo}/releases?per_page={TAGS_PAGE}&page={page}");
+        let out = run(Command::new("gh").args(["api", &url, "--jq", ".[].tag_name"]))?;
         Ok(out
             .lines()
             .map(str::trim)
@@ -126,12 +127,19 @@ impl Releases for Gh {
     }
 }
 
-/// The newest release of `channel` on `repo`.
+/// The newest release of `channel` on `repo`, paging past any number of the other channel's releases.
 pub(crate) fn latest(releases: &dyn Releases, repo: &str, channel: Channel) -> Result<String> {
-    let tags = releases.tags(repo)?;
-    tags.into_iter()
-        .find(|t| channel.matches(t))
-        .with_context(|| format!("no {channel:?} build release on {repo} yet"))
+    for page in 1.. {
+        let tags = releases.tags(repo, page)?;
+        let full = tags.len() >= TAGS_PAGE;
+        if let Some(tag) = tags.into_iter().find(|t| channel.matches(t)) {
+            return Ok(tag);
+        }
+        if !full {
+            break;
+        }
+    }
+    bail!("no {channel:?} build release on {repo} yet")
 }
 
 /// `SHA256SUMS` lines (`<hex>  <name>` or `<hex> *<name>`) as `(hex, name)`.
@@ -286,23 +294,42 @@ fn update_binary(releases: &dyn Releases, plan: &Plan, out: &mut Outcome) -> Res
         return Ok(());
     }
     let dl = sibling(&plan.exe, ".download");
-    let result = stage_binary(releases, plan, &tag, sha, &dl, &staged);
-    remove(&dl)?;
-    if let Err(e) = result {
-        remove(&staged)?;
+    let staging = stage_binary(releases, plan, &tag, sha, &dl, &staged);
+    tidy(&dl, "anvil", out);
+    // The pending marker goes down before the swap, so once the new binary is live nothing can fail before the
+    // restart it needs is recorded. A marker left by a swap that then fails only costs a restart of the same binary.
+    let pending = sibling(&plan.exe, RESTART_PENDING);
+    let swap = staging
+        .and_then(|()| {
+            fs::write(&pending, format!("{tag}\n")).with_context(|| format!("writing {}", pending.display()))
+        })
+        .and_then(|()| swap_in_binary(&staged, &plan.exe));
+    if let Err(e) = swap {
+        tidy(&staged, "anvil", out);
         return Err(e);
     }
-    let old = sibling(&plan.exe, ".old");
-    if plan.exe.exists() {
-        fs::copy(&plan.exe, &old).with_context(|| format!("keeping {}", old.display()))?;
-    }
-    fs::rename(&staged, &plan.exe).with_context(|| format!("swapping in {}", plan.exe.display()))?;
-    let pending = sibling(&plan.exe, RESTART_PENDING);
-    fs::write(&pending, format!("{tag}\n")).with_context(|| format!("writing {}", pending.display()))?;
+    out.swapped = true;
     out.lines
         .push(format!("anvil: installed {tag} at {}", plan.exe.display()));
-    out.swapped = true;
     Ok(())
+}
+
+/// Keeps the live binary as `exe.old`, then renames `staged` over `exe`.
+fn swap_in_binary(staged: &Path, exe: &Path) -> Result<()> {
+    let old = sibling(exe, ".old");
+    if exe.exists() {
+        fs::copy(exe, &old).with_context(|| format!("keeping {}", old.display()))?;
+    }
+    fs::rename(staged, exe).with_context(|| format!("swapping in {}", exe.display()))
+}
+
+/// Removes the scratch file or directory `path`. A failure is only reported, so it never hides the error or result
+/// of the step it cleans up after.
+fn tidy(path: &Path, what: &str, out: &mut Outcome) {
+    if let Err(e) = remove(path) {
+        out.lines
+            .push(format!("{what}: could not remove {}: {e:#}", path.display()));
+    }
 }
 
 fn stage_binary(releases: &dyn Releases, plan: &Plan, tag: &str, sha: &str, dl: &Path, staged: &Path) -> Result<()> {
@@ -338,20 +365,20 @@ fn update_ui(releases: &dyn Releases, plan: &Plan, dir: &Path, out: &mut Outcome
         return Ok(());
     }
     let (dl, staged, old) = (sibling(dir, ".download"), sibling(dir, ".new"), sibling(dir, ".old"));
-    let result = stage_ui(releases, plan, &tag, &dl, &staged);
-    remove(&dl)?;
-    if let Err(e) = result {
-        remove(&staged)?;
+    let staging = stage_ui(releases, plan, &tag, &dl, &staged);
+    tidy(&dl, "anvil-ui", out);
+    if let Err(e) = staging.and_then(|()| swap_dir(&staged, dir, &old, &|from, to| fs::rename(from, to), out)) {
+        tidy(&staged, "anvil-ui", out);
         return Err(e);
     }
-    swap_dir(&staged, dir, &old, &|from, to| fs::rename(from, to), out)?;
     out.lines.push(format!("anvil-ui: synced {tag} into {}", dir.display()));
     Ok(())
 }
 
 type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
 
-/// Moves `live` aside to `old` and `staged` into `live`. When the second move fails, `old` goes back to `live`, so the
+/// Moves `live` aside to `old` and `staged` into `live`: two renames, so a request between them finds no dist, but
+/// never a half-written one. When the second move fails, `old` goes back to `live`, so the
 /// previous dist keeps serving; an `old` left by an interrupted swap with no `live` is kept for that rollback.
 fn swap_dir(staged: &Path, live: &Path, old: &Path, rename: Rename<'_>, out: &mut Outcome) -> Result<()> {
     if live.exists() {
@@ -370,10 +397,7 @@ fn swap_dir(staged: &Path, live: &Path, old: &Path, rename: Rename<'_>, out: &mu
         }
         return Err(err);
     }
-    if let Err(e) = remove(old) {
-        out.lines
-            .push(format!("anvil-ui: could not remove {}: {e:#}", old.display()));
-    }
+    tidy(old, "anvil-ui", out);
     Ok(())
 }
 
@@ -429,8 +453,9 @@ mod tests {
     }
 
     impl Releases for Fake {
-        fn tags(&self, repo: &str) -> Result<Vec<String>> {
-            Ok(self.tags.get(repo).cloned().unwrap_or_default())
+        fn tags(&self, repo: &str, page: usize) -> Result<Vec<String>> {
+            let all = self.tags.get(repo).cloned().unwrap_or_default();
+            Ok(all.into_iter().skip((page - 1) * TAGS_PAGE).take(TAGS_PAGE).collect())
         }
 
         fn download(&self, repo: &str, tag: &str, assets: &[&str], dir: &Path) -> Result<()> {
@@ -502,6 +527,20 @@ mod tests {
     }
 
     #[test]
+    fn latest_pages_past_a_full_page_of_the_other_channel() -> Result<()> {
+        let mut fake = Fake::default();
+        for i in 0..(TAGS_PAGE * 2 + 5) {
+            fake = fake.release("r", &format!("build-staging-{i:07x}"), &[], &[]);
+        }
+        fake = fake.release("r", "build-2222222", &[], &[]);
+        assert_eq!(latest(&fake, "r", Channel::Main)?, "build-2222222");
+        assert_eq!(latest(&fake, "r", Channel::Staging)?, "build-staging-0000000");
+        let only_staging = Fake::default().release("s", "build-staging-1111111", &[], &[]);
+        assert!(latest(&only_staging, "s", Channel::Main).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn sums_parse_both_shasum_forms_and_skip_junk() {
         let a = "a".repeat(64);
         let text = format!("{a}  anvil-x\n{}  *anvil-y\nnot a line\nabc  short\n", "B".repeat(64));
@@ -536,6 +575,35 @@ mod tests {
             run(Command::new(&p.exe).arg("--version"))?.trim(),
             "anvil 0.1.0 (abc1234)"
         );
+        remove(&dir)
+    }
+
+    #[test]
+    fn an_unwritable_restart_marker_keeps_the_live_binary() -> Result<()> {
+        let dir = temp("marker")?;
+        let p = plan(&dir);
+        fs::write(&p.exe, "old")?;
+        fs::create_dir_all(dir.join("anvil.restart-pending").join("blocker"))?;
+        let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
+        let err = pass(&fake, &p).err().context("refused")?;
+        assert!(format!("{err:#}").contains("restart-pending"), "{err:#}");
+        assert_eq!(fs::read_to_string(&p.exe)?, "old");
+        assert!(!dir.join("anvil.new").exists() && !dir.join("anvil.download").exists());
+        remove(&dir)
+    }
+
+    #[test]
+    fn a_swap_that_fails_records_the_restart_and_removes_the_staged_binary() -> Result<()> {
+        let dir = temp("swapfail")?;
+        let p = plan(&dir);
+        fs::write(&p.exe, "old")?;
+        fs::create_dir_all(dir.join("anvil.old").join("blocker"))?;
+        let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
+        let err = pass(&fake, &p).err().context("refused")?;
+        assert!(format!("{err:#}").contains("keeping"), "{err:#}");
+        assert_eq!(fs::read_to_string(&p.exe)?, "old");
+        assert!(!dir.join("anvil.new").exists());
+        assert!(dir.join("anvil.restart-pending").is_file());
         remove(&dir)
     }
 
@@ -605,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_dist_is_synced_atomically_and_skipped_when_current() -> Result<()> {
+    fn ui_dist_is_swapped_in_whole_and_skipped_when_current() -> Result<()> {
         let dir = temp("ui")?;
         let ui = dir.join("dist");
         fs::create_dir_all(&ui)?;
