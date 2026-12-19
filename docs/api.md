@@ -1,0 +1,141 @@
+# HTTP API
+
+`anvil serve` (default `127.0.0.1:7781`) serves four things on one port:
+
+| Path | What |
+| --- | --- |
+| `/api/v1/...` | The REST API below: JSON in, JSON out |
+| `/api/v1/stream` | Server-sent events: a tick whenever state changes |
+| `/git/<repo>.git/...` | Git Smart HTTP (clone, fetch, push) |
+| `/mcp` | MCP over Streamable HTTP, with a Bearer agent key ([mcp.md](mcp.md)) |
+
+With `--ui-dir`, any other path serves the web UI.
+
+The REST API and git routes have **no authentication**: bind anvil to `127.0.0.1` or a private network you
+trust, never to a public interface ([SECURITY.md](../SECURITY.md)). Writes accept an optional `"actor"` field that
+is recorded on the event log (default `http`). Errors come back as `{"error": "..."}` with a 4xx or 5xx status.
+
+## Git Smart HTTP
+
+```sh
+git clone http://127.0.0.1:7781/git/<repo>.git
+git push http://127.0.0.1:7781/git/<repo>.git <branch>
+```
+
+Requests go to `git http-backend` with the forge dir as its root, so every repo under it is served, and pushes
+run the repo's hooks, including [branch protection](commands.md#branch-protection). The daemon strips
+`ANVIL_INTERNAL_MERGE` and `ANVIL_OWNER_TOKEN` from its own environment before running git, so the only way to
+give the owner token over HTTP is `git push -o anvil-owner-token=<token>`. Request bodies are capped at 128 MiB.
+
+## Repositories and protection
+
+| Method | Path | Body / query | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/health` | | `{"ok": true, "service": "anvil"}` |
+| `GET` | `/api/v1/repos` | | repos with default branch and open issue/PR counts |
+| `POST` | `/api/v1/repos` | `{"name", "default_branch"?}` | the new repo |
+| `GET` | `/api/v1/repos/{repo}/protection` | | protection settings |
+| `PATCH` | `/api/v1/repos/{repo}/protection` | `{"protected_branches"?, "require_checks"?}` | protection settings |
+
+Protection settings look like this; `PATCH` replaces each list it is given and leaves the other alone:
+
+```json
+{
+  "repo": "demo",
+  "protected_branches": ["main", "master", "staging"],
+  "require_checks": ["gatekeeper"],
+  "owner_token_set": false,
+  "updated_at": 1766102400
+}
+```
+
+The owner token is set only from the CLI (`anvil repos protect <repo> --rotate-owner-token`).
+
+## Issues and comments
+
+| Method | Path | Body / query | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/repos/{repo}/issues` | `?open=true\|false` | issues |
+| `POST` | `/api/v1/repos/{repo}/issues` | `{"title", "body"?, "labels"?}` | the new issue |
+| `GET` | `/api/v1/repos/{repo}/issues/{n}` | | the issue |
+| `PATCH` | `/api/v1/repos/{repo}/issues/{n}` | `{"title"?, "body"?, "state"?, "labels"?}` | the issue |
+| `GET` | `/api/v1/repos/{repo}/issues/{n}/comments` | | comments |
+| `POST` | `/api/v1/repos/{repo}/issues/{n}/comments` | `{"body", "author"?}` | the new comment |
+
+Issues and pull requests share one number sequence per repo, so comments on a PR use the same path.
+
+## Pull requests and checks
+
+| Method | Path | Body / query | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/repos/{repo}/prs` | `?open=true\|false` | pull requests |
+| `POST` | `/api/v1/repos/{repo}/prs` | `{"head_branch", "base_branch", "title", "body"?, "issue"?}` | the new PR |
+| `GET` | `/api/v1/repos/{repo}/prs/{n}` | | the PR |
+| `GET` | `/api/v1/repos/{repo}/prs/{n}/diff` | | the unified diff |
+| `POST` | `/api/v1/repos/{repo}/prs/{n}/merge` | `{"allow_main"?}` | the merged PR |
+| `GET` | `/api/v1/repos/{repo}/checks/{sha}` | | check runs for a commit |
+| `POST` | `/api/v1/repos/{repo}/checks/{sha}` | `{"name", "state", "summary"?}` | the check run |
+
+A check's `state` is stored lowercased and is by convention `pending`, `pass` or `fail`; only `pass` satisfies a
+required check. Posting the same `name` for the same commit again replaces it. A merge refuses a
+`main` or `master` base without `"allow_main": true`, and refuses while any required check is not `pass` on the
+PR's live head. A PR's head is re-read from the branch whenever it is listed or fetched; when it moved, a
+`pr.synchronize` event is logged.
+
+```sh
+curl -s -X POST http://127.0.0.1:7781/api/v1/repos/demo/prs \
+  -H 'Content-Type: application/json' \
+  -d '{"head_branch":"feature/utc","base_branch":"staging","title":"Parse dates in UTC","body":"Fixes #1"}'
+```
+
+## Mirrors
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/repos/{repo}/mirror` | `{"remote_url", "branch"?, "leak_check"?}` | `{"sha"}` |
+
+`branch` defaults to `main` and `leak_check` to `true`; see [Mirrors](commands.md#mirrors).
+
+## Browsing (read only)
+
+| Method | Path | Query | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/repos/{repo}/branches` | | branches and tags |
+| `GET` | `/api/v1/repos/{repo}/tree/{ref}[/{path}]` | | a directory listing |
+| `GET` | `/api/v1/repos/{repo}/blob/{ref}/{path}` | | a file |
+| `GET` | `/api/v1/repos/{repo}/commits/{ref}` | `?limit=&skip=` | the log from a ref |
+| `GET` | `/api/v1/repos/{repo}/commit/{sha}` | | one commit with its diff |
+| `GET` | `/api/v1/repos/{repo}/compare/{base}...{head}` | `?limit=` | commits and diff since the merge base |
+
+A ref that contains `/` (`feature/utc`) is matched against the repo's branches and tags. `compare` also takes
+`base..head` for a straight tree diff.
+
+## Events and the stream
+
+| Method | Path | Query | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/events` | `?repo=&limit=` | the newest events, newest first |
+| `GET` | `/api/v1/stream` | | `text/event-stream` |
+
+The stream sends an `update` event with data `init` on connect and `tick` after each change, plus a `ping`
+keep-alive every 15 seconds. It carries no payload: on a tick, re-read what you show.
+
+Event kinds: `repo.created`, `repo.protection`, `repo.owner_token_rotated`, `repo.mirrored`, `issue.opened`,
+`issue.updated`, `issue.commented`, `pr.opened`, `pr.synchronize`, `pr.merged`, `check.updated`.
+
+## Webhooks
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/webhooks` | | subscriptions |
+| `POST` | `/api/v1/webhooks` | `{"url", "repo"?, "events"?, "secret"?}` | the subscription |
+| `DELETE` | `/api/v1/webhooks/{id}` | | `{"removed": true\|false}` |
+
+Each matching event is `POST`ed as JSON, fire and forget, with an 8 second timeout:
+
+```json
+{ "event": "pr.merged", "repo": "demo", "actor": "cli", "ts": 1766102400, "data": { "number": 2, "merge_sha": "…", "base": "staging" } }
+```
+
+Headers: `X-Anvil-Event: <kind>`, and when the subscription has a secret,
+`X-Anvil-Signature-256: sha256=<hex HMAC-SHA256 of the raw body>`. Verify it with a constant-time compare.
