@@ -101,10 +101,15 @@ jobs:
       - name: publish
         working-directory: dist
         run: |
+          # A new release stays a draft until every asset is up, so `anvil self-update` (which skips drafts) never
+          # sees a release with missing assets. A re-run onto an already-published release replaces its assets
+          # in place.
           set -- anvil-* SHA256SUMS
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$REPO" --clobber "$@"
           else
-            if [ "$PRERELEASE" = "true" ]; then kind=--prerelease; else kind=--latest; fi
-            gh release create "$TAG" -R "$REPO" --target "$SHA" "$kind" --title "$TAG" --notes "anvil $TAG ($SHA)" "$@"
+            gh release create "$TAG" -R "$REPO" --draft --target "$SHA" --title "$TAG" --notes "anvil $TAG ($SHA)"
+            gh release upload "$TAG" -R "$REPO" --clobber "$@"
           fi
+          if [ "$PRERELEASE" = "true" ]; then kind=--prerelease; else kind=--latest; fi
+          gh release edit "$TAG" -R "$REPO" --draft=false "$kind"

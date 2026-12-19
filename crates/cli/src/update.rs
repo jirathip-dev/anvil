@@ -107,7 +107,10 @@ fn run(cmd: &mut Command) -> Result<String> {
 impl Releases for Gh {
     fn tags(&self, repo: &str, page: usize) -> Result<Vec<String>> {
         let url = format!("repos/{repo}/releases?per_page={TAGS_PAGE}&page={page}");
-        let out = run(Command::new("gh").args(["api", &url, "--jq", ".[].tag_name"]))?;
+        // A draft (visible to accounts that can push) may still be uploading its assets. It stays in the page, so
+        // the page still counts as full, but under a name no channel matches.
+        let jq = r#".[] | if .draft then "draft:" + .tag_name else .tag_name end"#;
+        let out = run(Command::new("gh").args(["api", &url, "--jq", jq]))?;
         Ok(out
             .lines()
             .map(str::trim)
@@ -245,15 +248,44 @@ pub(crate) fn run_pass(
     restart: &mut dyn FnMut() -> Result<String>,
     out: &mut Outcome,
 ) -> Result<()> {
-    update_binary(releases, plan, out)?;
-    let restarted = restart_if_pending(plan, restart, out);
+    // Each step runs even when an earlier one fails: a failed download must not strand a restart left pending by an
+    // earlier pass, and neither may stop the UI sync. A marker this pass wrote for a swap that then failed is left for
+    // the next pass, so a swap that keeps failing does not bounce the serve job on every run.
+    let pending_before = sibling(&plan.exe, RESTART_PENDING).exists();
+    let binary = update_binary(releases, plan, out);
+    let restarted = if binary.is_ok() || out.swapped || pending_before {
+        restart_if_pending(plan, restart, out)
+    } else {
+        Ok(())
+    };
     let ui = match &plan.ui_dir {
         Some(dir) => update_ui(releases, plan, dir, out),
         None => Ok(()),
     };
-    match (restarted, ui) {
-        (Err(r), Err(u)) => Err(r.context(format!("anvil-ui sync also failed: {u:#}"))),
-        (r, u) => r.and(u),
+    merge(vec![
+        ("anvil update", binary),
+        ("serve restart", restarted),
+        ("anvil-ui sync", ui),
+    ])
+}
+
+/// Joins step results: `Ok` when all passed, else the first error with the later ones attached as context.
+fn merge(steps: Vec<(&str, Result<()>)>) -> Result<()> {
+    let mut first: Option<anyhow::Error> = None;
+    let mut also = Vec::new();
+    for (what, result) in steps {
+        if let Err(e) = result {
+            if first.is_none() {
+                first = Some(e);
+            } else {
+                also.push(format!("{what} also failed: {e:#}"));
+            }
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(e) if also.is_empty() => Err(e),
+        Some(e) => Err(e.context(also.join("; "))),
     }
 }
 
@@ -527,6 +559,19 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_release_is_never_picked() -> Result<()> {
+        assert!(!Channel::Main.matches("draft:build-abc1234"));
+        assert!(!Channel::Staging.matches("draft:build-staging-abc1234"));
+        let fake = Fake::default()
+            .release("r", "draft:build-staging-1111111", &[], &[])
+            .release("r", "draft:build-2222222", &[], &[])
+            .release("r", "build-3333333", &[], &[]);
+        assert_eq!(latest(&fake, "r", Channel::Main)?, "build-3333333");
+        assert!(latest(&fake, "r", Channel::Staging).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn latest_pages_past_a_full_page_of_the_other_channel() -> Result<()> {
         let mut fake = Fake::default();
         for i in 0..(TAGS_PAGE * 2 + 5) {
@@ -753,6 +798,43 @@ mod tests {
         assert!(!dir.join("anvil.restart-pending").exists());
         assert!(!pass(&fake, &p)?.lines.contains(&RESTARTED.to_owned()));
         remove(&dir)
+    }
+
+    #[test]
+    fn a_failed_binary_update_still_runs_a_pending_restart() -> Result<()> {
+        let dir = temp("binaryfail")?;
+        let p = plan(&dir);
+        fs::write(&p.exe, "live")?;
+        fs::write(dir.join("anvil.restart-pending"), "")?;
+        let fake = Fake::default();
+        let mut out = Outcome::default();
+        let mut restarts = 0;
+        let mut restart = || {
+            restarts += 1;
+            Ok(RESTARTED.to_owned())
+        };
+        let err = run_pass(&fake, &p, &mut restart, &mut out)
+            .err()
+            .context("no anvil release")?;
+        assert!(err.to_string().contains("o/anvil"), "{err}");
+        assert_eq!(restarts, 1);
+        assert!(out.lines.contains(&RESTARTED.to_owned()), "{:?}", out.lines);
+        assert!(!dir.join("anvil.restart-pending").exists());
+        assert_eq!(fs::read_to_string(&p.exe)?, "live");
+        remove(&dir)
+    }
+
+    #[test]
+    fn merge_keeps_the_first_error_and_attaches_the_rest() {
+        assert!(merge(vec![("a", Ok(())), ("b", Ok(()))]).is_ok());
+        let err = merge(vec![
+            ("a", Err(anyhow::anyhow!("one"))),
+            ("b", Ok(())),
+            ("c", Err(anyhow::anyhow!("two"))),
+        ])
+        .err()
+        .map_or_default(|e| format!("{e:#}"));
+        assert!(err.contains("one") && err.contains("c also failed: two"), "{err}");
     }
 
     #[test]
