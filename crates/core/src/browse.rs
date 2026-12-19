@@ -7,13 +7,19 @@
 use crate::git::bare_path;
 use serde::Serialize;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Largest blob or README returned inline; bigger files report `too_large` with no content.
 const MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 /// Largest unified diff returned inline; longer diffs are cut and flagged `diff_truncated`.
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+/// Largest `--name-status`/`--numstat` output read for a diff's file list (each well over 10k files);
+/// past it the list is cut and the response flagged `diff_truncated`.
+const MAX_DIFF_STAT_BYTES: usize = 1024 * 1024;
+/// Largest git stderr kept for an error message.
+const MAX_STDERR_BYTES: u64 = 16 * 1024;
 /// Commit log page size when none is given, and the largest page accepted.
 pub const DEFAULT_LOG_LIMIT: usize = 50;
 pub const MAX_LOG_LIMIT: usize = 500;
@@ -251,38 +257,93 @@ impl Repo {
         })
     }
 
-    /// Run git and return raw stdout, or `None` when git exits non-zero.
-    fn try_bytes(&self, args: &[&str]) -> BrowseResult<Option<Vec<u8>>> {
-        let out = Command::new("git")
-            .arg("--git-dir")
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("--git-dir")
             .arg(&self.git_dir)
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        cmd
+    }
+
+    fn git_failed(&self, args: &[&str], stderr: &[u8]) -> BrowseError {
+        BrowseError::Git(format!(
+            "git {} failed in `{}`: {}",
+            args.first().copied().unwrap_or_default(),
+            self.name,
+            String::from_utf8_lossy(stderr).trim()
+        ))
+    }
+
+    /// Run git and return raw stdout, or `None` when git exits non-zero.
+    fn try_bytes(&self, args: &[&str]) -> BrowseResult<Option<Vec<u8>>> {
+        let out = self
+            .command(args)
             .output()
             .map_err(|e| BrowseError::Git(format!("spawning git: {e}")))?;
         Ok(out.status.success().then_some(out.stdout))
     }
 
     fn bytes(&self, args: &[&str]) -> BrowseResult<Vec<u8>> {
-        let out = Command::new("git")
-            .arg("--git-dir")
-            .arg(&self.git_dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        let out = self
+            .command(args)
             .output()
             .map_err(|e| BrowseError::Git(format!("spawning git: {e}")))?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(BrowseError::Git(format!(
-                "git {} failed in `{}`: {}",
-                args.first().copied().unwrap_or_default(),
-                self.name,
-                stderr.trim()
-            )));
+            return Err(self.git_failed(args, &out.stderr));
         }
         Ok(out.stdout)
+    }
+
+    /// Run git reading at most `max` bytes of stdout, for output whose size the caller can't bound
+    /// up front (diffs). Once the cap is hit git is killed, so no more than `max` bytes are ever held,
+    /// and the output is cut back to the last `boundary` byte so no partial record or line is
+    /// returned. Returns `(stdout, truncated)`.
+    fn bytes_capped(&self, args: &[&str], max: usize, boundary: u8) -> BrowseResult<(Vec<u8>, bool)> {
+        let spawn_err = |e: std::io::Error| BrowseError::Git(format!("spawning git: {e}"));
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(spawn_err)?;
+        // Drain stderr on its own thread so a chatty git can't block on a full stderr pipe while we
+        // read stdout; only the head is kept.
+        let stderr = child.stderr.take();
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(err) = stderr {
+                drop(err.take(MAX_STDERR_BYTES).read_to_end(&mut buf));
+            }
+            buf
+        });
+        let mut out = Vec::new();
+        let read = child.stdout.take().map_or(Ok(0), |stdout| {
+            let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+            stdout.take(limit).read_to_end(&mut out)
+        });
+        let truncated = out.len() > max;
+        if truncated {
+            // Ignore the result: git may already have exited on its own.
+            drop(child.kill());
+        }
+        let status = child.wait().map_err(spawn_err)?;
+        let stderr = stderr_reader.join().unwrap_or_default();
+        read.map_err(|e| BrowseError::Git(format!("reading git output: {e}")))?;
+        if truncated {
+            let keep = out
+                .get(..max)
+                .and_then(|head| head.iter().rposition(|&b| b == boundary))
+                .map_or(0, |i| i.saturating_add(1));
+            out.truncate(keep);
+            return Ok((out, true));
+        }
+        if !status.success() {
+            return Err(self.git_failed(args, &stderr));
+        }
+        Ok((out, false))
     }
 
     fn text(&self, args: &[&str]) -> BrowseResult<String> {
@@ -365,18 +426,6 @@ fn is_binary(bytes: &[u8]) -> bool {
 
 fn count_lines(text: &str) -> u64 {
     u64::try_from(text.lines().count()).unwrap_or(u64::MAX)
-}
-
-fn truncate_utf8(mut s: String, max: usize) -> (String, bool) {
-    if s.len() <= max {
-        return (s, false);
-    }
-    let mut cut = max;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s.truncate(cut);
-    (s, true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -632,6 +681,10 @@ fn parse_file_stats(name_status: &[u8], numstat: &[u8]) -> Vec<FileStat> {
         } else {
             (first, None)
         };
+        if path.is_empty() {
+            // The last record of a capped listing, cut before its path.
+            break;
+        }
         files.push(FileStat {
             path,
             old_path,
@@ -681,20 +734,36 @@ fn diff_stats(files: &[FileStat]) -> DiffStats {
     }
 }
 
-/// `(files, diff, truncated)` for `git diff <args>`; `args` must already include the revisions.
-fn diff_parts(repo: &Repo, revs: &[&str]) -> BrowseResult<(Vec<FileStat>, String, bool)> {
-    let run = |mode: &[&str]| -> BrowseResult<Vec<u8>> {
+/// Output caps for [`diff_parts`]: the patch, and each of the two file-stat passes.
+#[derive(Clone, Copy)]
+struct DiffCaps {
+    patch: usize,
+    stats: usize,
+}
+
+const DIFF_CAPS: DiffCaps = DiffCaps {
+    patch: MAX_DIFF_BYTES,
+    stats: MAX_DIFF_STAT_BYTES,
+};
+
+/// `(files, diff, truncated)` for `git diff <revs>`. Every pass streams through
+/// [`Repo::bytes_capped`], so a huge diff costs at most the caps in memory; `truncated` is set when
+/// the patch or the file list was cut (the stats then cover only the files listed).
+fn diff_parts(repo: &Repo, revs: &[&str], caps: DiffCaps) -> BrowseResult<(Vec<FileStat>, String, bool)> {
+    let run = |mode: &[&str], max: usize, boundary: u8| -> BrowseResult<(Vec<u8>, bool)> {
         let mut args: Vec<&str> = vec!["diff", "-M", "--no-color", "--no-ext-diff", "--no-textconv"];
         args.extend_from_slice(mode);
         args.push("--end-of-options");
         args.extend_from_slice(revs);
         args.push("--");
-        repo.bytes(&args)
+        repo.bytes_capped(&args, max, boundary)
     };
-    let files = parse_file_stats(&run(&["--name-status", "-z"])?, &run(&["--numstat", "-z"])?);
-    let patch = String::from_utf8_lossy(&run(&["--patch"])?).into_owned();
-    let (diff, truncated) = truncate_utf8(patch, MAX_DIFF_BYTES);
-    Ok((files, diff, truncated))
+    let (name_status, ns_cut) = run(&["--name-status", "-z"], caps.stats, 0)?;
+    let (numstat, num_cut) = run(&["--numstat", "-z"], caps.stats, 0)?;
+    let files = parse_file_stats(&name_status, &numstat);
+    let (patch, patch_cut) = run(&["--patch"], caps.patch, b'\n')?;
+    let diff = String::from_utf8_lossy(&patch).into_owned();
+    Ok((files, diff, ns_cut || num_cut || patch_cut))
 }
 
 /// Single commit metadata plus diff against its first parent (or the empty tree for a root commit).
@@ -715,7 +784,7 @@ pub fn commit(forge_dir: &Path, repo: &str, sha: &str) -> BrowseResult<CommitDet
         empty_tree = repo.text(&["hash-object", "-t", "tree", "--stdin"])?.trim().to_string();
         empty_tree.as_str()
     };
-    let (files, diff, diff_truncated) = diff_parts(&repo, &[base, &full])?;
+    let (files, diff, diff_truncated) = diff_parts(&repo, &[base, &full], DIFF_CAPS)?;
     Ok(CommitDetail {
         stats: diff_stats(&files),
         commit: summary,
@@ -758,13 +827,13 @@ pub fn compare(forge_dir: &Path, repo: &str, spec: &str, limit: usize) -> Browse
     let commits = parse_log(&raw);
 
     let (files, diff, diff_truncated) = match (&merge_base, three_dot) {
-        (Some(mb), true) => diff_parts(&repo, &[mb, &head_sha])?,
+        (Some(mb), true) => diff_parts(&repo, &[mb, &head_sha], DIFF_CAPS)?,
         (None, true) => {
             return Err(BrowseError::Invalid(format!(
                 "`{base}` and `{head}` share no history; use `{base}..{head}`"
             )))
         }
-        (_, false) => diff_parts(&repo, &[&base_sha, &head_sha])?,
+        (_, false) => diff_parts(&repo, &[&base_sha, &head_sha], DIFF_CAPS)?,
     };
     Ok(Compare {
         base: base.to_string(),
@@ -1032,11 +1101,41 @@ mod tests {
     }
 
     #[test]
-    fn utf8_truncation_keeps_char_boundaries() {
-        let (s, cut) = truncate_utf8("aé".to_string(), 2);
-        assert_eq!((s.as_str(), cut), ("a", true));
-        let (s, cut) = truncate_utf8("ab".to_string(), 2);
-        assert_eq!((s.as_str(), cut), ("ab", false));
+    fn capped_diff_stops_reading_at_the_cap() -> Result<()> {
+        let (base, forge) = fixture("capped")?;
+        let repo = Repo::open(&forge, "demo")?;
+        let main = repo.resolve_commit("main")?;
+        let feat = repo.resolve_commit("feat/x")?;
+        let revs = [main.as_str(), feat.as_str()];
+
+        let (full_files, full_diff, cut) = diff_parts(&repo, &revs, DIFF_CAPS)?;
+        assert!(!cut);
+        assert!(full_files.len() >= 3);
+
+        let caps = DiffCaps { patch: 64, stats: 30 };
+        let (files, diff, cut) = diff_parts(&repo, &revs, caps)?;
+        assert!(cut);
+        assert!(diff.len() <= 64 && diff.ends_with('\n') && full_diff.starts_with(&diff));
+        assert!(!files.is_empty() && files.len() < full_files.len());
+        assert!(files.iter().all(|f| !f.path.is_empty()));
+
+        // Far more output than the cap: git is killed and only the cut head is kept.
+        let mut args = vec!["log", "--patch", "--no-color", "--end-of-options"];
+        args.extend_from_slice(&revs);
+        let (head, cut) = repo.bytes_capped(&args, 10, b'\n')?;
+        assert!(cut && head.len() <= 10);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn capped_read_reports_git_failure() -> Result<()> {
+        let (base, forge) = fixture("capped-err")?;
+        let repo = Repo::open(&forge, "demo")?;
+        let res = repo.bytes_capped(&["diff", "--end-of-options", "no-such-ref", "--"], 1024, b'\n');
+        assert!(matches!(res, Err(BrowseError::Git(m)) if m.contains("no-such-ref")));
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
     }
 
     #[test]
