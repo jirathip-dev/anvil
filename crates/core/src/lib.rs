@@ -1,3 +1,4 @@
+pub mod browse;
 pub mod db;
 pub mod git;
 pub mod model;
