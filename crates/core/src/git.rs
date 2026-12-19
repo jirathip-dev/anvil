@@ -137,10 +137,25 @@ pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<Str
     Ok(out.trim().to_string())
 }
 
+/// The unified diff `base...head`, in a fixed format whatever the repo's or user's git config says: no colour, no
+/// external diff tool or textconv, and `a/` / `b/` path prefixes (which `diff_lines` relies on to anchor comments).
 pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<String> {
     let repo_dir = bare_path(forge_dir, repo)?;
     let range = format!("refs/heads/{base}...refs/heads/{head}");
-    run_git(&["--git-dir", &repo_dir.to_string_lossy(), "diff", &range], None)
+    run_git(
+        &[
+            "--git-dir",
+            &repo_dir.to_string_lossy(),
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &range,
+        ],
+        None,
+    )
 }
 
 /// Env var overriding the commit author/committer name used for merges.

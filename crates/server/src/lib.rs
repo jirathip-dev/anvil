@@ -223,6 +223,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repo_stats_over_http_default_ref_and_cache() -> Result<()> {
+        let (base, app) = seeded_app("stats")?;
+        let s = get_json(&app, "/api/v1/repos/demo/stats").await?;
+        assert_eq!(s.pointer("/ref"), Some(&json!("main")));
+        assert_eq!(s.pointer("/cached"), Some(&json!(false)));
+        assert_eq!(s.pointer("/loc/prod_loc"), Some(&json!(1)));
+        assert_eq!(s.pointer("/loc/docs_loc"), Some(&json!(1)));
+        // README.md and src/a.rs tie at one line each, so the order falls back to the language name.
+        assert_eq!(s.pointer("/languages/1/language"), Some(&json!("Rust")));
+        assert_eq!(s.pointer("/largest_files/0/path"), Some(&json!("src/a.rs")));
+        assert_eq!(s.pointer("/checks/state"), Some(&json!("none")));
+        let again = get_json(&app, "/api/v1/repos/demo/stats/main").await?;
+        assert_eq!(again.pointer("/cached"), Some(&json!(true)));
+        assert_eq!(again.pointer("/commit"), s.pointer("/commit"));
+        let branch = get_json(&app, "/api/v1/repos/demo/stats/drover/issue-3").await?;
+        assert_eq!(branch.pointer("/ref"), Some(&json!("drover/issue-3")));
+        assert_eq!(branch.pointer("/loc/prod_loc"), Some(&json!(2)));
+        let (missing, _, _) = get(&app, "/api/v1/repos/demo/stats/nope").await?;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+        let (no_repo, _, _) = get(&app, "/api/v1/repos/ghost/stats").await?;
+        assert_eq!(no_repo, StatusCode::NOT_FOUND);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn browse_errors_map_to_status_codes() -> Result<()> {
         let (base, app) = seeded_app("browse-err")?;
         for (uri, want) in [
@@ -363,6 +389,90 @@ mod tests {
         );
         assert!(err.to_string().contains("#999 not found"), "{err}");
 
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_api_over_http() -> Result<()> {
+        let (base, app) = seeded_app("search")?;
+        let r = get_json(&app, "/api/v1/repos/demo/search?q=B&ref=drover/issue-3").await?;
+        assert_eq!(r.pointer("/ref"), Some(&json!("drover/issue-3")));
+        assert_eq!(r.pointer("/matches/0/path"), Some(&json!("src/a.rs")));
+        assert_eq!(r.pointer("/matches/0/line"), Some(&json!(2)));
+        assert_eq!(r.pointer("/matches/0/text"), Some(&json!("b")));
+        let f = get_json(&app, "/api/v1/repos/demo/search?q=a.rs").await?;
+        assert_eq!(f.pointer("/files/0/path"), Some(&json!("src/a.rs")));
+        let all = get_json(&app, "/api/v1/search?q=hi&limit=5").await?;
+        assert_eq!(all.pointer("/matches/0/repo"), Some(&json!("demo")));
+        assert_eq!(all.pointer("/repos_searched"), Some(&json!(1)));
+        for (uri, want) in [
+            ("/api/v1/repos/demo/search?q=", StatusCode::BAD_REQUEST),
+            ("/api/v1/repos/demo/search", StatusCode::BAD_REQUEST),
+            (
+                "/api/v1/repos/demo/search?q=x&ref=--output%3D%2Ftmp%2Fx",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("/api/v1/repos/demo/search?q=x&ref=nope", StatusCode::NOT_FOUND),
+            ("/api/v1/repos/nope/search?q=x", StatusCode::NOT_FOUND),
+            ("/api/v1/search?q=%0A", StatusCode::BAD_REQUEST),
+        ] {
+            let (s, _, b) = get(&app, uri).await?;
+            assert_eq!(s, want, "{uri}: {}", String::from_utf8_lossy(&b));
+        }
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pr_line_comments_over_http() -> Result<()> {
+        let (base, app) = seeded_app("pr-comments")?;
+        let (s, pr) = post_json(
+            &app,
+            "/api/v1/repos/demo/prs",
+            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b" }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{pr}");
+        let n = pr.get("number").and_then(Value::as_u64).unwrap_or_default();
+        let uri = format!("/api/v1/repos/demo/prs/{n}/comments");
+
+        let (s, general) = post_json(&app, &uri, &json!({ "author": "a", "body": "overall fine" })).await?;
+        assert_eq!(s, StatusCode::OK, "{general}");
+        assert!(general.get("file_path").is_none(), "{general}");
+        let (s, inline) = post_json(
+            &app,
+            &uri,
+            &json!({ "author": "b", "body": "why b?", "file_path": "src/a.rs", "line": 2, "side": "new" }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{inline}");
+        assert_eq!(inline.get("line"), Some(&json!(2)));
+
+        let listed = get_json(&app, &uri).await?;
+        assert_eq!(listed.pointer("/0/body"), Some(&json!("overall fine")));
+        assert_eq!(listed.pointer("/1/file_path"), Some(&json!("src/a.rs")));
+        assert_eq!(listed.pointer("/1/side"), Some(&json!("new")));
+        let via_issue = get_json(&app, &format!("/api/v1/repos/demo/issues/{n}/comments")).await?;
+        assert_eq!(via_issue.as_array().map(Vec::len), Some(2), "{via_issue}");
+
+        for bad in [
+            json!({ "body": "x", "file_path": "src/a.rs" }),
+            json!({ "body": "x", "file_path": "src/a.rs", "line": 1, "side": "left" }),
+            json!({ "body": "x", "file_path": "../x", "line": 1 }),
+        ] {
+            let (s, e) = post_json(&app, &uri, &bad).await?;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {e}");
+        }
+        let (s, _) = post_json(&app, "/api/v1/repos/demo/prs/999/comments", &json!({ "body": "x" })).await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "a missing PR is 404, not 400");
+        let (s, _, _) = get(&app, "/api/v1/repos/demo/prs/999/comments").await?;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // An anchor outside the diff is still the caller's mistake: 400.
+        let (s, e) = post_json(&app, &uri, &json!({ "body": "x", "file_path": "nope.rs", "line": 1 })).await?;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        let (s, _, _) = get(&app, "/api/v1/repos/nope/prs/1/comments").await?;
+        assert_eq!(s, StatusCode::NOT_FOUND);
         drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
