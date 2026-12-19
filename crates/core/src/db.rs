@@ -1,5 +1,6 @@
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, LineAnchor, PullRequest,
+    WebhookSub,
 };
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
@@ -127,6 +128,7 @@ impl AnvilStore {
                PRIMARY KEY (repo, sha)
              );",
         )?;
+        migrate_comment_anchors(&conn)?;
         Ok(Self { conn })
     }
 
@@ -312,10 +314,11 @@ impl AnvilStore {
 
     pub fn list_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, repo, number, author, body, created_at
+            "SELECT id, repo, number, author, body, created_at, file_path, line, side
              FROM issue_comments WHERE repo = ?1 AND number = ?2 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![repo, i64::try_from(number)?], |r| {
+            let line: Option<i64> = r.get(7)?;
             Ok(IssueComment {
                 id: r.get(0)?,
                 repo: r.get(1)?,
@@ -323,6 +326,9 @@ impl AnvilStore {
                 author: r.get(3)?,
                 body: r.get(4)?,
                 created_at: r.get(5)?,
+                file_path: r.get(6)?,
+                line: line.and_then(|l| u64::try_from(l).ok()),
+                side: r.get(8)?,
             })
         })?;
         let mut out = Vec::new();
@@ -332,11 +338,31 @@ impl AnvilStore {
         Ok(out)
     }
 
-    pub fn add_comment(&self, repo: &str, number: u64, author: &str, body: &str) -> Result<IssueComment> {
+    /// Add a general comment, or with `anchor` an inline comment on one diff line (`anchor` is validated by the
+    /// caller).
+    pub fn add_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        author: &str,
+        body: &str,
+        anchor: Option<&LineAnchor>,
+    ) -> Result<IssueComment> {
         let now = Self::now_ts();
+        let line = anchor.map(|a| i64::try_from(a.line)).transpose()?;
         self.conn.execute(
-            "INSERT INTO issue_comments (repo, number, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![repo, i64::try_from(number)?, author, body, now],
+            "INSERT INTO issue_comments (repo, number, author, body, created_at, file_path, line, side)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                repo,
+                i64::try_from(number)?,
+                author,
+                body,
+                now,
+                anchor.map(|a| a.file_path.as_str()),
+                line,
+                anchor.map(|a| a.side.as_str()),
+            ],
         )?;
         let id = self.conn.last_insert_rowid();
         Ok(IssueComment {
@@ -346,6 +372,9 @@ impl AnvilStore {
             author: author.to_string(),
             body: body.to_string(),
             created_at: now,
+            file_path: anchor.map(|a| a.file_path.clone()),
+            line: anchor.map(|a| a.line),
+            side: anchor.map(|a| a.side.clone()),
         })
     }
 
@@ -364,6 +393,19 @@ impl AnvilStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Whether PR `number` exists in `repo`; `Err` only for database failures.
+    pub fn pr_exists(&self, repo: &str, number: u64) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM prs WHERE repo = ?1 AND number = ?2",
+                params![repo, i64::try_from(number)?],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
@@ -795,6 +837,30 @@ impl AnvilStore {
             prs: prs_n,
         })
     }
+}
+
+/// Additive migration: older databases get the nullable inline-comment anchor columns; existing rows stay general
+/// comments (all three `NULL`).
+///
+/// The column check and the `ALTER`s run in one `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up
+/// front: a second process opening the same old database at once waits (`busy_timeout`), then sees the columns and
+/// adds nothing, instead of failing with a duplicate-column error.
+fn migrate_comment_anchors(conn: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let cols = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('issue_comments')")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        cols
+    };
+    for (col, ty) in [("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")] {
+        if !cols.iter().any(|c| c == col) {
+            tx.execute_batch(&format!("ALTER TABLE issue_comments ADD COLUMN {col} {ty}"))?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// A fresh bearer token `{prefix}<64 hex>`: 32 bytes from the OS CSPRNG (`/dev/urandom`), so it cannot be guessed

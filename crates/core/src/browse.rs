@@ -241,7 +241,7 @@ fn validate_sha(s: &str) -> BrowseResult<()> {
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) struct Repo {
-    name: String,
+    pub(crate) name: String,
     git_dir: PathBuf,
 }
 
@@ -267,7 +267,7 @@ impl Repo {
         cmd
     }
 
-    fn git_failed(&self, args: &[&str], stderr: &[u8]) -> BrowseError {
+    pub(crate) fn git_failed(&self, args: &[&str], stderr: &[u8]) -> BrowseError {
         BrowseError::Git(format!(
             "git {} failed in `{}`: {}",
             args.first().copied().unwrap_or_default(),

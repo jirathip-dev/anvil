@@ -3,6 +3,7 @@
 
 use crate::api::{ApiError, AppState};
 use anvil_core::browse::{self, BrowseError, DEFAULT_LOG_LIMIT};
+use anvil_core::search;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
@@ -20,6 +21,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/commits/{*git_ref}", get(commits))
         .route("/api/v1/repos/{repo}/commit/{sha}", get(commit))
         .route("/api/v1/repos/{repo}/compare/{*spec}", get(compare))
+        .route("/api/v1/repos/{repo}/search", get(search_repo))
+        .route("/api/v1/search", get(search_all))
         .route("/api/v1/repos/{repo}/stats", get(stats_default))
         .route("/api/v1/repos/{repo}/stats/{*git_ref}", get(stats))
 }
@@ -91,6 +94,32 @@ async fn compare(
 ) -> Result<Json<Value>, ApiError> {
     let limit = q.limit.unwrap_or(browse::MAX_LOG_LIMIT);
     run(&st, move |fd| browse::compare(&fd, &repo, &spec, limit)).await
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `?q=&ref=&limit=`: filenames and content of one repo at `ref` (default branch when absent).
+async fn search_repo(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |fd| {
+        search::search_repo(&fd, &repo, &q.q, q.git_ref.as_deref(), q.limit)
+    })
+    .await
+}
+
+/// `?q=&limit=`: filenames and content across every hosted repo at its default branch.
+async fn search_all(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Result<Json<Value>, ApiError> {
+    run(&st, move |fd| search::search_all(&fd, &q.q, q.limit)).await
 }
 
 /// Code stats for `git_ref`, or the repo's default branch when `None`; cached per commit in the service.

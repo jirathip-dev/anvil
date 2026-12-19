@@ -2,11 +2,11 @@ use crate::browse::{BrowseError, BrowseResult};
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, ImportSummary, Issue, IssueComment, PullRequest,
-    RepoInfo, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, ImportSummary, Issue, IssueComment, LineAnchor,
+    PullRequest, RepoInfo, WebhookSub,
 };
 use crate::stats::{self, ChecksSummary, RepoStats, StatsReport, STATS_VERSION};
-use crate::{db, protect, webhook};
+use crate::{browse, db, diff_lines, protect, webhook};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -206,12 +206,94 @@ impl AnvilService {
 
     pub fn add_comment(&self, repo: &str, number: u64, author: &str, body: &str) -> Result<IssueComment> {
         git::validate_repo_name(repo)?;
-        let comment = self.with_store(|s| s.add_comment(repo, number, author, body))?;
+        let comment = self.with_store(|s| s.add_comment(repo, number, author, body, None))?;
         self.emit(
             repo,
             "issue.commented",
             author,
             &json!({ "number": number, "comment_id": comment.id }),
+        );
+        Ok(comment)
+    }
+
+    /// Build an inline-comment anchor from optional request fields. All absent → `None` (a general comment);
+    /// otherwise `file_path` and `line` are required and `side` defaults to `"new"`.
+    pub fn line_anchor(file_path: Option<&str>, line: Option<u64>, side: Option<&str>) -> Result<Option<LineAnchor>> {
+        if file_path.is_none() && line.is_none() && side.is_none() {
+            return Ok(None);
+        }
+        let Some(raw_path) = file_path else {
+            bail!("an inline comment needs `file_path`");
+        };
+        let path = browse::normalize_path(raw_path).map_err(|e| anyhow!("{e}"))?;
+        if path.is_empty() {
+            bail!("an inline comment needs a non-empty `file_path`");
+        }
+        let line = match line {
+            Some(l) if l >= 1 => l,
+            Some(_) => bail!("`line` must be 1 or more"),
+            None => bail!("an inline comment needs `line`"),
+        };
+        let side = match side.unwrap_or("new") {
+            s @ ("old" | "new") => s.to_string(),
+            other => bail!("`side` must be \"old\" or \"new\", not `{other}`"),
+        };
+        Ok(Some(LineAnchor {
+            file_path: path,
+            line,
+            side,
+        }))
+    }
+
+    /// All comments on PR `number`, general and inline. Errors when the PR doesn't exist.
+    pub fn list_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| {
+            s.get_pr(repo, number)?;
+            s.list_comments(repo, number)
+        })
+    }
+
+    /// Comment on PR `number`; with `anchor`, on one line of its diff. Errors when the PR doesn't exist, or when
+    /// `anchor` names a file or line the PR's current diff (base...head) doesn't show.
+    pub fn add_pr_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        author: &str,
+        body: &str,
+        anchor: Option<&LineAnchor>,
+    ) -> Result<IssueComment> {
+        git::validate_repo_name(repo)?;
+        if body.trim().is_empty() {
+            bail!("comment body is empty");
+        }
+        if let Some(a) = anchor {
+            let diff = self.pr_diff(repo, number)?;
+            if !diff_lines::diff_shows(&diff, a) {
+                bail!(
+                    "PR {repo} #{number}'s diff has no {} line {} in `{}`",
+                    a.side,
+                    a.line,
+                    a.file_path
+                );
+            }
+        }
+        let comment = self.with_store(|s| {
+            s.get_pr(repo, number)?;
+            s.add_comment(repo, number, author, body, anchor)
+        })?;
+        self.emit(
+            repo,
+            "pr.commented",
+            author,
+            &json!({
+                "number": number,
+                "comment_id": comment.id,
+                "file_path": comment.file_path,
+                "line": comment.line,
+                "side": comment.side,
+            }),
         );
         Ok(comment)
     }
@@ -381,6 +463,12 @@ impl AnvilService {
     pub fn get_protection(&self, repo: &str) -> Result<BranchProtection> {
         let _ = self.existing_bare(repo)?;
         Ok(self.with_store(|s| stored_protection(s, repo))?.0)
+    }
+
+    /// Whether PR `number` exists in `repo`; `Err` for a bad repo name or a database failure.
+    pub fn pr_exists(&self, repo: &str, number: u64) -> Result<bool> {
+        git::validate_repo_name(repo)?;
+        self.with_store(|s| s.pr_exists(repo, number))
     }
 
     /// Whether `repo` names an existing bare repo in the forge dir.
