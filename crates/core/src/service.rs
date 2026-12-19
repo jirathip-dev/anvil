@@ -9,6 +9,48 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// Closing keywords recognised in a PR body, matched case-insensitively (`Fixes #12`, `closes: #3`).
+const CLOSING_KEYWORDS: &[&str] = &[
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
+/// Returns every issue number in `body` named by a closing keyword (`Fixes #N`, `**Closes** #N`, `(resolves #N)`,
+/// `repo#N`, `owner/repo#N`), in order. Markdown emphasis and surrounding punctuation are ignored. Blockquote lines
+/// (`> ...`) are skipped as quoted text. References that name a different repo than `repo` are skipped.
+#[must_use]
+pub(crate) fn extract_issue_refs(body: &str, repo: &str) -> Vec<u64> {
+    let words: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .flat_map(str::split_whitespace)
+        .collect();
+    words
+        .iter()
+        .zip(words.iter().skip(1))
+        .filter_map(|(word, next)| {
+            let keyword = word
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase();
+            if !CLOSING_KEYWORDS.contains(&keyword.as_str()) {
+                return None;
+            }
+            parse_issue_token(next, repo)
+        })
+        .collect()
+}
+
+/// Parses `#N`, `repo#N` or `owner/repo#N` (with surrounding markdown/punctuation) into `N` when it targets `repo`.
+fn parse_issue_token(token: &str, repo: &str) -> Option<u64> {
+    let token = token.trim_start_matches(['*', '_', '~', '`', '(', '[', '"', '\'']);
+    let (target, rest) = token.split_once('#')?;
+    let target_repo = target.rsplit('/').next().unwrap_or_default();
+    if !target.is_empty() && target_repo != repo {
+        return None;
+    }
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok().filter(|n| *n > 0)
+}
+
 pub struct AnvilService {
     pub forge_dir: PathBuf,
     store: Mutex<AnvilStore>,
@@ -246,12 +288,20 @@ impl AnvilService {
     ) -> Result<PullRequest> {
         git::validate_repo_name(repo)?;
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
+        let issue = match issue {
+            // An explicit link must name a real issue in this repo.
+            Some(number) => Some(self.get_issue(repo, number)?.number),
+            // A body keyword links the first referenced issue that exists; dangling references are dropped.
+            None => extract_issue_refs(body, repo)
+                .into_iter()
+                .find(|number| self.get_issue(repo, *number).is_ok()),
+        };
         let pr = self.with_store(|s| s.create_pr(repo, issue, head_branch, base_branch, title, body, &head_sha))?;
         self.emit(
             repo,
             "pr.opened",
             actor,
-            &json!({ "number": pr.number, "head": head_branch, "base": base_branch, "sha": head_sha }),
+            &json!({ "number": pr.number, "issue": pr.issue, "head": head_branch, "base": base_branch, "sha": head_sha }),
         );
         Ok(pr)
     }
