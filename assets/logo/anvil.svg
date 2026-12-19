@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>anvil</title>
+  <clipPath id="tile"><rect width="1024" height="1024" rx="224"/></clipPath>
+  <g clip-path="url(#tile)">
+  <rect width="1024" height="1024" fill="#1a2230"/>
+  <circle cx="512" cy="520" r="360" fill="#222c3d"/>
+  <path d="M144 432 C240 428 320 424 368 424 H832 V512 C832 544 808 560 776 560 L640 576 V600 H384 V576 L368 552 C312 520 232 472 144 432 Z" fill="#9aa8b8"/>
+  <path d="M144 432 C240 428 320 424 368 424 H832 V456 H368 C304 452 224 444 144 432 Z" fill="#c9d3de"/>
+  <path d="M384 600 H640 L672 720 H352 Z" fill="#6f7d8e"/>
+  <path d="M304 720 H720 C744 720 760 736 760 760 V800 H264 V760 C264 736 280 720 304 720 Z" fill="#56637a"/>
+  <rect x="264" y="784" width="496" height="16" fill="#000" opacity=".18"/>
+  <g fill="#f29b38">
+    <path d="M512 196 L532 300 L512 404 L492 300 Z"/>
+    <path d="M420 248 L470 330 L452 352 L404 268 Z"/>
+    <path d="M604 248 L620 268 L572 352 L554 330 Z"/>
+  </g>
+  <circle cx="512" cy="300" r="14" fill="#ffd38a"/>
+  </g>
+</svg>
