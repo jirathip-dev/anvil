@@ -1,6 +1,6 @@
 use crate::api::AppState;
-use anyhow::Result;
 use anvil_core::AnvilService;
+use anyhow::Result;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,7 +15,7 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "deserialized JSON-RPC version field")]
     pub jsonrpc: Option<String>,
     pub id: Option<Value>,
     pub method: String,
@@ -72,11 +72,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     raw.strip_prefix("Bearer ").map(str::trim)
 }
 
-async fn mcp_http(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<RpcRequest>,
-) -> Response {
+async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<RpcRequest>) -> Response {
     let Some(token) = extract_bearer(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -105,7 +101,7 @@ async fn mcp_http(
     let svc = Arc::clone(&st.service);
     let actor = format!("mcp:{key_name}");
     let is_mutation = req.method == "tools/call";
-    let res = tokio::task::spawn_blocking(move || handle_request(&svc, &actor, req)).await;
+    let res = tokio::task::spawn_blocking(move || handle_request(&svc, &actor, &req)).await;
     if is_mutation {
         st.notify();
     }
@@ -120,7 +116,7 @@ async fn mcp_http(
     }
 }
 
-pub fn serve_stdio(svc: Arc<AnvilService>) -> Result<()> {
+pub fn serve_stdio(svc: &AnvilService) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -130,7 +126,7 @@ pub fn serve_stdio(svc: Arc<AnvilService>) -> Result<()> {
             continue;
         }
         let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
-            Ok(req) => handle_request(&svc, "mcp:stdio", req),
+            Ok(req) => handle_request(svc, "mcp:stdio", &req),
             Err(e) => Some(RpcResponse::err(None, -32700, format!("parse error: {e}"))),
         };
         if let Some(r) = resp {
@@ -142,7 +138,7 @@ pub fn serve_stdio(svc: Arc<AnvilService>) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_request(svc: &AnvilService, actor: &str, req: RpcRequest) -> Option<RpcResponse> {
+pub fn handle_request(svc: &AnvilService, actor: &str, req: &RpcRequest) -> Option<RpcResponse> {
     if req.method.starts_with("notifications/") {
         return None;
     }
@@ -160,15 +156,10 @@ pub fn handle_request(svc: &AnvilService, actor: &str, req: RpcRequest) -> Optio
         "tools/list" => RpcResponse::ok(id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
-            let args = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match call_tool(svc, actor, name, &args) {
                 Ok(val) => {
-                    let text =
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     RpcResponse::ok(
                         id,
                         json!({
@@ -209,12 +200,9 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn opt_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
-    args.get(key).and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .map(ToString::to_string)
-            .collect()
-    })
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
 }
 
 fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Result<Value> {
@@ -290,10 +278,7 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
         "anvil_pr_merge" => {
             let repo = req_str(args, "repo")?;
             let number = req_u64(args, "number")?;
-            let allow_main = args
-                .get("allow_main")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let allow_main = args.get("allow_main").and_then(Value::as_bool).unwrap_or(false);
             Ok(serde_json::to_value(svc.merge_pr(repo, number, allow_main, actor)?)?)
         }
         "anvil_checks_list" => {
@@ -315,10 +300,7 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
             let repo = req_str(args, "repo")?;
             let remote = req_str(args, "remote_url")?;
             let branch = opt_str(args, "branch").unwrap_or("main");
-            let leak_check = args
-                .get("leak_check")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let leak_check = args.get("leak_check").and_then(Value::as_bool).unwrap_or(true);
             let sha = svc.mirror_push(repo, remote, branch, leak_check, actor)?;
             Ok(json!({ "sha": sha }))
         }
@@ -326,25 +308,82 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
     }
 }
 
-fn tool_def(name: &str, description: &str, schema: Value) -> Value {
+fn tool_def(name: &str, description: &str, schema: &Value) -> Value {
     json!({ "name": name, "description": description, "inputSchema": schema })
 }
 
+#[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     vec![
-        tool_def("anvil_repos_list", "List all bare git repositories hosted by Anvil with open issue/PR counts.", json!({"type":"object","properties":{}})),
-        tool_def("anvil_repo_create", "Initialize a new bare git repository in Anvil.", json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"default_branch":{"type":"string"}}})),
-        tool_def("anvil_issues_list", "List issues for a repository.", json!({"type":"object","required":["repo"],"properties":{"repo":{"type":"string"},"open":{"type":"boolean"}}})),
-        tool_def("anvil_issue_get", "Get an issue and all its comments.", json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"}}})),
-        tool_def("anvil_issue_create", "Create a new issue.", json!({"type":"object","required":["repo","title"],"properties":{"repo":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}}})),
-        tool_def("anvil_issue_update", "Update issue title, body, state (open/closed), or labels.", json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"title":{"type":"string"},"body":{"type":"string"},"state":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}}})),
-        tool_def("anvil_issue_comment", "Post a comment on an issue or PR.", json!({"type":"object","required":["repo","number","body"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"body":{"type":"string"}}})),
-        tool_def("anvil_prs_list", "List pull requests for a repository.", json!({"type":"object","required":["repo"],"properties":{"repo":{"type":"string"},"open":{"type":"boolean"}}})),
-        tool_def("anvil_pr_create", "Open a pull request from a pushed branch.", json!({"type":"object","required":["repo","head_branch","title"],"properties":{"repo":{"type":"string"},"issue":{"type":"integer"},"head_branch":{"type":"string"},"base_branch":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}}})),
-        tool_def("anvil_pr_diff", "Get unified git diff for a pull request.", json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"}}})),
-        tool_def("anvil_pr_merge", "Merge an open pull request into its base branch (refuses main/master unless allow_main=true).", json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"allow_main":{"type":"boolean"}}})),
-        tool_def("anvil_checks_list", "List commit check runs for a SHA.", json!({"type":"object","required":["repo","sha"],"properties":{"repo":{"type":"string"},"sha":{"type":"string"}}})),
-        tool_def("anvil_check_set", "Record a commit check status (pending/pass/fail).", json!({"type":"object","required":["repo","sha","name","state"],"properties":{"repo":{"type":"string"},"sha":{"type":"string"},"name":{"type":"string"},"state":{"type":"string"},"summary":{"type":"string"}}})),
-        tool_def("anvil_mirror_push", "Mirror a branch to an external git remote with pre-push secret leak scan.", json!({"type":"object","required":["repo","remote_url"],"properties":{"repo":{"type":"string"},"remote_url":{"type":"string"},"branch":{"type":"string"},"leak_check":{"type":"boolean"}}})),
+        tool_def(
+            "anvil_repos_list",
+            "List all bare git repositories hosted by Anvil with open issue/PR counts.",
+            &json!({"type":"object","properties":{}}),
+        ),
+        tool_def(
+            "anvil_repo_create",
+            "Initialize a new bare git repository in Anvil.",
+            &json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"default_branch":{"type":"string"}}}),
+        ),
+        tool_def(
+            "anvil_issues_list",
+            "List issues for a repository.",
+            &json!({"type":"object","required":["repo"],"properties":{"repo":{"type":"string"},"open":{"type":"boolean"}}}),
+        ),
+        tool_def(
+            "anvil_issue_get",
+            "Get an issue and all its comments.",
+            &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"}}}),
+        ),
+        tool_def(
+            "anvil_issue_create",
+            "Create a new issue.",
+            &json!({"type":"object","required":["repo","title"],"properties":{"repo":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}}}),
+        ),
+        tool_def(
+            "anvil_issue_update",
+            "Update issue title, body, state (open/closed), or labels.",
+            &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"title":{"type":"string"},"body":{"type":"string"},"state":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}}}),
+        ),
+        tool_def(
+            "anvil_issue_comment",
+            "Post a comment on an issue or PR.",
+            &json!({"type":"object","required":["repo","number","body"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"body":{"type":"string"}}}),
+        ),
+        tool_def(
+            "anvil_prs_list",
+            "List pull requests for a repository.",
+            &json!({"type":"object","required":["repo"],"properties":{"repo":{"type":"string"},"open":{"type":"boolean"}}}),
+        ),
+        tool_def(
+            "anvil_pr_create",
+            "Open a pull request from a pushed branch.",
+            &json!({"type":"object","required":["repo","head_branch","title"],"properties":{"repo":{"type":"string"},"issue":{"type":"integer"},"head_branch":{"type":"string"},"base_branch":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}}}),
+        ),
+        tool_def(
+            "anvil_pr_diff",
+            "Get unified git diff for a pull request.",
+            &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"}}}),
+        ),
+        tool_def(
+            "anvil_pr_merge",
+            "Merge an open pull request into its base branch (refuses main/master unless allow_main=true).",
+            &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"allow_main":{"type":"boolean"}}}),
+        ),
+        tool_def(
+            "anvil_checks_list",
+            "List commit check runs for a SHA.",
+            &json!({"type":"object","required":["repo","sha"],"properties":{"repo":{"type":"string"},"sha":{"type":"string"}}}),
+        ),
+        tool_def(
+            "anvil_check_set",
+            "Record a commit check status (pending/pass/fail).",
+            &json!({"type":"object","required":["repo","sha","name","state"],"properties":{"repo":{"type":"string"},"sha":{"type":"string"},"name":{"type":"string"},"state":{"type":"string"},"summary":{"type":"string"}}}),
+        ),
+        tool_def(
+            "anvil_mirror_push",
+            "Mirror a branch to an external git remote with pre-push secret leak scan.",
+            &json!({"type":"object","required":["repo","remote_url"],"properties":{"repo":{"type":"string"},"remote_url":{"type":"string"},"branch":{"type":"string"},"leak_check":{"type":"boolean"}}}),
+        ),
     ]
 }

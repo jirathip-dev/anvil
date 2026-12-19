@@ -12,10 +12,29 @@ publish = false
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+format_push_string = "allow"
+format_collect = "allow"
+many_single_char_names = "allow"
+struct_excessive_bools = "allow"
+too_many_arguments = "allow"
+cast_precision_loss = "allow"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+as_conversions = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+allow_attributes_without_reason = "deny"
+let_underscore_must_use = "deny"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -23,11 +42,22 @@ anvil-core = { path = "crates/core" }
 anvil-server = { path = "crates/server" }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+farrier-service = "0.1"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "process"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-toml = "1"
 tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

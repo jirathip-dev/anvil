@@ -1,5 +1,5 @@
 use crate::model::{
-    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub,
 };
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
@@ -18,8 +18,7 @@ impl AnvilStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening anvil db {}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| format!("opening anvil db {}", path.display()))?;
         Self::init(conn)
     }
 
@@ -109,21 +108,29 @@ impl AnvilStore {
                token_hash TEXT NOT NULL UNIQUE,
                created_at INTEGER NOT NULL,
                revoked_at INTEGER
+             );
+
+             CREATE TABLE IF NOT EXISTS repo_protection (
+               repo TEXT PRIMARY KEY,
+               protected_branches TEXT NOT NULL,
+               require_checks TEXT NOT NULL DEFAULT '[]',
+               owner_token_hash TEXT,
+               updated_at INTEGER NOT NULL
              );",
         )?;
         Ok(Self { conn })
     }
 
+    #[must_use]
     pub fn now_ts() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
     }
 
-    pub fn log_event(&self, repo: &str, kind: &str, actor: &str, data: Value) -> Result<i64> {
+    pub fn log_event(&self, repo: &str, kind: &str, actor: &str, data: &Value) -> Result<i64> {
         let ts = Self::now_ts();
-        let raw = serde_json::to_string(&data)?;
+        let raw = serde_json::to_string(data)?;
         self.conn.execute(
             "INSERT INTO events (ts, repo, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![ts, repo, kind, actor, raw],
@@ -143,9 +150,9 @@ impl AnvilStore {
                 out.push(row?);
             }
         } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, ts, repo, kind, actor, data FROM events ORDER BY seq DESC LIMIT ?1",
-            )?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT seq, ts, repo, kind, actor, data FROM events ORDER BY seq DESC LIMIT ?1")?;
             let rows = stmt.query_map(params![lim], row_to_event)?;
             for row in rows {
                 out.push(row?);
@@ -214,13 +221,7 @@ impl AnvilStore {
             .ok_or_else(|| anyhow!("issue {repo} #{number} not found"))
     }
 
-    pub fn create_issue(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        labels: &[String],
-    ) -> Result<Issue> {
+    pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
         let number = self.next_number(repo)?;
         let now = Self::now_ts();
         let labels_json = serde_json::to_string(labels)?;
@@ -294,13 +295,7 @@ impl AnvilStore {
         Ok(out)
     }
 
-    pub fn add_comment(
-        &self,
-        repo: &str,
-        number: u64,
-        author: &str,
-        body: &str,
-    ) -> Result<IssueComment> {
+    pub fn add_comment(&self, repo: &str, number: u64, author: &str, body: &str) -> Result<IssueComment> {
         let now = Self::now_ts();
         self.conn.execute(
             "INSERT INTO issue_comments (repo, number, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -346,7 +341,10 @@ impl AnvilStore {
             .ok_or_else(|| anyhow!("PR {repo} #{number} not found"))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PR insert takes all normalized metadata columns directly"
+    )]
     pub fn create_pr(
         &self,
         repo: &str,
@@ -375,6 +373,20 @@ impl AnvilStore {
             ],
         )?;
         self.get_pr(repo, number)
+    }
+
+    /// Compare-and-swap an open PR's `head_sha` from `old_sha` to `new_sha`.
+    ///
+    /// Returns `true` only for the caller that actually moved the row, so concurrent readers
+    /// that notice the same branch move emit a single `pr.synchronize` event.
+    pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, old_sha: &str, new_sha: &str) -> Result<bool> {
+        let now = Self::now_ts();
+        let changed = self.conn.execute(
+            "UPDATE prs SET head_sha = ?1, updated_at = ?2
+             WHERE repo = ?3 AND number = ?4 AND head_sha = ?5 AND LOWER(state) = 'open'",
+            params![new_sha, now, repo, i64::try_from(number)?, old_sha],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn mark_pr_merged(&self, repo: &str, number: u64, merge_sha: &str) -> Result<PullRequest> {
@@ -408,14 +420,7 @@ impl AnvilStore {
         Ok(out)
     }
 
-    pub fn set_check(
-        &self,
-        repo: &str,
-        sha: &str,
-        name: &str,
-        state: &str,
-        summary: &str,
-    ) -> Result<CheckRun> {
+    pub fn set_check(&self, repo: &str, sha: &str, name: &str, state: &str, summary: &str) -> Result<CheckRun> {
         let now = Self::now_ts();
         self.conn.execute(
             "INSERT INTO checks (repo, sha, name, state, summary, updated_at)
@@ -433,13 +438,7 @@ impl AnvilStore {
         })
     }
 
-    pub fn add_webhook(
-        &self,
-        url: &str,
-        repo: Option<&str>,
-        events: &[String],
-        secret: &str,
-    ) -> Result<WebhookSub> {
+    pub fn add_webhook(&self, url: &str, repo: Option<&str>, events: &[String], secret: &str) -> Result<WebhookSub> {
         let evs = serde_json::to_string(events)?;
         self.conn.execute(
             "INSERT INTO webhooks (url, repo, events, secret, active) VALUES (?1, ?2, ?3, ?4, 1)",
@@ -478,9 +477,9 @@ impl AnvilStore {
     }
 
     pub fn matching_webhooks(&self, repo: &str, event: &str) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT url, secret, repo, events FROM webhooks WHERE active = 1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url, secret, repo, events FROM webhooks WHERE active = 1")?;
         let rows = stmt.query_map([], |r| {
             let url: String = r.get(0)?;
             let secret: String = r.get(1)?;
@@ -505,23 +504,14 @@ impl AnvilStore {
     }
 
     pub fn remove_webhook(&self, id: i64) -> Result<bool> {
-        let n = self
-            .conn
-            .execute("DELETE FROM webhooks WHERE id = ?1", params![id])?;
+        let n = self.conn.execute("DELETE FROM webhooks WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
         let now = Self::now_ts();
-        let mut seed = Sha256::new();
-        seed.update(name.as_bytes());
-        seed.update(now.to_le_bytes());
-        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            seed.update(d.as_nanos().to_le_bytes());
-        }
-        seed.update(std::process::id().to_le_bytes());
-        let raw_token = format!("anv_{}", hex_encode(&seed.finalize()));
-        let hash = hex_encode(&Sha256::digest(raw_token.as_bytes()));
+        let raw_token = mint_token("anv_")?;
+        let hash = sha256_hex(&raw_token);
         self.conn.execute(
             "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
              VALUES (?1, ?2, ?3, NULL)
@@ -532,7 +522,7 @@ impl AnvilStore {
     }
 
     pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
-        let hash = hex_encode(&Sha256::digest(token.as_bytes()));
+        let hash = sha256_hex(token);
         let res = self
             .conn
             .query_row(
@@ -570,20 +560,74 @@ impl AnvilStore {
         Ok(n > 0)
     }
 
+    /// Stored protection for `repo` and its owner token hash, or `None` when the repo runs on defaults.
+    pub(crate) fn get_protection(&self, repo: &str) -> Result<Option<(BranchProtection, Option<String>)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT protected_branches, require_checks, owner_token_hash, updated_at
+                 FROM repo_protection WHERE repo = ?1",
+                params![repo],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((branches, checks, owner_token_hash, updated_at)) = row else {
+            return Ok(None);
+        };
+        let protection = BranchProtection {
+            repo: repo.to_string(),
+            protected_branches: serde_json::from_str(&branches).context("corrupt protected_branches")?,
+            require_checks: serde_json::from_str(&checks).context("corrupt require_checks")?,
+            owner_token_set: owner_token_hash.is_some(),
+            updated_at: Some(updated_at),
+        };
+        Ok(Some((protection, owner_token_hash)))
+    }
+
+    /// Upsert `repo`'s protection settings and owner token hash.
+    pub(crate) fn put_protection(
+        &self,
+        repo: &str,
+        branches: &[String],
+        checks: &[String],
+        owner_token_hash: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo) DO UPDATE SET protected_branches = excluded.protected_branches,
+               require_checks = excluded.require_checks, owner_token_hash = excluded.owner_token_hash,
+               updated_at = excluded.updated_at",
+            params![
+                repo,
+                serde_json::to_string(branches)?,
+                serde_json::to_string(checks)?,
+                owner_token_hash,
+                Self::now_ts()
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Clean one-shot import of issues, comments, and PRs from a Drover v1 SQLite `state.db`.
     /// Maps old `drover` fleet -> `drover-archive` and normalizes states to lowercase.
     pub fn import_from_drover_v1(&mut self, v1_db: &Path) -> Result<ImportSummary> {
-        let src = Connection::open(v1_db)
-            .with_context(|| format!("opening v1 state db {}", v1_db.display()))?;
+        let src = Connection::open(v1_db).with_context(|| format!("opening v1 state db {}", v1_db.display()))?;
         let tx = self.conn.transaction()?;
         let mut issues_n = 0usize;
         let mut comments_n = 0usize;
         let mut prs_n = 0usize;
 
         {
-            let mut stmt = src.prepare(
-                "SELECT fleet, number, title, body, state, labels, created, updated, closed FROM issues",
-            )?;
+            let mut stmt =
+                src.prepare("SELECT fleet, number, title, body, state, labels, created, updated, closed FROM issues")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -620,9 +664,7 @@ impl AnvilStore {
         }
 
         {
-            let mut stmt = src.prepare(
-                "SELECT id, fleet, number, author, body, at FROM issue_comments",
-            )?;
+            let mut stmt = src.prepare("SELECT id, fleet, number, author, body, at FROM issue_comments")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -716,6 +758,22 @@ impl AnvilStore {
             prs: prs_n,
         })
     }
+}
+
+/// A fresh bearer token `{prefix}<64 hex>`: 32 bytes from the OS CSPRNG (`/dev/urandom`), so it cannot be guessed
+/// or brute-forced from its stored (or hook-embedded) sha256.
+pub(crate) fn mint_token(prefix: &str) -> Result<String> {
+    use std::io::Read;
+    let mut bytes = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("reading /dev/urandom for a new token")?;
+    Ok(format!("{prefix}{}", hex_encode(&bytes)))
+}
+
+/// Lowercase hex sha256 of `text`, as stored for agent keys and owner tokens.
+pub(crate) fn sha256_hex(text: &str) -> String {
+    hex_encode(&Sha256::digest(text.as_bytes()))
 }
 
 fn map_v1_fleet(fleet: &str) -> &str {

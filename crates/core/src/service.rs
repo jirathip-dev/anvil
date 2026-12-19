@@ -1,14 +1,56 @@
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, RepoInfo,
-    WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, ImportSummary, Issue, IssueComment, PullRequest,
+    RepoInfo, WebhookSub,
 };
-use crate::webhook;
+use crate::{db, protect, webhook};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+/// Closing keywords recognised in a PR body, matched case-insensitively (`Fixes #12`, `closes: #3`).
+const CLOSING_KEYWORDS: &[&str] = &[
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
+/// Returns every issue number in `body` named by a closing keyword (`Fixes #N`, `**Closes** #N`, `(resolves #N)`,
+/// `repo#N`, `owner/repo#N`), in order. Markdown emphasis and surrounding punctuation are ignored. Blockquote lines
+/// (`> ...`) are skipped as quoted text. References that name a different repo than `repo` are skipped.
+#[must_use]
+pub(crate) fn extract_issue_refs(body: &str, repo: &str) -> Vec<u64> {
+    let words: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .flat_map(str::split_whitespace)
+        .collect();
+    words
+        .iter()
+        .zip(words.iter().skip(1))
+        .filter_map(|(word, next)| {
+            let keyword = word
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase();
+            if !CLOSING_KEYWORDS.contains(&keyword.as_str()) {
+                return None;
+            }
+            parse_issue_token(next, repo)
+        })
+        .collect()
+}
+
+/// Parses `#N`, `repo#N` or `owner/repo#N` (with surrounding markdown/punctuation) into `N` when it targets `repo`.
+fn parse_issue_token(token: &str, repo: &str) -> Option<u64> {
+    let token = token.trim_start_matches(['*', '_', '~', '`', '(', '[', '"', '\'']);
+    let (target, rest) = token.split_once('#')?;
+    let target_repo = target.rsplit('/').next().unwrap_or_default();
+    if !target.is_empty() && target_repo != repo {
+        return None;
+    }
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok().filter(|n| *n > 0)
+}
 
 pub struct AnvilService {
     pub forge_dir: PathBuf,
@@ -33,17 +75,14 @@ impl AnvilService {
     }
 
     fn with_store<R>(&self, f: impl FnOnce(&mut AnvilStore) -> Result<R>) -> Result<R> {
-        let mut guard = self
-            .store
-            .lock()
-            .map_err(|_| anyhow!("anvil store lock poisoned"))?;
+        let mut guard = self.store.lock().map_err(|_| anyhow!("anvil store lock poisoned"))?;
         f(&mut guard)
     }
 
-    fn emit(&self, repo: &str, kind: &str, actor: &str, data: Value) {
+    fn emit(&self, repo: &str, kind: &str, actor: &str, data: &Value) {
         let subs = self
             .with_store(|s| {
-                let _ = s.log_event(repo, kind, actor, data.clone())?;
+                let _ = s.log_event(repo, kind, actor, data)?;
                 s.matching_webhooks(repo, kind)
             })
             .unwrap_or_default();
@@ -59,7 +98,7 @@ impl AnvilService {
         })
         .to_string();
         for (url, secret) in subs {
-            webhook::deliver_async(url, secret, kind.to_string(), payload.clone());
+            webhook::deliver_async(url, &secret, kind.to_string(), payload.clone());
         }
     }
 
@@ -68,7 +107,12 @@ impl AnvilService {
         self.with_store(|s| {
             let mut out = Vec::with_capacity(bare.len());
             for b in bare {
-                let git::BareRepo { name, path, default_branch, branches } = b;
+                let git::BareRepo {
+                    name,
+                    path,
+                    default_branch,
+                    branches,
+                } = b;
                 let (open_issues, open_prs) = s.repo_counts(&name)?;
                 out.push(RepoInfo {
                     name,
@@ -85,7 +129,13 @@ impl AnvilService {
 
     pub fn create_repo(&self, name: &str, default_branch: &str, actor: &str) -> Result<RepoInfo> {
         let path = git::init_bare_repo(&self.forge_dir, name, default_branch)?;
-        self.emit(name, "repo.created", actor, json!({ "default_branch": default_branch }));
+        self.install_protection_hook(name)?;
+        self.emit(
+            name,
+            "repo.created",
+            actor,
+            &json!({ "default_branch": default_branch }),
+        );
         Ok(RepoInfo {
             name: name.to_string(),
             path: path.display().to_string(),
@@ -110,26 +160,19 @@ impl AnvilService {
         self.with_store(|s| s.get_issue(repo, number))
     }
 
-    pub fn create_issue(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        labels: &[String],
-        actor: &str,
-    ) -> Result<Issue> {
+    pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String], actor: &str) -> Result<Issue> {
         git::validate_repo_name(repo)?;
         let issue = self.with_store(|s| s.create_issue(repo, title, body, labels))?;
         self.emit(
             repo,
             "issue.opened",
             actor,
-            json!({ "number": issue.number, "title": issue.title }),
+            &json!({ "number": issue.number, "title": issue.title }),
         );
         Ok(issue)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn update_issue(
         &self,
         repo: &str,
@@ -146,7 +189,7 @@ impl AnvilService {
             repo,
             "issue.updated",
             actor,
-            json!({ "number": issue.number, "state": issue.state }),
+            &json!({ "number": issue.number, "state": issue.state }),
         );
         Ok(issue)
     }
@@ -156,35 +199,85 @@ impl AnvilService {
         self.with_store(|s| s.list_comments(repo, number))
     }
 
-    pub fn add_comment(
-        &self,
-        repo: &str,
-        number: u64,
-        author: &str,
-        body: &str,
-    ) -> Result<IssueComment> {
+    pub fn add_comment(&self, repo: &str, number: u64, author: &str, body: &str) -> Result<IssueComment> {
         git::validate_repo_name(repo)?;
         let comment = self.with_store(|s| s.add_comment(repo, number, author, body))?;
         self.emit(
             repo,
             "issue.commented",
             author,
-            json!({ "number": number, "comment_id": comment.id }),
+            &json!({ "number": number, "comment_id": comment.id }),
         );
         Ok(comment)
     }
 
+    /// Make an open PR's `head_sha` follow its head branch in the bare repo.
+    ///
+    /// Pushes can land via Smart HTTP or straight into the bare repo on disk, so the branch ref is
+    /// the source of truth. When the tip moved, persist it and emit `pr.synchronize` so consumers
+    /// re-run checks and review at the new head. A missing branch keeps the stored SHA.
+    fn refresh_open_pr_head(&self, pr: &mut PullRequest, actor: &str) -> Result<()> {
+        if !pr.state.eq_ignore_ascii_case("open") {
+            return Ok(());
+        }
+        let Ok(live_sha) = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch) else {
+            return Ok(());
+        };
+        if live_sha.is_empty() || live_sha == pr.head_sha {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut pr.head_sha, live_sha);
+        let moved = self.with_store(|s| s.update_pr_head_sha(&pr.repo, pr.number, &before, &pr.head_sha))?;
+        if moved {
+            self.emit(
+                &pr.repo,
+                "pr.synchronize",
+                actor,
+                &json!({
+                    "number": pr.number,
+                    "head": pr.head_branch,
+                    "base": pr.base_branch,
+                    "before": before,
+                    "sha": pr.head_sha,
+                }),
+            );
+        }
+        Ok(())
+    }
+
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
         git::validate_repo_name(repo)?;
-        self.with_store(|s| s.list_prs(repo, open_only))
+        let mut prs = self.with_store(|s| s.list_prs(repo, open_only))?;
+        for pr in &mut prs {
+            self.refresh_open_pr_head(pr, "anvil")?;
+        }
+        Ok(prs)
+    }
+
+    /// Refresh `head_sha` on every open PR in `repo` (e.g. right after a push) and return the
+    /// PRs whose head moved. Each moved PR emits `pr.synchronize`.
+    pub fn sync_pr_heads(&self, repo: &str, actor: &str) -> Result<Vec<PullRequest>> {
+        git::validate_repo_name(repo)?;
+        let prs = self.with_store(|s| s.list_prs(repo, true))?;
+        let mut moved = Vec::new();
+        for mut pr in prs {
+            let before = pr.head_sha.clone();
+            self.refresh_open_pr_head(&mut pr, actor)?;
+            if pr.head_sha != before {
+                moved.push(pr);
+            }
+        }
+        Ok(moved)
     }
 
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         git::validate_repo_name(repo)?;
-        self.with_store(|s| s.get_pr(repo, number))
+        let mut pr = self.with_store(|s| s.get_pr(repo, number))?;
+        self.refresh_open_pr_head(&mut pr, "anvil")?;
+        Ok(pr)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn create_pr(
         &self,
         repo: &str,
@@ -197,14 +290,20 @@ impl AnvilService {
     ) -> Result<PullRequest> {
         git::validate_repo_name(repo)?;
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
-        let pr = self.with_store(|s| {
-            s.create_pr(repo, issue, head_branch, base_branch, title, body, &head_sha)
-        })?;
+        let issue = match issue {
+            // An explicit link must name a real issue in this repo.
+            Some(number) => Some(self.get_issue(repo, number)?.number),
+            // A body keyword links the first referenced issue that exists; dangling references are dropped.
+            None => extract_issue_refs(body, repo)
+                .into_iter()
+                .find(|number| self.get_issue(repo, *number).is_ok()),
+        };
+        let pr = self.with_store(|s| s.create_pr(repo, issue, head_branch, base_branch, title, body, &head_sha))?;
         self.emit(
             repo,
             "pr.opened",
             actor,
-            json!({ "number": pr.number, "head": head_branch, "base": base_branch, "sha": head_sha }),
+            &json!({ "number": pr.number, "issue": pr.issue, "head": head_branch, "base": base_branch, "sha": head_sha }),
         );
         Ok(pr)
     }
@@ -214,31 +313,182 @@ impl AnvilService {
         git::pr_diff(&self.forge_dir, repo, &pr.base_branch, &pr.head_branch)
     }
 
-    pub fn merge_pr(
-        &self,
-        repo: &str,
-        number: u64,
-        allow_main: bool,
-        actor: &str,
-    ) -> Result<PullRequest> {
+    pub fn merge_pr(&self, repo: &str, number: u64, allow_main: bool, actor: &str) -> Result<PullRequest> {
         let pr = self.get_pr(repo, number)?;
         if pr.state != "open" {
             bail!("PR {repo} #{number} is not open (state={})", pr.state);
         }
         if !allow_main && matches!(pr.base_branch.as_str(), "main" | "master") {
-            bail!("refusing to merge PR #{number} directly into `{}` without allow_main", pr.base_branch);
+            bail!(
+                "refusing to merge PR #{number} directly into `{}` without allow_main",
+                pr.base_branch
+            );
         }
+        self.verify_required_checks(&pr)?;
         let msg = format!("Merge PR #{}: {}", pr.number, pr.title);
-        let merge_sha =
-            git::merge_branch(&self.forge_dir, repo, &pr.head_branch, &pr.base_branch, &msg)?;
+        let merge_sha = git::merge_branch(
+            &self.forge_dir,
+            repo,
+            &pr.head_branch,
+            &pr.head_sha,
+            &pr.base_branch,
+            &msg,
+        )?;
         let updated = self.with_store(|s| s.mark_pr_merged(repo, number, &merge_sha))?;
         self.emit(
             repo,
             "pr.merged",
             actor,
-            json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
+            &json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
         );
         Ok(updated)
+    }
+
+    /// Fail unless every required check recorded for `pr`'s live `head_sha` is `pass`. Reads stored results only;
+    /// nothing is re-run.
+    fn verify_required_checks(&self, pr: &PullRequest) -> Result<()> {
+        let required = self.get_protection(&pr.repo)?.require_checks;
+        if required.is_empty() {
+            return Ok(());
+        }
+        let runs = self.list_checks(&pr.repo, &pr.head_sha)?;
+        let failing: Vec<String> = required
+            .iter()
+            .filter_map(|name| match runs.iter().find(|r| &r.name == name) {
+                Some(run) if run.state == "pass" => None,
+                Some(run) => Some(format!("{name}={}", run.state)),
+                None => Some(format!("{name}=missing")),
+            })
+            .collect();
+        if failing.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "refusing to merge PR {} #{}: required checks not passing on head {}: {}",
+            pr.repo,
+            pr.number,
+            pr.head_sha,
+            failing.join(", ")
+        )
+    }
+
+    /// Protection settings for `repo`, falling back to the defaults when none are stored. Fails for an unknown repo.
+    pub fn get_protection(&self, repo: &str) -> Result<BranchProtection> {
+        let _ = self.existing_bare(repo)?;
+        Ok(self.with_store(|s| stored_protection(s, repo))?.0)
+    }
+
+    /// Whether `repo` names an existing bare repo in the forge dir.
+    #[must_use]
+    pub fn repo_exists(&self, repo: &str) -> bool {
+        self.existing_bare(repo).is_ok()
+    }
+
+    /// Validate protected branch patterns and required check names without touching anything.
+    pub fn validate_protection(branches: &[String], checks: &[String]) -> Result<()> {
+        for pattern in branches {
+            protect::validate_branch_pattern(pattern)?;
+        }
+        for name in checks {
+            protect::validate_check_name(name)?;
+        }
+        Ok(())
+    }
+
+    /// Replace `repo`'s protected branch patterns and/or required checks (`None` keeps the current value), persist
+    /// them, and regenerate the repo's `pre-receive` hook.
+    pub fn set_protection(
+        &self,
+        repo: &str,
+        protected_branches: Option<&[String]>,
+        require_checks: Option<&[String]>,
+        actor: &str,
+    ) -> Result<BranchProtection> {
+        let updated = self.update_protection(repo, |row| {
+            if let Some(branches) = protected_branches {
+                row.branches = branches.to_vec();
+            }
+            if let Some(checks) = require_checks {
+                row.checks = checks.to_vec();
+            }
+        })?;
+        self.emit(
+            repo,
+            "repo.protection",
+            actor,
+            &json!({ "protected_branches": updated.protected_branches, "require_checks": updated.require_checks }),
+        );
+        Ok(updated)
+    }
+
+    /// Mint a new owner promotion/hotfix token for `repo` (replacing any previous one) and return it. Only its
+    /// sha256 is stored; pass the token as `ANVIL_OWNER_TOKEN` or `git push -o anvil-owner-token=...`. On failure the
+    /// previous token stays valid in both the DB and the hook.
+    pub fn rotate_owner_token(&self, repo: &str, actor: &str) -> Result<String> {
+        let token = db::mint_token("anvo_")?;
+        let hash = db::sha256_hex(&token);
+        let _ = self.update_protection(repo, |row| row.owner = Some(hash))?;
+        self.emit(repo, "repo.owner_token_rotated", actor, &json!({}));
+        Ok(token)
+    }
+
+    /// Read-modify-write `repo`'s protection under the store lock, so concurrent updates cannot resurrect a stale
+    /// row. The hook is installed from the new settings before they are stored: a failed install leaves the DB as it
+    /// was, and a failed store write puts the previous hook back.
+    fn update_protection(&self, repo: &str, change: impl FnOnce(&mut ProtectionRow)) -> Result<BranchProtection> {
+        let bare = self.existing_bare(repo)?;
+        self.with_store(|s| {
+            let (current, owner) = stored_protection(s, repo)?;
+            let mut row = ProtectionRow {
+                branches: current.protected_branches.clone(),
+                checks: current.require_checks.clone(),
+                owner: owner.clone(),
+            };
+            change(&mut row);
+            Self::validate_protection(&row.branches, &row.checks)?;
+            protect::install_hook(&bare, &row.branches, row.owner.as_deref())?;
+            if let Err(err) = s.put_protection(repo, &row.branches, &row.checks, row.owner.as_deref()) {
+                if let Err(restore) = protect::install_hook(&bare, &current.protected_branches, owner.as_deref()) {
+                    return Err(err.context(format!("restoring the previous hook also failed: {restore:#}")));
+                }
+                return Err(err);
+            }
+            Ok(stored_protection(s, repo)?.0)
+        })
+    }
+
+    /// The bare repo path for `repo`, or an error when it does not exist.
+    fn existing_bare(&self, repo: &str) -> Result<PathBuf> {
+        let bare = git::bare_path(&self.forge_dir, repo)?;
+        if !bare.is_dir() {
+            bail!("repo `{repo}` not found");
+        }
+        Ok(bare)
+    }
+
+    /// (Re)write `repo`'s `pre-receive` hook from its stored (or default) protection settings.
+    fn install_protection_hook(&self, repo: &str) -> Result<()> {
+        let bare = git::bare_path(&self.forge_dir, repo)?;
+        self.with_store(|s| {
+            let (settings, owner_hash) = stored_protection(s, repo)?;
+            protect::install_hook(&bare, &settings.protected_branches, owner_hash.as_deref())
+        })
+    }
+
+    /// Install or refresh the protection hook on every bare repo in the forge dir (backfill/reconcile).
+    pub fn reconcile_protection(&self) -> Result<Vec<HookReport>> {
+        let repos = git::list_bare_repos(&self.forge_dir)?;
+        Ok(repos
+            .into_iter()
+            .map(|r| {
+                let res = self.install_protection_hook(&r.name);
+                HookReport {
+                    repo: r.name,
+                    installed: res.is_ok(),
+                    error: res.err().map(|e| format!("{e:#}")),
+                }
+            })
+            .collect())
     }
 
     pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
@@ -261,7 +511,7 @@ impl AnvilService {
             repo,
             "check.updated",
             actor,
-            json!({ "sha": sha, "name": name, "state": run.state }),
+            &json!({ "sha": sha, "name": name, "state": run.state }),
         );
         Ok(run)
     }
@@ -279,7 +529,7 @@ impl AnvilService {
             repo,
             "repo.mirrored",
             actor,
-            json!({ "remote": remote_url, "branch": branch, "sha": sha }),
+            &json!({ "remote": remote_url, "branch": branch, "sha": sha }),
         );
         Ok(sha)
     }
@@ -288,13 +538,7 @@ impl AnvilService {
         self.with_store(|s| s.recent_events(repo, limit))
     }
 
-    pub fn add_webhook(
-        &self,
-        url: &str,
-        repo: Option<&str>,
-        events: &[String],
-        secret: &str,
-    ) -> Result<WebhookSub> {
+    pub fn add_webhook(&self, url: &str, repo: Option<&str>, events: &[String], secret: &str) -> Result<WebhookSub> {
         self.with_store(|s| s.add_webhook(url, repo, events, secret))
     }
 
@@ -325,4 +569,25 @@ impl AnvilService {
     pub fn import_from_drover_v1(&self, v1_db: &Path) -> Result<ImportSummary> {
         self.with_store(|s| s.import_from_drover_v1(v1_db))
     }
+}
+
+/// Protection fields as stored, edited by [`AnvilService::update_protection`].
+struct ProtectionRow {
+    branches: Vec<String>,
+    checks: Vec<String>,
+    owner: Option<String>,
+}
+
+/// `repo`'s stored protection and owner token hash, or the defaults when nothing is stored.
+fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection, Option<String>)> {
+    Ok(store.get_protection(repo)?.unwrap_or_else(|| {
+        let defaults = BranchProtection {
+            repo: repo.to_string(),
+            protected_branches: protect::DEFAULT_PROTECTED.iter().map(ToString::to_string).collect(),
+            require_checks: Vec::new(),
+            owner_token_set: false,
+            updated_at: None,
+        };
+        (defaults, None)
+    }))
 }

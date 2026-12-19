@@ -13,11 +13,7 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/git/{*rest}", any(git_smart_http))
 }
 
-async fn git_smart_http(
-    State(st): State<AppState>,
-    Path(rest): Path<String>,
-    req: Request<Body>,
-) -> Response {
+async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, req: Request<Body>) -> Response {
     if rest.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
@@ -40,6 +36,9 @@ async fn git_smart_http(
         .env("GIT_PROJECT_ROOT", &st.service.forge_dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("REMOTE_USER", "anvil")
+        // Protection bypasses must never leak from the daemon's own env into a client push.
+        .env_remove(anvil_core::protect::INTERNAL_MERGE_ENV)
+        .env_remove(anvil_core::protect::OWNER_TOKEN_ENV)
         .env("REQUEST_METHOD", &method)
         .env("PATH_INFO", format!("/{rest}"))
         .env("QUERY_STRING", &query)
@@ -55,7 +54,7 @@ async fn git_smart_http(
     };
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body_bytes).await;
+        drop(stdin.write_all(&body_bytes).await);
     }
 
     let output = match child.wait_with_output().await {
@@ -78,8 +77,8 @@ async fn git_smart_http(
             .into_response();
     };
 
-    let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
-    let resp_body = raw[hdr_end + sep_len..].to_vec();
+    let hdr_text = String::from_utf8_lossy(raw.get(..hdr_end).unwrap_or_default());
+    let resp_body = raw.get(hdr_end + sep_len..).unwrap_or_default().to_vec();
 
     let mut status = StatusCode::OK;
     let mut builder = Response::builder();
@@ -99,15 +98,17 @@ async fn git_smart_http(
             }
             continue;
         }
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(key.as_bytes()),
-            HeaderValue::from_str(val),
-        ) {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(key.as_bytes()), HeaderValue::from_str(val)) {
             builder = builder.header(hn, hv);
         }
     }
 
     if method == "POST" && rest.ends_with("git-receive-pack") && status.is_success() {
+        if let Some(repo) = pushed_repo(&rest) {
+            let service = std::sync::Arc::clone(&st.service);
+            // Best-effort: reads also resolve the live tip, so a failed sweep self-heals on next read.
+            drop(tokio::task::spawn_blocking(move || service.sync_pr_heads(&repo, "git-push")).await);
+        }
         st.notify();
     }
 
@@ -115,4 +116,23 @@ async fn git_smart_http(
         .status(status)
         .body(Body::from(resp_body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Repo name from a Smart HTTP path such as `drover.git/git-receive-pack`.
+fn pushed_repo(rest: &str) -> Option<String> {
+    let (repo_dir, _) = rest.trim_start_matches('/').split_once('/')?;
+    repo_dir.strip_suffix(".git").map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pushed_repo;
+
+    #[test]
+    fn pushed_repo_parses_receive_pack_path() {
+        assert_eq!(pushed_repo("drover.git/git-receive-pack").as_deref(), Some("drover"));
+        assert_eq!(pushed_repo("/anvil.git/git-receive-pack").as_deref(), Some("anvil"));
+        assert_eq!(pushed_repo("git-receive-pack"), None);
+        assert_eq!(pushed_repo("drover/git-receive-pack"), None);
+    }
 }
