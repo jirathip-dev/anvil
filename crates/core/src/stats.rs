@@ -115,11 +115,14 @@ pub struct RepoStats {
 /// Overall state and counts of the check runs recorded on the stats commit (read live, never cached).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChecksSummary {
-    /// `fail` if any run failed, else `pending` if any is unfinished, else `pass`; `none` without runs.
+    /// `fail` if any run failed, else `pending` if any is unfinished, else `pass` (skipped runs don't block it);
+    /// `none` without runs.
     pub state: String,
     pub total: u64,
     pub passed: u64,
     pub failed: u64,
+    /// Runs that finished without a verdict (`skipped`, `neutral`).
+    pub skipped: u64,
     pub pending: u64,
     pub runs: Vec<CheckRun>,
 }
@@ -128,9 +131,13 @@ impl ChecksSummary {
     pub(crate) fn from_runs(runs: Vec<CheckRun>) -> Self {
         let count = |states: &[&str]| len_u64(runs.iter().filter(|r| states.contains(&r.state.as_str())).count());
         let passed = count(&["pass", "success"]);
-        let failed = count(&["fail", "failure", "error", "cancelled", "timed_out"]);
+        let failed = count(&["fail", "failure", "error", "cancelled", "canceled", "timed_out"]);
+        let skipped = count(&["skipped", "neutral"]);
         let total = len_u64(runs.len());
-        let pending = total.saturating_sub(passed).saturating_sub(failed);
+        let pending = total
+            .saturating_sub(passed)
+            .saturating_sub(failed)
+            .saturating_sub(skipped);
         let state = if total == 0 {
             "none"
         } else if failed > 0 {
@@ -145,6 +152,7 @@ impl ChecksSummary {
             total,
             passed,
             failed,
+            skipped,
             pending,
             runs,
         }
@@ -535,18 +543,47 @@ fn gatekeeper(repo: &Repo, commit: &str, tree: &[TreeFile]) -> BrowseResult<Gate
             entries,
         });
     }
+    let names = ratchet_names(newest.keys().copied());
     let mut ratchets = Vec::new();
-    for (dir, path) in newest {
+    for ((_, path), name) in newest.into_iter().zip(names) {
         let values = parse_kv(&read_text(repo, commit, path)?);
-        let name = dir.rsplit('/').next().unwrap_or(dir).trim_end_matches(".d");
         ratchets.push(Ratchet {
-            name: name.to_string(),
+            name,
             path: path.to_string(),
             ceiling: values.get("ceiling").and_then(Value::as_f64),
             values,
         });
     }
     Ok(GatekeeperBaselines { ratchets, baselines })
+}
+
+/// Display names for ratchet directories (paths under `ci/` ending in `.d`): the directory name without `.d`, or,
+/// when several directories share that name (`ci/a/ratio.d`, `ci/b/ratio.d`), the path below `ci/` without `.d` so
+/// every name stays unique.
+fn ratchet_names<'a>(dirs: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+    // `.d` is matched case-insensitively upstream, so drop the two bytes rather than a literal suffix.
+    let strip = |p: &'a str| {
+        let p = p.strip_prefix(RATCHET_ROOT).unwrap_or(p);
+        p.len().checked_sub(2).and_then(|n| p.get(..n)).unwrap_or(p)
+    };
+    let short = |p: &'a str| {
+        let s = strip(p);
+        s.rsplit('/').next().unwrap_or(s)
+    };
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for d in dirs.clone() {
+        let n = seen.entry(short(d)).or_default();
+        *n = n.saturating_add(1);
+    }
+    dirs.map(|d| {
+        let name = if seen.get(short(d)).copied().unwrap_or(0) > 1 {
+            strip(d)
+        } else {
+            short(d)
+        };
+        name.to_string()
+    })
+    .collect()
 }
 
 /// Top-level `key = value` pairs of a flat TOML file: numbers, booleans and strings; anything else verbatim.

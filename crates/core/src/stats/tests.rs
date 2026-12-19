@@ -232,3 +232,36 @@ fn service_caches_per_commit_and_reads_checks_live() -> Result<()> {
     drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
+
+#[test]
+fn ratchet_names_stay_unique_when_dirs_share_a_name() {
+    let dirs = ["ci/a/ratio.d", "ci/b/ratio.d", "ci/ratchet/duplication.D"];
+    assert_eq!(
+        ratchet_names(dirs.iter().copied()),
+        vec!["a/ratio", "b/ratio", "duplication"]
+    );
+    assert_eq!(ratchet_names(["ci/tests/ratio.d"].iter().copied()), vec!["ratio"]);
+}
+
+fn run(state: &str) -> CheckRun {
+    CheckRun {
+        repo: "demo".into(),
+        sha: "0".repeat(40),
+        name: state.into(),
+        state: state.into(),
+        summary: String::new(),
+        updated_at: 0,
+    }
+}
+
+#[test]
+fn checks_summary_counts_skipped_and_canceled_runs() {
+    let s = ChecksSummary::from_runs(vec![run("pass"), run("skipped"), run("neutral")]);
+    assert_eq!((s.state.as_str(), s.passed, s.skipped, s.pending), ("pass", 1, 2, 0));
+    let s = ChecksSummary::from_runs(vec![run("pass"), run("canceled")]);
+    assert_eq!((s.state.as_str(), s.failed), ("fail", 1));
+    let s = ChecksSummary::from_runs(vec![run("cancelled"), run("running")]);
+    assert_eq!((s.state.as_str(), s.failed, s.pending), ("fail", 1, 1));
+    let s = ChecksSummary::from_runs(vec![run("skipped"), run("queued")]);
+    assert_eq!((s.state.as_str(), s.skipped, s.pending), ("pending", 1, 1));
+}

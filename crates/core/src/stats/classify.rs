@@ -179,6 +179,8 @@ enum Token {
 struct Scanner {
     mode: Mode,
     depth: u64,
+    /// Open `(` and `[` nesting: a `;` inside them (`[u8; 4]`) never ends an item, so it is not reported.
+    nest: u64,
 }
 
 fn is_ident(c: Option<char>) -> bool {
@@ -261,8 +263,18 @@ impl Scanner {
                 on(Token::Close, self.depth);
                 i + 1
             }
+            Some('(' | '[') => {
+                self.nest = self.nest.saturating_add(1);
+                i + 1
+            }
+            Some(')' | ']') => {
+                self.nest = self.nest.saturating_sub(1);
+                i + 1
+            }
             Some(';') => {
-                on(Token::Semi, self.depth);
+                if self.nest == 0 {
+                    on(Token::Semi, self.depth);
+                }
                 i + 1
             }
             _ => i + 1,
@@ -456,6 +468,13 @@ fn prod() {}
         let multi = "#[cfg(test)]\n#[allow(dead_code, reason = \"x; y\")]\nfn helper() {\n}\nfn b() {}\n";
         assert_eq!(split_rust(multi), (1, 4));
         assert_eq!(split_rust("#![cfg(test)]\nfn a() {}\n\nfn b() {}\n"), (0, 3));
+        // A `;` inside an array type or repeat expression does not end the item before its body.
+        let array = "#[cfg(test)]\nfn fixture(buf: [u8; 4]) -> [u8; 4] {\n    buf\n}\nfn prod() {}\n";
+        assert_eq!(split_rust(array), (1, 4));
+        let multi_line = "#[cfg(test)]\nfn fixture(\n    buf: [u8; 4],\n) {\n    drop(buf);\n}\nfn prod() {}\n";
+        assert_eq!(split_rust(multi_line), (1, 6));
+        let konst = "#[cfg(test)]\nconst ZEROS: [u8; 2] = [0; 2];\nfn prod() {}\n";
+        assert_eq!(split_rust(konst), (1, 2));
         // Attributes mentioned in comments or strings do not open a test region.
         assert_eq!(split_rust("// #[cfg(test)]\nfn a() {}\n"), (2, 0));
     }
