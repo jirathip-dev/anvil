@@ -234,6 +234,23 @@ fn service_caches_per_commit_and_reads_checks_live() -> Result<()> {
 }
 
 #[test]
+fn newest_ratchet_compares_date_then_numeric_suffix() {
+    let newest = |files: &[&'static str]| files.iter().copied().max_by_key(|p| ratchet_key(p));
+    let d = "ci/ratchet/duplication.d/";
+    // Unequal digit counts: 10 > 9 numerically, though "9" > "10" as text.
+    assert_eq!(
+        newest(&["ci/r.d/2026-02-01-9.toml", "ci/r.d/2026-02-01-10.toml"]),
+        Some("ci/r.d/2026-02-01-10.toml")
+    );
+    // The date wins over a larger suffix on an older date.
+    assert_eq!(
+        newest(&["ci/r.d/2026-03-01-2.toml", "ci/r.d/2026-02-01-100.toml"]),
+        Some("ci/r.d/2026-03-01-2.toml")
+    );
+    assert!(ratchet_key(&format!("{d}2026-02-01-99.toml")) < ratchet_key(&format!("{d}2026-02-01-100.toml")));
+}
+
+#[test]
 fn ratchet_names_stay_unique_when_dirs_share_a_name() {
     let dirs = ["ci/a/ratio.d", "ci/b/ratio.d", "ci/ratchet/duplication.D"];
     assert_eq!(

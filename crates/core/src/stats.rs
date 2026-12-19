@@ -521,7 +521,9 @@ fn gatekeeper(repo: &Repo, commit: &str, tree: &[TreeFile]) -> BrowseResult<Gate
             let ext = |p: &str, want: &str| Path::new(p).extension().is_some_and(|e| e.eq_ignore_ascii_case(want));
             if ext(dir, "d") && ext(file, "toml") {
                 let slot = newest.entry(dir).or_insert(path);
-                *slot = (*slot).max(path);
+                if ratchet_key(path) > ratchet_key(slot) {
+                    *slot = path;
+                }
             }
         }
         let Some(name) = path.strip_prefix(BASELINE_DIR).and_then(|n| n.strip_suffix(".txt")) else {
@@ -555,6 +557,20 @@ fn gatekeeper(repo: &Repo, commit: &str, tree: &[TreeFile]) -> BrowseResult<Gate
         });
     }
     Ok(GatekeeperBaselines { ratchets, baselines })
+}
+
+/// Ordering key for a ratchet file `<YYYY-MM-DD>-<n>.toml`: the date, then `n` as a number, so `…-10` sorts after
+/// `…-9`. Names without a numeric suffix fall back to text order of the stem; the full path breaks ties.
+fn ratchet_key(path: &str) -> (&str, Option<u64>, &str) {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    match stem
+        .rsplit_once('-')
+        .and_then(|(date, n)| n.parse::<u64>().ok().map(|n| (date, n)))
+    {
+        Some((date, n)) => (date, Some(n), path),
+        None => (stem, None, path),
+    }
 }
 
 /// Display names for ratchet directories (paths under `ci/` ending in `.d`): the directory name without `.d`, or,
