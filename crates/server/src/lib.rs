@@ -100,4 +100,81 @@ mod tests {
         assert_eq!(tools.len(), 14);
         Ok(())
     }
+
+    async fn post_json(app: &axum::Router, uri: &str, payload: &Value) -> Result<(StatusCode, Value)> {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))?,
+            )
+            .await?;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
+        Ok((status, serde_json::from_slice(&bytes)?))
+    }
+
+    #[tokio::test]
+    async fn rest_pr_create_persists_issue_link() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("anvil-srv-pr-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        let forge_dir = base.join("forge");
+        let work = base.join("work");
+        let svc = Arc::new(AnvilService::open_memory(forge_dir.clone())?);
+        svc.create_repo("demo", "staging", "test")?;
+        let run = |args: &[&str]| -> Result<()> {
+            let st = std::process::Command::new("git")
+                .current_dir(&work)
+                .args(args)
+                .status()?;
+            anyhow::ensure!(st.success(), "git {args:?} failed");
+            Ok(())
+        };
+        std::fs::create_dir_all(&work)?;
+        run(&["init", "-b", "staging"])?;
+        run(&["config", "user.name", "t"])?;
+        run(&["config", "user.email", "t@local"])?;
+        std::fs::write(work.join("a.txt"), "hello\n")?;
+        run(&["add", "."])?;
+        run(&["commit", "-m", "init"])?;
+        run(&["remote", "add", "origin", &forge_dir.join("demo.git").to_string_lossy()])?;
+        run(&["push", "-u", "origin", "staging"])?;
+        run(&["checkout", "-b", "feat/1"])?;
+        std::fs::write(work.join("b.txt"), "world\n")?;
+        run(&["add", "."])?;
+        run(&["commit", "-m", "feat"])?;
+        run(&["push", "-u", "origin", "feat/1"])?;
+        svc.create_issue("demo", "Add b.txt", "", &[], "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let pr_payload = |extra: Value| -> Value {
+            let mut payload = json!({ "head_branch": "feat/1", "base_branch": "staging", "title": "Add b.txt" });
+            if let (Some(obj), Value::Object(more)) = (payload.as_object_mut(), extra) {
+                obj.extend(more);
+            }
+            payload
+        };
+        let cases = [
+            (pr_payload(json!({ "issue": 1 })), Some(1)),
+            (pr_payload(json!({ "body": "Fixes #1" })), Some(1)),
+            (pr_payload(json!({})), None),
+        ];
+
+        for (payload, want) in cases {
+            let (status, pr) = post_json(&app, "/api/v1/repos/demo/prs", &payload).await?;
+            assert_eq!(status, StatusCode::OK, "{pr}");
+            assert_eq!(pr.get("issue").and_then(Value::as_u64), want);
+            let number = pr
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow::anyhow!("expected PR number"))?;
+            assert_eq!(svc.get_pr("demo", number)?.issue, want);
+        }
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
 }

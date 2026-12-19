@@ -39,6 +39,7 @@ enum Cmd {
         #[command(subcommand)]
         sub: IssuesCmd,
     },
+    #[command(visible_alias = "pr")]
     Prs {
         #[command(subcommand)]
         sub: PrsCmd,
@@ -117,6 +118,25 @@ enum PrsCmd {
         repo: String,
         #[arg(long)]
         all: bool,
+    },
+    /// Open a pull request from `--head` into `--base`
+    Create {
+        /// Repository name (or pass `--repo`)
+        #[arg(required_unless_present = "repo_flag", conflicts_with = "repo_flag")]
+        repo: Option<String>,
+        #[arg(long = "repo", value_name = "REPO")]
+        repo_flag: Option<String>,
+        #[arg(long)]
+        head: String,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        /// Linked issue; defaults to a `Fixes #N` / `Closes #N` reference in the body
+        #[arg(long)]
+        issue: Option<u64>,
     },
     Diff {
         repo: String,
@@ -234,6 +254,21 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            PrsCmd::Create {
+                repo,
+                repo_flag,
+                head,
+                base,
+                title,
+                body,
+                issue,
+            } => {
+                let repo = repo
+                    .or(repo_flag)
+                    .ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
+                let p = svc.create_pr(&repo, issue, &head, &base, &title, &body, "cli")?;
+                print_json(&p)?;
+            }
             PrsCmd::Diff { repo, number } => {
                 println!("{}", svc.pr_diff(&repo, number)?);
             }
@@ -285,4 +320,84 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    type CreateArgs = (Option<String>, Option<String>, Option<u64>, String);
+
+    fn parse_create(args: &[&str]) -> Result<CreateArgs> {
+        let cli = Cli::try_parse_from(args)?;
+        match cli.cmd {
+            Cmd::Prs {
+                sub:
+                    PrsCmd::Create {
+                        repo,
+                        repo_flag,
+                        issue,
+                        body,
+                        ..
+                    },
+            } => Ok((repo, repo_flag, issue, body)),
+            _ => anyhow::bail!("expected prs create"),
+        }
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn prs_create_parses_positional_repo() -> Result<()> {
+        let base = [
+            "anvil", "prs", "create", "anvil", "--head", "feat", "--base", "staging", "--title", "T",
+        ];
+        let (repo, flag, issue, body) = parse_create(&base)?;
+        assert_eq!(repo.as_deref(), Some("anvil"));
+        assert_eq!((flag, issue, body.as_str()), (None, None, ""));
+        Ok(())
+    }
+
+    #[test]
+    fn pr_alias_with_repo_flag_issue_and_body() -> Result<()> {
+        let args = [
+            "anvil",
+            "pr",
+            "create",
+            "--repo",
+            "anvil",
+            "--head",
+            "drover/issue-1",
+            "--base",
+            "staging",
+            "--title",
+            "T",
+            "--body",
+            "Fixes #1",
+            "--issue",
+            "1",
+        ];
+        let (repo, flag, issue, body) = parse_create(&args)?;
+        assert_eq!(
+            (repo, flag.as_deref(), issue, body.as_str()),
+            (None, Some("anvil"), Some(1), "Fixes #1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prs_create_requires_repo_and_head() {
+        let no_repo = ["anvil", "prs", "create", "--head", "h", "--base", "b", "--title", "T"];
+        assert!(Cli::try_parse_from(no_repo).is_err());
+        let both = [
+            "anvil", "prs", "create", "a", "--repo", "b", "--head", "h", "--base", "b", "--title", "T",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
+        let no_head = ["anvil", "prs", "create", "a", "--base", "b", "--title", "T"];
+        assert!(Cli::try_parse_from(no_head).is_err());
+    }
 }

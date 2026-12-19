@@ -23,6 +23,7 @@ fn home_dir() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::extract_issue_ref;
     use anyhow::Result;
     use std::process::Command;
 
@@ -31,6 +32,20 @@ mod tests {
         // RFC 4231 test case 2: key = "Jefe", data = "what do ya want for nothing?"
         let mac = webhook::hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn extract_issue_ref_reads_closing_keywords() {
+        assert_eq!(extract_issue_ref("Fixes #1"), Some(1));
+        assert_eq!(extract_issue_ref("closes #42."), Some(42));
+        assert_eq!(extract_issue_ref("Summary\n\nResolves: #7, and more"), Some(7));
+        assert_eq!(extract_issue_ref("FIXED #3\nCloses #4"), Some(3));
+        assert_eq!(extract_issue_ref("see #5"), None);
+        assert_eq!(extract_issue_ref("prefixes #5"), None);
+        assert_eq!(extract_issue_ref("Fixes #abc"), None);
+        assert_eq!(extract_issue_ref("Fixes #0"), None);
+        assert_eq!(extract_issue_ref("Fixes"), None);
+        assert_eq!(extract_issue_ref(""), None);
     }
 
     #[test]
@@ -73,6 +88,18 @@ mod tests {
         assert_eq!(issue.number, 1);
         let pr = svc.create_pr("demo", Some(1), "feat/1", "staging", "Add b.txt", "", "test")?;
         assert_eq!(pr.number, 2);
+        assert_eq!(svc.get_pr("demo", pr.number)?.issue, Some(1));
+
+        // Omitted `issue` falls back to a closing keyword in the body and is persisted.
+        let from_body = svc.create_pr("demo", None, "feat/1", "staging", "From body", "Closes #1", "test")?;
+        assert_eq!(svc.get_pr("demo", from_body.number)?.issue, Some(1));
+        // An explicit `issue` wins over the body.
+        let explicit = svc.create_pr("demo", Some(1), "feat/1", "staging", "Explicit", "Fixes #9", "test")?;
+        assert_eq!(svc.get_pr("demo", explicit.number)?.issue, Some(1));
+        // No issue and no keyword stays unlinked.
+        let unlinked = svc.create_pr("demo", None, "feat/1", "staging", "Unlinked", "see #1", "test")?;
+        assert_eq!(svc.get_pr("demo", unlinked.number)?.issue, None);
+
         let diff = svc.pr_diff("demo", pr.number)?;
         assert!(diff.contains("world"));
 

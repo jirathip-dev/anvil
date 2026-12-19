@@ -9,6 +9,29 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// Closing keywords recognised in a PR body, matched case-insensitively (`Fixes #12`, `closes: #3`).
+const CLOSING_KEYWORDS: &[&str] = &[
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
+/// Returns the first issue number referenced by a closing keyword (`Fixes #N`, `Closes #N`, ...) in `body`.
+#[must_use]
+pub(crate) fn extract_issue_ref(body: &str) -> Option<u64> {
+    let words: Vec<&str> = body.split_whitespace().collect();
+    words.iter().zip(words.iter().skip(1)).find_map(|(word, next)| {
+        let keyword = word.trim_end_matches(':').to_ascii_lowercase();
+        if !CLOSING_KEYWORDS.contains(&keyword.as_str()) {
+            return None;
+        }
+        let digits: String = next
+            .strip_prefix('#')?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<u64>().ok().filter(|n| *n > 0)
+    })
+}
+
 pub struct AnvilService {
     pub forge_dir: PathBuf,
     store: Mutex<AnvilStore>,
@@ -208,12 +231,13 @@ impl AnvilService {
     ) -> Result<PullRequest> {
         git::validate_repo_name(repo)?;
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
+        let issue = issue.or_else(|| extract_issue_ref(body));
         let pr = self.with_store(|s| s.create_pr(repo, issue, head_branch, base_branch, title, body, &head_sha))?;
         self.emit(
             repo,
             "pr.opened",
             actor,
-            &json!({ "number": pr.number, "head": head_branch, "base": base_branch, "sha": head_sha }),
+            &json!({ "number": pr.number, "issue": pr.issue, "head": head_branch, "base": base_branch, "sha": head_sha }),
         );
         Ok(pr)
     }
