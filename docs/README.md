@@ -15,4 +15,4 @@ The focused docs for anvil, reviewed in pull requests like the code. Start with 
 - [Security](../SECURITY.md): reporting a vulnerability, and the security model.
 - [Changelog](../CHANGELOG.md).
 - [Architecture notes](../.drover/docs.md): what each crate does.
-- [Logo](../assets/logo/anvil.svg): a flat placeholder, to be replaced by the winner of anvil-ui's logo contest.
+- [Logo](../assets/logo/anvil.svg): the approved G1 mark (Clean Git Merge + Hearth), identical to anvil-ui's app icon and favicon.
