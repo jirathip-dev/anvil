@@ -1,0 +1,115 @@
+name: release
+
+# Every push to main publishes the release `build-<sha7>`; every push to staging publishes the prerelease
+# `build-staging-<sha7>`. Each carries one `anvil-<target>` binary per platform and a SHA256SUMS that
+# `anvil self-update` checks before it swaps the binary.
+
+on:
+  push:
+    branches: [main, staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - id: tag
+        env:
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          sha7=$(printf '%s' "$SHA" | cut -c1-7)
+          case "$BRANCH" in
+            main) echo "tag=build-$sha7" >> "$GITHUB_OUTPUT"; echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+            staging) echo "tag=build-staging-$sha7" >> "$GITHUB_OUTPUT"; echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "release builds come from main or staging, not $BRANCH" >&2; exit 1 ;;
+          esac
+
+  build:
+    needs: meta
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      ANVIL_BUILD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup rust
+        run: |
+          # rust-toolchain.toml pins the version; rustup installs it on first use.
+          rustc --version
+          rustup target add "$TARGET"
+      - name: build
+        run: |
+          cargo build --release --locked -p anvil --target "$TARGET"
+          mkdir -p dist
+          cp "target/$TARGET/release/anvil" "dist/anvil-$TARGET"
+      - name: version names the commit
+        run: |
+          said=$("dist/anvil-$TARGET" --version)
+          echo "$said"
+          case "$said" in *"$(printf '%s' "$ANVIL_BUILD_SHA" | cut -c1-7)"*) ;; *) exit 1 ;; esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anvil-${{ matrix.target }}
+          path: dist/anvil-${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: |
+          sha256sum anvil-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: publish
+        working-directory: dist
+        run: |
+          # A new release stays a draft until every asset is up, so `anvil self-update` (which skips drafts) never
+          # sees a release with missing assets. A re-run onto an already-published release replaces its assets
+          # in place.
+          set -- anvil-* SHA256SUMS
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$REPO" --clobber "$@"
+          else
+            gh release create "$TAG" -R "$REPO" --draft --target "$SHA" --title "$TAG" --notes "anvil $TAG ($SHA)"
+            gh release upload "$TAG" -R "$REPO" --clobber "$@"
+          fi
+          if [ "$PRERELEASE" = "true" ]; then kind=--prerelease; else kind=--latest; fi
+          gh release edit "$TAG" -R "$REPO" --draft=false "$kind"
