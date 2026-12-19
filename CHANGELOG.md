@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `pr merge` squashes feature branches into one commit titled `<title> (#<issue>)` with AI `Co-Authored-By:`
+  trailers stripped, keeps `--no-ff` merges for `staging`/`main` promotions, and commits as the host's git
+  identity (`ANVIL_COMMIT_NAME`/`ANVIL_COMMIT_EMAIL` override it) instead of `anvil <anvil@local>` (#20).
 - anvil is now dual-licensed `MIT OR Apache-2.0`, and the crates name their repository (#17).
 
 ## [0.1.0]

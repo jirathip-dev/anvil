@@ -1,5 +1,6 @@
 //! Branch protection: the generated `pre-receive` hook on local pushes, and required checks on `merge_pr`.
 
+use super::support::git;
 use anvil_core::AnvilService;
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
@@ -40,16 +41,6 @@ fn fixture(tag: &str) -> Result<Fixture> {
     commit(&work, "one")?;
     push(&work, &["-u", "origin", "feat/1"])?;
     Ok(Fixture { base, work, svc })
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").current_dir(dir).args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn commit(work: &Path, content: &str) -> Result<String> {
@@ -235,7 +226,8 @@ fn merge_pr_requires_passing_checks_on_live_head_sha() -> Result<()> {
     let staging = remote_sha(&fx, "staging")?;
     assert_eq!(merged.merge_sha.as_deref(), Some(staging.as_str()));
     git(&fx.work, &["fetch", "-q", "origin"])?;
-    git(&fx.work, &["merge-base", "--is-ancestor", &live, "origin/staging"])?;
+    // The feature branch is squashed: staging holds the live head's tree, not its commits.
+    assert_eq!(git(&fx.work, &["diff", "origin/staging", &live])?, "");
     Ok(())
 }
 
