@@ -60,8 +60,10 @@ dependencies = [
  "anvil-server",
  "anyhow",
  "clap",
+ "farrier-service",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
@@ -293,6 +295,12 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "farrier-service"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dcb83c809367e8ea5f05ea9ade89f6cefd976bb13d00cac76005194ddc563ea"
 
 [[package]]
 name = "find-msvc-tools"
