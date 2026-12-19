@@ -240,13 +240,13 @@ fn validate_sha(s: &str) -> BrowseResult<()> {
 // git plumbing
 // ---------------------------------------------------------------------------------------------
 
-struct Repo {
-    name: String,
+pub(crate) struct Repo {
+    pub(crate) name: String,
     git_dir: PathBuf,
 }
 
 impl Repo {
-    fn open(forge_dir: &Path, name: &str) -> BrowseResult<Self> {
+    pub(crate) fn open(forge_dir: &Path, name: &str) -> BrowseResult<Self> {
         let git_dir = bare_path(forge_dir, name).map_err(|e| BrowseError::Invalid(e.to_string()))?;
         if !git_dir.is_dir() {
             return Err(BrowseError::NotFound(format!("repo `{name}` not found")));
@@ -257,7 +257,7 @@ impl Repo {
         })
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
         cmd.arg("--git-dir")
             .arg(&self.git_dir)
@@ -267,7 +267,7 @@ impl Repo {
         cmd
     }
 
-    fn git_failed(&self, args: &[&str], stderr: &[u8]) -> BrowseError {
+    pub(crate) fn git_failed(&self, args: &[&str], stderr: &[u8]) -> BrowseError {
         BrowseError::Git(format!(
             "git {} failed in `{}`: {}",
             args.first().copied().unwrap_or_default(),
@@ -350,7 +350,7 @@ impl Repo {
         Ok(String::from_utf8_lossy(&self.bytes(args)?).into_owned())
     }
 
-    fn default_branch(&self) -> String {
+    pub(crate) fn default_branch(&self) -> String {
         self.try_bytes(&["symbolic-ref", "--short", "HEAD"])
             .ok()
             .flatten()
@@ -360,7 +360,7 @@ impl Repo {
     }
 
     /// Resolve a validated ref (branch, tag or sha) to a full commit id.
-    fn resolve_commit(&self, r: &str) -> BrowseResult<String> {
+    pub(crate) fn resolve_commit(&self, r: &str) -> BrowseResult<String> {
         validate_ref(r)?;
         let spec = format!("{r}^{{commit}}");
         self.try_bytes(&["rev-parse", "--verify", "--quiet", "--end-of-options", &spec])?

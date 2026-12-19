@@ -69,6 +69,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/repos/{repo}/prs", get(prs_list).post(pr_create))
         .route("/api/v1/repos/{repo}/prs/{number}", get(pr_get))
         .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
+        .route(
+            "/api/v1/repos/{repo}/prs/{number}/comments",
+            get(pr_comments_list).post(pr_comment_create),
+        )
         .route("/api/v1/repos/{repo}/prs/{number}/merge", post(pr_merge))
         .route("/api/v1/repos/{repo}/checks/{sha}", get(checks_list).post(check_set))
         .route("/api/v1/repos/{repo}/mirror", post(mirror_push))
@@ -267,6 +271,45 @@ async fn comment_create(
     let item = st
         .service
         .add_comment(&repo, number, author, &body.body)
+        .map_err(ApiError::bad_request)?;
+    st.notify();
+    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+}
+
+async fn pr_comments_list(
+    State(st): State<AppState>,
+    Path((repo, number)): Path<(String, u64)>,
+) -> Result<Json<Value>, ApiError> {
+    require_repo(&st, &repo)?;
+    let items = st
+        .service
+        .list_pr_comments(&repo, number)
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
+}
+
+#[derive(Deserialize)]
+struct PrCommentBody {
+    author: Option<String>,
+    body: String,
+    /// With `line` (and optionally `side`, default `"new"`): anchor the comment to one diff line.
+    file_path: Option<String>,
+    line: Option<u64>,
+    side: Option<String>,
+}
+
+async fn pr_comment_create(
+    State(st): State<AppState>,
+    Path((repo, number)): Path<(String, u64)>,
+    Json(body): Json<PrCommentBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_repo(&st, &repo)?;
+    let anchor = AnvilService::line_anchor(body.file_path.as_deref(), body.line, body.side.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let author = body.author.as_deref().unwrap_or("http");
+    let item = st
+        .service
+        .add_pr_comment(&repo, number, author, &body.body, anchor.as_ref())
         .map_err(ApiError::bad_request)?;
     st.notify();
     Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))

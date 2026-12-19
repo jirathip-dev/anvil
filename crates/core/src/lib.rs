@@ -1,8 +1,11 @@
 pub mod browse;
+#[cfg(test)]
+mod comment_tests;
 pub mod db;
 pub mod git;
 pub mod model;
 pub mod protect;
+pub mod search;
 pub mod service;
 pub mod webhook;
 
