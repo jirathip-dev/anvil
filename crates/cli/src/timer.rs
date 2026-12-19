@@ -32,15 +32,19 @@ impl ServeArgs {
         })
     }
 
-    /// The `anvil … timer install --force` that writes the job from these args.
-    fn install_command(&self) -> String {
+    /// The `anvil … timer install` that writes the job from these args; `force` overwrites a job that differs.
+    fn install_command(&self, force: bool) -> String {
         let mut cmd = "anvil".to_owned();
         for (flag, path) in [("--forge-dir", &self.forge_dir), ("--db", &self.db)] {
             if let Some(p) = path {
                 cmd.push_str(&format!(" {flag} {}", shell_word(&p.display().to_string())));
             }
         }
-        cmd.push_str(&format!(" timer install --force --bind {}", shell_word(&self.bind)));
+        cmd.push_str(" timer install");
+        if force {
+            cmd.push_str(" --force");
+        }
+        cmd.push_str(&format!(" --bind {}", shell_word(&self.bind)));
         cmd
     }
 }
@@ -164,9 +168,9 @@ pub(crate) fn status_lines(service: &Service, status: &Status, args: &ServeArgs)
             lines.push(format!(
                 "{label}: differs from a job built with these flags; pass the flags it was installed with"
             ));
-            lines.push(format!("fix: {}", args.install_command()));
+            lines.push(format!("fix: {}", args.install_command(true)));
         }
-        _ => lines.push("fix: anvil timer install".to_owned()),
+        _ => lines.push(format!("fix: {}", args.install_command(false))),
     }
     lines
 }
@@ -282,7 +286,7 @@ mod tests {
             "anvil --forge-dir {} --db /x.db timer install --force --bind 127.0.0.1:7781",
             cwd.join("forge").display()
         );
-        assert_eq!(abs.install_command(), fix);
+        assert_eq!(abs.install_command(true), fix);
         Ok(())
     }
 
@@ -294,7 +298,7 @@ mod tests {
             db: Some(PathBuf::from("/tmp/it's.db")),
         };
         assert_eq!(
-            a.install_command(),
+            a.install_command(true),
             r"anvil --forge-dir '/Users/me/My Forge' --db '/tmp/it'\''s.db' timer install --force --bind 127.0.0.1:7781"
         );
     }
@@ -313,6 +317,31 @@ mod tests {
         let json = status_json(&svc, &st);
         assert_eq!(json.get("state"), Some(&serde_json::json!("same")));
         assert_eq!(json.get("pid"), Some(&serde_json::json!(42)));
+        std::fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_job_fix_keeps_the_flags_it_was_checked_with() -> Result<()> {
+        let home = temp("missingflags")?;
+        let a = ServeArgs {
+            bind: "0.0.0.0:9000".to_owned(),
+            forge_dir: Some(PathBuf::from("/srv/my forge")),
+            db: Some(PathBuf::from("/srv/anvil.db")),
+        };
+        let svc = Service::new(
+            serve_job(Path::new("/bin/anvil"), &a, &home)?,
+            &env(&home, &Calls::default()),
+        );
+        let st = svc.status()?;
+        assert_eq!(st.files, Files::Missing);
+        let fix =
+            "fix: anvil --forge-dir '/srv/my forge' --db /srv/anvil.db timer install --bind 0.0.0.0:9000".to_owned();
+        assert!(
+            status_lines(&svc, &st, &a).contains(&fix),
+            "{:?}",
+            status_lines(&svc, &st, &a)
+        );
         std::fs::remove_dir_all(&home)?;
         Ok(())
     }
