@@ -1,6 +1,7 @@
 pub mod db;
 pub mod git;
 pub mod model;
+pub mod protect;
 pub mod service;
 pub mod webhook;
 

@@ -49,6 +49,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/repos", get(repos_list).post(repo_create))
+        .route(
+            "/api/v1/repos/{repo}/protection",
+            get(protection_get).patch(protection_update),
+        )
         .route("/api/v1/repos/{repo}/issues", get(issues_list).post(issue_create))
         .route(
             "/api/v1/repos/{repo}/issues/{number}",
@@ -104,6 +108,40 @@ async fn repo_create(State(st): State<AppState>, Json(body): Json<RepoCreateBody
         .map_err(ApiError::bad_request)?;
     st.notify();
     Ok(Json(serde_json::to_value(repo).map_err(ApiError::internal)?))
+}
+
+async fn protection_get(State(st): State<AppState>, Path(repo): Path<String>) -> Result<Json<Value>, ApiError> {
+    let item = st.service.get_protection(&repo).map_err(ApiError::bad_request)?;
+    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+}
+
+#[derive(Deserialize)]
+struct ProtectionBody {
+    protected_branches: Option<Vec<String>>,
+    require_checks: Option<Vec<String>>,
+    actor: Option<String>,
+}
+
+async fn protection_update(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Json(body): Json<ProtectionBody>,
+) -> Result<Json<Value>, ApiError> {
+    let svc = Arc::clone(&st.service);
+    let actor = body.actor.unwrap_or_else(|| "http".into());
+    let item = tokio::task::spawn_blocking(move || {
+        svc.set_protection(
+            &repo,
+            body.protected_branches.as_deref(),
+            body.require_checks.as_deref(),
+            &actor,
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::bad_request)?;
+    st.notify();
+    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
 }
 
 #[derive(Deserialize)]

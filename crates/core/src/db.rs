@@ -1,4 +1,6 @@
-use crate::model::{AgentKeyInfo, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub};
+use crate::model::{
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, ImportSummary, Issue, IssueComment, PullRequest, WebhookSub,
+};
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -106,6 +108,14 @@ impl AnvilStore {
                token_hash TEXT NOT NULL UNIQUE,
                created_at INTEGER NOT NULL,
                revoked_at INTEGER
+             );
+
+             CREATE TABLE IF NOT EXISTS repo_protection (
+               repo TEXT PRIMARY KEY,
+               protected_branches TEXT NOT NULL,
+               require_checks TEXT NOT NULL DEFAULT '[]',
+               owner_token_hash TEXT,
+               updated_at INTEGER NOT NULL
              );",
         )?;
         Ok(Self { conn })
@@ -500,15 +510,8 @@ impl AnvilStore {
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
         let now = Self::now_ts();
-        let mut seed = Sha256::new();
-        seed.update(name.as_bytes());
-        seed.update(now.to_le_bytes());
-        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            seed.update(d.as_nanos().to_le_bytes());
-        }
-        seed.update(std::process::id().to_le_bytes());
-        let raw_token = format!("anv_{}", hex_encode(&seed.finalize()));
-        let hash = hex_encode(&Sha256::digest(raw_token.as_bytes()));
+        let raw_token = mint_token("anv_", name);
+        let hash = sha256_hex(&raw_token);
         self.conn.execute(
             "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
              VALUES (?1, ?2, ?3, NULL)
@@ -519,7 +522,7 @@ impl AnvilStore {
     }
 
     pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
-        let hash = hex_encode(&Sha256::digest(token.as_bytes()));
+        let hash = sha256_hex(token);
         let res = self
             .conn
             .query_row(
@@ -555,6 +558,62 @@ impl AnvilStore {
             params![Self::now_ts(), name],
         )?;
         Ok(n > 0)
+    }
+
+    /// Stored protection for `repo` and its owner token hash, or `None` when the repo runs on defaults.
+    pub(crate) fn get_protection(&self, repo: &str) -> Result<Option<(BranchProtection, Option<String>)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT protected_branches, require_checks, owner_token_hash, updated_at
+                 FROM repo_protection WHERE repo = ?1",
+                params![repo],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((branches, checks, owner_token_hash, updated_at)) = row else {
+            return Ok(None);
+        };
+        let protection = BranchProtection {
+            repo: repo.to_string(),
+            protected_branches: serde_json::from_str(&branches).context("corrupt protected_branches")?,
+            require_checks: serde_json::from_str(&checks).context("corrupt require_checks")?,
+            owner_token_set: owner_token_hash.is_some(),
+            updated_at: Some(updated_at),
+        };
+        Ok(Some((protection, owner_token_hash)))
+    }
+
+    /// Upsert `repo`'s protection settings and owner token hash.
+    pub(crate) fn put_protection(
+        &self,
+        repo: &str,
+        branches: &[String],
+        checks: &[String],
+        owner_token_hash: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo) DO UPDATE SET protected_branches = excluded.protected_branches,
+               require_checks = excluded.require_checks, owner_token_hash = excluded.owner_token_hash,
+               updated_at = excluded.updated_at",
+            params![
+                repo,
+                serde_json::to_string(branches)?,
+                serde_json::to_string(checks)?,
+                owner_token_hash,
+                Self::now_ts()
+            ],
+        )?;
+        Ok(())
     }
 
     /// Clean one-shot import of issues, comments, and PRs from a Drover v1 SQLite `state.db`.
@@ -699,6 +758,22 @@ impl AnvilStore {
             prs: prs_n,
         })
     }
+}
+
+/// A fresh bearer token `{prefix}<64 hex>` seeded from `name`, the clock and the process id.
+pub(crate) fn mint_token(prefix: &str, name: &str) -> String {
+    let mut seed = Sha256::new();
+    seed.update(name.as_bytes());
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        seed.update(d.as_nanos().to_le_bytes());
+    }
+    seed.update(std::process::id().to_le_bytes());
+    format!("{prefix}{}", hex_encode(&seed.finalize()))
+}
+
+/// Lowercase hex sha256 of `text`, as stored for agent keys and owner tokens.
+pub(crate) fn sha256_hex(text: &str) -> String {
+    hex_encode(&Sha256::digest(text.as_bytes()))
 }
 
 fn map_v1_fleet(fleet: &str) -> &str {

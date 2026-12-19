@@ -139,10 +139,14 @@ pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<S
 }
 
 /// Merge `head_branch` into `base_branch` in an isolated temporary clone and push back to bare repo.
+///
+/// Refuses when `head_branch` no longer points at `expected_head` (the SHA whose checks were verified). The push
+/// carries `ANVIL_INTERNAL_MERGE=1` so the protection hook accepts it on a protected base branch.
 pub fn merge_branch(
     forge_dir: &Path,
     repo: &str,
     head_branch: &str,
+    expected_head: &str,
     base_branch: &str,
     message: &str,
 ) -> Result<String> {
@@ -166,9 +170,27 @@ pub fn merge_branch(
         let _ = run_git(&["config", "user.name", "anvil"], Some(&tmp))?;
         let _ = run_git(&["config", "user.email", "anvil@local"], Some(&tmp))?;
         let _ = run_git(&["fetch", "origin", head_branch], Some(&tmp))?;
-        let _ = run_git(&["merge", "--no-ff", "-m", message, "FETCH_HEAD"], Some(&tmp))?;
+        let fetched = run_git(&["rev-parse", "FETCH_HEAD"], Some(&tmp))?;
+        if fetched.trim() != expected_head {
+            bail!(
+                "`{head_branch}` moved to {} after its checks were verified at {expected_head}; retry the merge",
+                fetched.trim()
+            );
+        }
+        let _ = run_git(&["merge", "--no-ff", "-m", message, expected_head], Some(&tmp))?;
         let sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        let _ = run_git(&["push", "origin", base_branch], Some(&tmp))?;
+        let out = Command::new("git")
+            .current_dir(&tmp)
+            .env(crate::protect::INTERNAL_MERGE_ENV, "1")
+            .args(["push", "origin", base_branch])
+            .output()
+            .context("spawning git push")?;
+        if !out.status.success() {
+            bail!(
+                "git push origin {base_branch} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
         Ok(sha)
     })();
     cleanup();

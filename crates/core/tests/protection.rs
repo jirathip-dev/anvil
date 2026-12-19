@@ -1,0 +1,292 @@
+//! Branch protection: the generated `pre-receive` hook on local pushes, and required checks on `merge_pr`.
+
+use anvil_core::AnvilService;
+use anyhow::{ensure, Result};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Fixture {
+    base: PathBuf,
+    work: PathBuf,
+    svc: AnvilService,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.base));
+    }
+}
+
+/// A `demo` repo with `staging` seeded and a pushed `feat/1` branch checked out in `work`.
+fn fixture(tag: &str) -> Result<Fixture> {
+    let base = std::env::temp_dir().join(format!("anvil-protect-{tag}-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    let (forge, work) = (base.join("forge"), base.join("work"));
+    let svc = AnvilService::open_memory(forge.clone())?;
+    svc.create_repo("demo", "staging", "test")?;
+    std::fs::create_dir_all(&work)?;
+    let origin = forge.join("demo.git").to_string_lossy().into_owned();
+    for args in [
+        &["init", "-q", "-b", "staging"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@local"],
+        &["remote", "add", "origin", &origin],
+    ] {
+        git(&work, args)?;
+    }
+    commit(&work, "base")?;
+    push(&work, &["origin", "staging"])?;
+    git(&work, &["checkout", "-q", "-b", "feat/1"])?;
+    commit(&work, "one")?;
+    push(&work, &["-u", "origin", "feat/1"])?;
+    Ok(Fixture { base, work, svc })
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git").current_dir(dir).args(args).output()?;
+    ensure!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn commit(work: &Path, content: &str) -> Result<String> {
+    std::fs::write(work.join("f.txt"), content)?;
+    git(work, &["add", "-A"])?;
+    git(work, &["commit", "-qm", content])?;
+    git(work, &["rev-parse", "HEAD"])
+}
+
+/// `git push` with `env` applied; the bypass vars are cleared first so the caller's shell cannot leak them in.
+fn push_env(work: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(work)
+        .env_remove("ANVIL_INTERNAL_MERGE")
+        .env_remove("ANVIL_OWNER_TOKEN")
+        .arg("push")
+        .args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    Ok(cmd.output()?)
+}
+
+fn push(work: &Path, args: &[&str]) -> Result<()> {
+    let out = push_env(work, args, &[])?;
+    ensure!(
+        out.status.success(),
+        "push {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// Assert the push is rejected by the hook with a message containing `why`.
+fn assert_rejected(out: &Output, why: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "push should be rejected ({why})");
+    assert!(stderr.contains(why), "expected `{why}` in: {stderr}");
+}
+
+fn remote_sha(fx: &Fixture, branch: &str) -> Result<String> {
+    git(&fx.work, &["ls-remote", "origin", &format!("refs/heads/{branch}")])
+        .map(|s| s.split_whitespace().next().unwrap_or_default().to_string())
+}
+
+#[test]
+fn protected_branch_rejects_force_push_deletion_and_direct_push() -> Result<()> {
+    let fx = fixture("push")?;
+    let before = remote_sha(&fx, "staging")?;
+
+    // Direct fast-forward push to staging.
+    git(&fx.work, &["checkout", "-q", "staging"])?;
+    commit(&fx.work, "direct")?;
+    assert_rejected(&push_env(&fx.work, &["origin", "staging"], &[])?, "direct push");
+
+    // Force-push (non-fast-forward), even with ANVIL_INTERNAL_MERGE set.
+    git(&fx.work, &["reset", "-q", "--hard", "HEAD~1"])?;
+    git(&fx.work, &["commit", "-q", "--amend", "-m", "rewritten"])?;
+    let force = ["--force", "origin", "staging"];
+    assert_rejected(&push_env(&fx.work, &force, &[])?, "force-push");
+    assert_rejected(
+        &push_env(&fx.work, &force, &[("ANVIL_INTERNAL_MERGE", "1")])?,
+        "force-push",
+    );
+
+    // Deletion.
+    assert_rejected(&push_env(&fx.work, &["origin", ":staging"], &[])?, "delete");
+    // A new protected branch in a repo that already has branches.
+    assert_rejected(&push_env(&fx.work, &["origin", "HEAD:main"], &[])?, "create");
+
+    assert_eq!(remote_sha(&fx, "staging")?, before);
+    assert_eq!(remote_sha(&fx, "main")?, "");
+    Ok(())
+}
+
+#[test]
+fn feature_branches_push_and_force_push_freely() -> Result<()> {
+    let fx = fixture("feature")?;
+    commit(&fx.work, "two")?;
+    push(&fx.work, &["origin", "feat/1"])?;
+    git(&fx.work, &["reset", "-q", "--hard", "HEAD~1"])?;
+    git(&fx.work, &["commit", "-q", "--amend", "-m", "rewritten"])?;
+    let rewritten = git(&fx.work, &["rev-parse", "HEAD"])?;
+    push(&fx.work, &["--force", "origin", "feat/1"])?;
+    assert_eq!(remote_sha(&fx, "feat/1")?, rewritten);
+    for branch in ["drover/issue-9", "wip/x", "fix/y"] {
+        push(&fx.work, &["origin", &format!("HEAD:{branch}")])?;
+        push(&fx.work, &["origin", &format!(":{branch}")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn internal_merge_flag_and_owner_token_allow_fast_forward_only() -> Result<()> {
+    let fx = fixture("owner")?;
+    git(&fx.work, &["checkout", "-q", "staging"])?;
+    let first = commit(&fx.work, "merged by anvil")?;
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_INTERNAL_MERGE", "1")])?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(remote_sha(&fx, "staging")?, first);
+
+    // No owner token configured yet: any value is refused.
+    commit(&fx.work, "hotfix")?;
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", "guess")])?;
+    assert_rejected(&out, "direct push");
+
+    let token = fx.svc.rotate_owner_token("demo", "test")?;
+    assert!(fx.svc.get_protection("demo")?.owner_token_set);
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", "wrong")])?;
+    assert_rejected(&out, "direct push");
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &token)])?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // The push-option form, which also works over Smart HTTP.
+    let promoted = commit(&fx.work, "promote")?;
+    let opt = format!("anvil-owner-token={token}");
+    push(&fx.work, &["-o", &opt, "origin", "staging"])?;
+    assert_eq!(remote_sha(&fx, "staging")?, promoted);
+    Ok(())
+}
+
+#[test]
+fn protection_settings_are_configurable_per_repo() -> Result<()> {
+    let fx = fixture("settings")?;
+    let defaults = fx.svc.get_protection("demo")?;
+    assert_eq!(defaults.protected_branches, ["main", "master", "staging"]);
+    assert!(defaults.require_checks.is_empty() && defaults.updated_at.is_none());
+
+    let globs = ["main".to_string(), "release/*".to_string()];
+    let updated = fx.svc.set_protection("demo", Some(&globs), None, "test")?;
+    assert_eq!(updated.protected_branches, globs);
+    // staging is no longer protected; release/* is.
+    git(&fx.work, &["checkout", "-q", "staging"])?;
+    commit(&fx.work, "now allowed")?;
+    push(&fx.work, &["origin", "staging"])?;
+    assert_rejected(&push_env(&fx.work, &["origin", "HEAD:release/1"], &[])?, "create");
+    let merge_env = [("ANVIL_INTERNAL_MERGE", "1")];
+    let out = push_env(&fx.work, &["origin", "HEAD:release/1"], &merge_env)?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_rejected(&push_env(&fx.work, &["origin", ":release/1"], &[])?, "delete");
+
+    let checks = ["gatekeeper".to_string()];
+    let updated = fx.svc.set_protection("demo", None, Some(&checks), "test")?;
+    assert_eq!(
+        (updated.protected_branches, updated.require_checks),
+        (globs.to_vec(), checks.to_vec())
+    );
+
+    let bad = ["main'; rm -rf /".to_string()];
+    assert!(fx.svc.set_protection("demo", Some(&bad), None, "test").is_err());
+    assert!(fx.svc.set_protection("missing", None, None, "test").is_err());
+    Ok(())
+}
+
+#[test]
+fn merge_pr_requires_passing_checks_on_live_head_sha() -> Result<()> {
+    let fx = fixture("checks")?;
+    fx.svc
+        .set_protection("demo", None, Some(&["gatekeeper".to_string()]), "test")?;
+    let pr = fx
+        .svc
+        .create_pr("demo", None, "feat/1", "staging", "feat", "", "test")?;
+
+    let err = fx.svc.merge_pr("demo", pr.number, false, "test");
+    assert!(err.is_err_and(|e| e.to_string().contains("gatekeeper=missing")));
+    fx.svc
+        .set_check("demo", &pr.head_sha, "gatekeeper", "fail", "", "test")?;
+    let err = fx.svc.merge_pr("demo", pr.number, false, "test");
+    assert!(err.is_err_and(|e| e.to_string().contains("gatekeeper=fail")));
+
+    // A pass on the old head does not cover a newer push.
+    fx.svc
+        .set_check("demo", &pr.head_sha, "gatekeeper", "pass", "", "test")?;
+    let live = commit(&fx.work, "two")?;
+    push(&fx.work, &["origin", "feat/1"])?;
+    let err = fx.svc.merge_pr("demo", pr.number, false, "test");
+    assert!(err.is_err_and(|e| e.to_string().contains(&live)));
+    assert_eq!(fx.svc.get_pr("demo", pr.number)?.state, "open");
+
+    fx.svc.set_check("demo", &live, "gatekeeper", "pass", "", "test")?;
+    let merged = fx.svc.merge_pr("demo", pr.number, false, "test")?;
+    assert_eq!(merged.state, "merged");
+    let staging = remote_sha(&fx, "staging")?;
+    assert_eq!(merged.merge_sha.as_deref(), Some(staging.as_str()));
+    git(&fx.work, &["fetch", "-q", "origin"])?;
+    git(&fx.work, &["merge-base", "--is-ancestor", &live, "origin/staging"])?;
+    Ok(())
+}
+
+#[test]
+fn reconcile_backfills_hooks_and_chains_existing_hooks() -> Result<()> {
+    let fx = fixture("backfill")?;
+    let forge = fx.base.join("forge");
+    for name in ["legacy", "custom"] {
+        git(
+            &fx.base,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                &forge.join(format!("{name}.git")).to_string_lossy(),
+            ],
+        )?;
+    }
+    let foreign = "#!/bin/sh\nwhile read -r o n r; do echo \"guard saw $r\" >&2; done\nexit 1\n";
+    let foreign_hook = forge.join("custom.git/hooks/pre-receive");
+    std::fs::write(&foreign_hook, foreign)?;
+    git(
+        &fx.base,
+        &["init", "-q", "--bare", &forge.join("both.git").to_string_lossy()],
+    )?;
+    std::fs::write(forge.join("both.git/hooks/pre-receive"), "#!/bin/sh\n")?;
+    std::fs::write(forge.join("both.git/hooks/pre-receive.chained"), "#!/bin/sh\n")?;
+    Command::new("chmod").arg("+x").arg(&foreign_hook).status()?;
+
+    let reports = fx.svc.reconcile_protection()?;
+    let installed = |repo: &str| reports.iter().find(|r| r.repo == repo).map(|r| r.installed);
+    assert_eq!(installed("demo"), Some(true));
+    assert_eq!(installed("legacy"), Some(true));
+    assert_eq!(installed("custom"), Some(true));
+    assert_eq!(installed("both"), Some(false));
+    let hook = std::fs::read_to_string(forge.join("legacy.git/hooks/pre-receive"))?;
+    assert!(hook.contains("anvil-managed") && hook.contains("main|master|staging"));
+    assert_eq!(
+        std::fs::read_to_string(forge.join("custom.git/hooks/pre-receive.chained"))?,
+        foreign
+    );
+    // Re-running is idempotent and keeps the chained hook.
+    assert!(fx
+        .svc
+        .reconcile_protection()?
+        .iter()
+        .any(|r| r.repo == "custom" && r.installed));
+
+    // The kept hook still runs, with the pushed refs on stdin, after Anvil's own checks pass.
+    let custom = forge.join("custom.git").to_string_lossy().into_owned();
+    let out = push_env(&fx.work, &[&custom, "feat/1"], &[])?;
+    assert_rejected(&out, "guard saw refs/heads/feat/1");
+    Ok(())
+}
