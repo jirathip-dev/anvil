@@ -37,12 +37,21 @@ impl ServeArgs {
         let mut cmd = "anvil".to_owned();
         for (flag, path) in [("--forge-dir", &self.forge_dir), ("--db", &self.db)] {
             if let Some(p) = path {
-                cmd.push_str(&format!(" {flag} {}", p.display()));
+                cmd.push_str(&format!(" {flag} {}", shell_word(&p.display().to_string())));
             }
         }
-        cmd.push_str(&format!(" timer install --force --bind {}", self.bind));
+        cmd.push_str(&format!(" timer install --force --bind {}", shell_word(&self.bind)));
         cmd
     }
+}
+
+/// `word` as one POSIX shell word: unchanged when it has only safe characters, else single-quoted.
+fn shell_word(word: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-:@%+=,".contains(c);
+    if !word.is_empty() && word.chars().all(safe) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// The `dev.anvil.serve` job running `exe serve` on `args`, logging to `~/.local/state/anvil/serve.log`.
@@ -275,6 +284,19 @@ mod tests {
         );
         assert_eq!(abs.install_command(), fix);
         Ok(())
+    }
+
+    #[test]
+    fn the_fix_command_quotes_paths_for_the_shell() {
+        let a = ServeArgs {
+            bind: DEFAULT_BIND.to_owned(),
+            forge_dir: Some(PathBuf::from("/Users/me/My Forge")),
+            db: Some(PathBuf::from("/tmp/it's.db")),
+        };
+        assert_eq!(
+            a.install_command(),
+            r"anvil --forge-dir '/Users/me/My Forge' --db '/tmp/it'\''s.db' timer install --force --bind 127.0.0.1:7781"
+        );
     }
 
     #[test]
