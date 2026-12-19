@@ -240,13 +240,13 @@ fn validate_sha(s: &str) -> BrowseResult<()> {
 // git plumbing
 // ---------------------------------------------------------------------------------------------
 
-struct Repo {
+pub(crate) struct Repo {
     name: String,
     git_dir: PathBuf,
 }
 
 impl Repo {
-    fn open(forge_dir: &Path, name: &str) -> BrowseResult<Self> {
+    pub(crate) fn open(forge_dir: &Path, name: &str) -> BrowseResult<Self> {
         let git_dir = bare_path(forge_dir, name).map_err(|e| BrowseError::Invalid(e.to_string()))?;
         if !git_dir.is_dir() {
             return Err(BrowseError::NotFound(format!("repo `{name}` not found")));
@@ -257,7 +257,7 @@ impl Repo {
         })
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
         cmd.arg("--git-dir")
             .arg(&self.git_dir)
@@ -277,7 +277,7 @@ impl Repo {
     }
 
     /// Run git and return raw stdout, or `None` when git exits non-zero.
-    fn try_bytes(&self, args: &[&str]) -> BrowseResult<Option<Vec<u8>>> {
+    pub(crate) fn try_bytes(&self, args: &[&str]) -> BrowseResult<Option<Vec<u8>>> {
         let out = self
             .command(args)
             .output()
@@ -285,7 +285,7 @@ impl Repo {
         Ok(out.status.success().then_some(out.stdout))
     }
 
-    fn bytes(&self, args: &[&str]) -> BrowseResult<Vec<u8>> {
+    pub(crate) fn bytes(&self, args: &[&str]) -> BrowseResult<Vec<u8>> {
         let out = self
             .command(args)
             .output()
@@ -346,11 +346,11 @@ impl Repo {
         Ok((out, false))
     }
 
-    fn text(&self, args: &[&str]) -> BrowseResult<String> {
+    pub(crate) fn text(&self, args: &[&str]) -> BrowseResult<String> {
         Ok(String::from_utf8_lossy(&self.bytes(args)?).into_owned())
     }
 
-    fn default_branch(&self) -> String {
+    pub(crate) fn default_branch(&self) -> String {
         self.try_bytes(&["symbolic-ref", "--short", "HEAD"])
             .ok()
             .flatten()
@@ -360,7 +360,7 @@ impl Repo {
     }
 
     /// Resolve a validated ref (branch, tag or sha) to a full commit id.
-    fn resolve_commit(&self, r: &str) -> BrowseResult<String> {
+    pub(crate) fn resolve_commit(&self, r: &str) -> BrowseResult<String> {
         validate_ref(r)?;
         let spec = format!("{r}^{{commit}}");
         self.try_bytes(&["rev-parse", "--verify", "--quiet", "--end-of-options", &spec])?
@@ -430,7 +430,7 @@ fn join_path(dir: &str, name: &str) -> String {
 }
 
 /// NUL-sniff only (like git): non-UTF-8 text such as Latin-1 is still shown, decoded lossily.
-fn is_binary(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
 }
 

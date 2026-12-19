@@ -116,9 +116,46 @@ impl AnvilStore {
                require_checks TEXT NOT NULL DEFAULT '[]',
                owner_token_hash TEXT,
                updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS repo_stats (
+               repo TEXT NOT NULL,
+               sha TEXT NOT NULL,
+               version INTEGER NOT NULL,
+               data TEXT NOT NULL,
+               computed_at INTEGER NOT NULL,
+               PRIMARY KEY (repo, sha)
              );",
         )?;
         Ok(Self { conn })
+    }
+
+    /// Cached `stats::RepoStats` JSON for `(repo, sha)` computed by stats `version`, with its compute time.
+    pub(crate) fn get_repo_stats(&self, repo: &str, sha: &str, version: u32) -> Result<Option<(String, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT data, computed_at FROM repo_stats WHERE repo = ?1 AND sha = ?2 AND version = ?3",
+                params![repo, sha, version],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Store stats JSON for `(repo, sha)`, keeping only the `keep` most recently computed commits per repo.
+    pub(crate) fn put_repo_stats(&self, repo: &str, sha: &str, version: u32, data: &str, keep: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repo_stats (repo, sha, version, data, computed_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo, sha) DO UPDATE SET version = excluded.version, data = excluded.data,
+               computed_at = excluded.computed_at",
+            params![repo, sha, version, data, Self::now_ts()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM repo_stats WHERE repo = ?1 AND sha NOT IN (
+               SELECT sha FROM repo_stats WHERE repo = ?1 ORDER BY computed_at DESC, rowid DESC LIMIT ?2)",
+            params![repo, keep],
+        )?;
+        Ok(())
     }
 
     #[must_use]
