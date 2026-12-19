@@ -143,6 +143,33 @@ fn pr_comment_anchors_must_be_in_the_diff() -> Result<()> {
 }
 
 #[test]
+fn pr_comment_anchors_survive_git_config_that_changes_diff_output() -> Result<()> {
+    let (base, svc, number) = demo_pr("gitcfg")?;
+    let bare_repo = base.join("forge").join("demo.git");
+    // Each of these changes what a bare `git diff` prints: other path prefixes, ANSI colour, a stand-in diff tool.
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("color.ui", "always"),
+        ("color.diff", "always"),
+        ("diff.external", "echo"),
+    ] {
+        git(&bare_repo, &["config", key, value])?;
+    }
+    let diff = svc.pr_diff("demo", number)?;
+    assert!(
+        diff.contains("--- a/a.rs\n+++ b/a.rs\n") && !diff.contains('\u{1b}'),
+        "diff must keep plain a/ b/ headers: {diff:?}"
+    );
+    for (line, side) in [(2, "new"), (1, "old")] {
+        let anchor = AnvilService::line_anchor(Some("a.rs"), Some(line), Some(side))?;
+        svc.add_pr_comment("demo", number, "x", "inline", anchor.as_ref())?;
+    }
+    drop(std::fs::remove_dir_all(&base));
+    Ok(())
+}
+
+#[test]
 fn old_database_gains_anchor_columns_and_keeps_its_comments() -> Result<()> {
     let base = temp_dir("migrate");
     std::fs::create_dir_all(&base)?;
