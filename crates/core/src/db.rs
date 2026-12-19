@@ -365,13 +365,18 @@ impl AnvilStore {
         self.get_pr(repo, number)
     }
 
-    pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, head_sha: &str) -> Result<()> {
+    /// Compare-and-swap an open PR's `head_sha` from `old_sha` to `new_sha`.
+    ///
+    /// Returns `true` only for the caller that actually moved the row, so concurrent readers
+    /// that notice the same branch move emit a single `pr.synchronize` event.
+    pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, old_sha: &str, new_sha: &str) -> Result<bool> {
         let now = Self::now_ts();
-        self.conn.execute(
-            "UPDATE prs SET head_sha = ?1, updated_at = ?2 WHERE repo = ?3 AND number = ?4",
-            params![head_sha, now, repo, i64::try_from(number)?],
+        let changed = self.conn.execute(
+            "UPDATE prs SET head_sha = ?1, updated_at = ?2
+             WHERE repo = ?3 AND number = ?4 AND head_sha = ?5 AND LOWER(state) = 'open'",
+            params![new_sha, now, repo, i64::try_from(number)?, old_sha],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn mark_pr_merged(&self, repo: &str, number: u64, merge_sha: &str) -> Result<PullRequest> {

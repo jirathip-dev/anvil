@@ -100,4 +100,62 @@ mod tests {
         assert_eq!(tools.len(), 14);
         Ok(())
     }
+    fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git").current_dir(dir).args(args).output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::ensure!(out.status.success(), "git {args:?}: {stderr}");
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Write `content`, commit, push over the configured remote, and return the pushed sha.
+    fn push_change(work: &std::path::Path, content: &str) -> Result<String> {
+        std::fs::write(work.join("f.txt"), content)?;
+        for args in [
+            &["add", "-A"][..],
+            &["commit", "-qm", content],
+            &["push", "-q", "-u", "origin", "HEAD"],
+        ] {
+            git(work, args)?;
+        }
+        git(work, &["rev-parse", "HEAD"])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn smart_http_push_updates_pr_head_and_emits_synchronize() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("anvil-srv-push-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        let work = base.join("work");
+        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
+        svc.create_repo("demo", "staging", "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let remote = format!("http://{}/git/demo.git", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        std::fs::create_dir_all(&work)?;
+        git(&work, &["init", "-q", "-b", "staging"])?;
+        git(&work, &["config", "user.name", "t"])?;
+        git(&work, &["config", "user.email", "t@local"])?;
+        git(&work, &["remote", "add", "origin", &remote])?;
+        push_change(&work, "base")?;
+        git(&work, &["checkout", "-q", "-b", "feat/1"])?;
+        let first = push_change(&work, "one")?;
+        let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", "test")?;
+        assert_eq!(pr.head_sha, first);
+
+        // The Smart HTTP push itself (before any PR read) fires pr.synchronize at the new tip.
+        let second = push_change(&work, "two")?;
+        let events = svc.recent_events(Some("demo"), 50)?;
+        let sync = events
+            .iter()
+            .find(|e| e.kind == "pr.synchronize")
+            .ok_or_else(|| anyhow::anyhow!("no pr.synchronize after Smart HTTP push"))?;
+        assert_eq!(sync.actor, "git-push");
+        assert_eq!(sync.data.get("sha").and_then(Value::as_str), Some(second.as_str()));
+        assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, second);
+
+        server.abort();
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
 }
