@@ -20,7 +20,7 @@ pub(crate) struct ServeArgs {
 impl ServeArgs {
     /// `forge_dir` and `db` made absolute against this process's cwd: the job runs from `/`, where a relative path
     /// would name another directory.
-    pub fn absolute(bind: String, forge_dir: Option<PathBuf>, db: Option<PathBuf>) -> Result<Self> {
+    pub(crate) fn absolute(bind: String, forge_dir: Option<PathBuf>, db: Option<PathBuf>) -> Result<Self> {
         let abs = |p: Option<PathBuf>| {
             p.map(|p| std::path::absolute(&p).with_context(|| format!("resolving {}", p.display())))
                 .transpose()
