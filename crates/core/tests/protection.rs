@@ -290,3 +290,86 @@ fn reconcile_backfills_hooks_and_chains_existing_hooks() -> Result<()> {
     assert_rejected(&out, "guard saw refs/heads/feat/1");
     Ok(())
 }
+
+#[test]
+fn owner_tokens_are_random_and_rotation_replaces_the_old_one() -> Result<()> {
+    let fx = fixture("tokens")?;
+    let first = fx.svc.rotate_owner_token("demo", "test")?;
+    let second = fx.svc.rotate_owner_token("demo", "test")?;
+    for token in [&first, &second] {
+        let hex = token.strip_prefix("anvo_").unwrap_or_default();
+        assert!(hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+    }
+    assert_ne!(first, second);
+    git(&fx.work, &["checkout", "-q", "staging"])?;
+    commit(&fx.work, "hotfix")?;
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &first)])?;
+    assert_rejected(&out, "direct push");
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &second)])?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Ok(())
+}
+
+#[test]
+fn non_utf8_foreign_hook_is_chained_and_unreadable_hook_is_left_alone() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("foreign")?;
+    let forge = fx.base.join("forge");
+    for name in ["binary", "locked"] {
+        let bare = forge.join(format!("{name}.git"));
+        git(&fx.base, &["init", "-q", "--bare", &bare.to_string_lossy()])?;
+    }
+    let binary: &[u8] = b"#!/bin/sh\n# \xff\xfe not utf-8\nexit 0\n";
+    std::fs::write(forge.join("binary.git/hooks/pre-receive"), binary)?;
+    let locked = forge.join("locked.git/hooks/pre-receive");
+    std::fs::write(&locked, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+
+    let reports = fx.svc.reconcile_protection()?;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    let installed = |repo: &str| reports.iter().find(|r| r.repo == repo).map(|r| r.installed);
+    assert_eq!(installed("binary"), Some(true));
+    assert_eq!(
+        std::fs::read(forge.join("binary.git/hooks/pre-receive.chained"))?,
+        binary
+    );
+    assert!(std::fs::read_to_string(forge.join("binary.git/hooks/pre-receive"))?.contains("anvil-managed"));
+    assert_eq!(installed("locked"), Some(false));
+    assert_eq!(std::fs::read_to_string(&locked)?, "#!/bin/sh\nexit 0\n");
+    assert!(!forge.join("locked.git/hooks/pre-receive.chained").exists());
+    Ok(())
+}
+
+#[test]
+fn failed_hook_install_leaves_stored_settings_and_token_unchanged() -> Result<()> {
+    let fx = fixture("atomic")?;
+    let hooks = fx.base.join("forge/demo.git/hooks");
+    let checks = ["gatekeeper".to_string()];
+    fx.svc.set_protection("demo", None, Some(&checks), "test")?;
+    let token = fx.svc.rotate_owner_token("demo", "test")?;
+    let before = fx.svc.get_protection("demo")?;
+    let managed = std::fs::read_to_string(hooks.join("pre-receive"))?;
+
+    // A foreign hook plus a taken chain slot makes every install fail.
+    std::fs::write(hooks.join("pre-receive"), "#!/bin/sh\nexit 0\n")?;
+    std::fs::write(hooks.join("pre-receive.chained"), "#!/bin/sh\nexit 0\n")?;
+    assert!(fx.svc.set_protection("demo", Some(&[]), Some(&[]), "test").is_err());
+    assert!(fx.svc.rotate_owner_token("demo", "test").is_err());
+    assert_eq!(fx.svc.get_protection("demo")?, before);
+
+    // Once the hook can be installed again, the original token still works.
+    std::fs::write(hooks.join("pre-receive"), &managed)?;
+    std::fs::remove_file(hooks.join("pre-receive.chained"))?;
+    git(&fx.work, &["checkout", "-q", "staging"])?;
+    commit(&fx.work, "hotfix")?;
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &token)])?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Ok(())
+}
+
+#[test]
+fn unknown_repo_has_no_protection() {
+    let base = std::env::temp_dir().join(format!("anvil-protect-unknown-{}", std::process::id()));
+    let svc = AnvilService::open_memory(base.join("forge"));
+    assert!(svc.is_ok_and(|s| !s.repo_exists("missing") && s.get_protection("missing").is_err()));
+}

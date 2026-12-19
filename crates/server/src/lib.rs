@@ -497,8 +497,21 @@ mod tests {
         assert_eq!(stored.protected_branches, ["main", "master", "staging"]);
 
         let bad = json!({ "protected_branches": ["$(touch pwned)"] });
-        let resp = app.oneshot(request("PATCH", Some(bad))?).await?;
+        let resp = app.clone().oneshot(request("PATCH", Some(bad))?).await?;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        for (method, payload) in [("GET", None), ("PATCH", Some(json!({ "require_checks": [] })))] {
+            let req = Request::builder()
+                .method(method)
+                .uri("/api/v1/repos/missing/protection")
+                .header("content-type", "application/json")
+                .body(payload.map_or_else(Body::empty, |p: Value| Body::from(p.to_string())))?;
+            assert_eq!(
+                app.clone().oneshot(req).await?.status(),
+                StatusCode::NOT_FOUND,
+                "{method}"
+            );
+        }
 
         drop(std::fs::remove_dir_all(&base));
         Ok(())

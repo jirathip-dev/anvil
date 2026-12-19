@@ -510,7 +510,7 @@ impl AnvilStore {
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
         let now = Self::now_ts();
-        let raw_token = mint_token("anv_", name);
+        let raw_token = mint_token("anv_")?;
         let hash = sha256_hex(&raw_token);
         self.conn.execute(
             "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
@@ -760,15 +760,15 @@ impl AnvilStore {
     }
 }
 
-/// A fresh bearer token `{prefix}<64 hex>` seeded from `name`, the clock and the process id.
-pub(crate) fn mint_token(prefix: &str, name: &str) -> String {
-    let mut seed = Sha256::new();
-    seed.update(name.as_bytes());
-    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        seed.update(d.as_nanos().to_le_bytes());
-    }
-    seed.update(std::process::id().to_le_bytes());
-    format!("{prefix}{}", hex_encode(&seed.finalize()))
+/// A fresh bearer token `{prefix}<64 hex>`: 32 bytes from the OS CSPRNG (`/dev/urandom`), so it cannot be guessed
+/// or brute-forced from its stored (or hook-embedded) sha256.
+pub(crate) fn mint_token(prefix: &str) -> Result<String> {
+    use std::io::Read;
+    let mut bytes = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("reading /dev/urandom for a new token")?;
+    Ok(format!("{prefix}{}", hex_encode(&bytes)))
 }
 
 /// Lowercase hex sha256 of `text`, as stored for agent keys and owner tokens.

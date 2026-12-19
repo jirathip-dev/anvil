@@ -34,6 +34,10 @@ impl ApiError {
         Self(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
     }
     #[must_use]
+    pub(crate) fn not_found(err: impl std::fmt::Display) -> Self {
+        Self(StatusCode::NOT_FOUND, err.to_string())
+    }
+    #[must_use]
     pub fn bad_request(err: impl std::fmt::Display) -> Self {
         Self(StatusCode::BAD_REQUEST, err.to_string())
     }
@@ -110,8 +114,18 @@ async fn repo_create(State(st): State<AppState>, Json(body): Json<RepoCreateBody
     Ok(Json(serde_json::to_value(repo).map_err(ApiError::internal)?))
 }
 
+/// 404 unless `repo` is an existing bare repo.
+fn require_repo(st: &AppState, repo: &str) -> Result<(), ApiError> {
+    if st.service.repo_exists(repo) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(format!("repo `{repo}` not found")))
+    }
+}
+
 async fn protection_get(State(st): State<AppState>, Path(repo): Path<String>) -> Result<Json<Value>, ApiError> {
-    let item = st.service.get_protection(&repo).map_err(ApiError::bad_request)?;
+    require_repo(&st, &repo)?;
+    let item = st.service.get_protection(&repo).map_err(ApiError::internal)?;
     Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
 }
 
@@ -127,6 +141,12 @@ async fn protection_update(
     Path(repo): Path<String>,
     Json(body): Json<ProtectionBody>,
 ) -> Result<Json<Value>, ApiError> {
+    require_repo(&st, &repo)?;
+    AnvilService::validate_protection(
+        body.protected_branches.as_deref().unwrap_or_default(),
+        body.require_checks.as_deref().unwrap_or_default(),
+    )
+    .map_err(ApiError::bad_request)?;
     let svc = Arc::clone(&st.service);
     let actor = body.actor.unwrap_or_else(|| "http".into());
     let item = tokio::task::spawn_blocking(move || {
@@ -139,7 +159,7 @@ async fn protection_update(
     })
     .await
     .map_err(ApiError::internal)?
-    .map_err(ApiError::bad_request)?;
+    .map_err(ApiError::internal)?;
     st.notify();
     Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
 }

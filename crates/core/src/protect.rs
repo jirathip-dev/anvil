@@ -129,14 +129,18 @@ pub(crate) fn install_hook(bare: &Path, protected: &[String], owner_token_hash: 
     let hooks = bare.join("hooks");
     std::fs::create_dir_all(&hooks)?;
     let hook = hooks.join("pre-receive");
-    if let Ok(existing) = std::fs::read_to_string(&hook) {
-        if !existing.contains(MARKER) {
+    // Any existing entry (even non-UTF-8, or a symlink) must be read and classified; never overwrite blindly.
+    if hook.symlink_metadata().is_ok() {
+        let existing = std::fs::read(&hook)
+            .with_context(|| format!("reading existing {}; refusing to overwrite it", hook.display()))?;
+        let managed = existing.windows(MARKER.len()).any(|w| w == MARKER.as_bytes());
+        if !managed {
             let chained = hooks.join(CHAINED);
-            if chained.exists() {
+            if chained.symlink_metadata().is_ok() {
                 bail!("{} is not managed by anvil and {CHAINED} is taken", hook.display());
             }
             std::fs::rename(&hook, &chained).with_context(|| format!("keeping {}", hook.display()))?;
-        } else if existing == script {
+        } else if existing == script.as_bytes() {
             return Ok(());
         }
     }

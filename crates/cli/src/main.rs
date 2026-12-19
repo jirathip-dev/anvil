@@ -150,8 +150,11 @@ enum ReposCmd {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         repo: Option<String>,
         /// Protected branch name or glob; repeat to set the full list (replaces the current one)
-        #[arg(long = "branch", value_name = "PATTERN")]
+        #[arg(long = "branch", value_name = "PATTERN", conflicts_with = "no_protected_branches")]
         branches: Vec<String>,
+        /// Clear the protected branch list (no branch is protected)
+        #[arg(long)]
+        no_protected_branches: bool,
         /// Check that must be `pass` on a PR's head before merge; repeat to set the full list
         #[arg(long = "require-check", value_name = "NAME", conflicts_with = "no_required_checks")]
         require_checks: Vec<String>,
@@ -162,7 +165,9 @@ enum ReposCmd {
         #[arg(long)]
         rotate_owner_token: bool,
         /// Install or refresh the hook on every bare repo in the forge dir (backfill)
-        #[arg(long, conflicts_with_all = ["branches", "require_checks", "no_required_checks", "rotate_owner_token"])]
+        #[arg(long, conflicts_with_all = [
+            "branches", "no_protected_branches", "require_checks", "no_required_checks", "rotate_owner_token"
+        ])]
         all: bool,
     },
 }
@@ -299,6 +304,7 @@ async fn main() -> Result<()> {
             ReposCmd::Protect {
                 repo,
                 branches,
+                no_protected_branches,
                 require_checks,
                 no_required_checks,
                 rotate_owner_token,
@@ -309,7 +315,7 @@ async fn main() -> Result<()> {
                 }
                 let repo = repo.ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
                 let checks = (no_required_checks || !require_checks.is_empty()).then_some(require_checks);
-                let branches = (!branches.is_empty()).then_some(branches);
+                let branches = (no_protected_branches || !branches.is_empty()).then_some(branches);
                 let p = svc.set_protection(&repo, branches.as_deref(), checks.as_deref(), "cli")?;
                 if rotate_owner_token {
                     let token = svc.rotate_owner_token(&repo, "cli")?;
@@ -625,6 +631,26 @@ mod tests {
         assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "repos", "protect"]).is_err());
         assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all", "--branch", "x"]).is_err());
+        let clear = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--no-protected-branches"])?;
+        assert!(matches!(
+            clear.cmd,
+            Cmd::Repos {
+                sub: ReposCmd::Protect {
+                    no_protected_branches: true,
+                    ..
+                }
+            }
+        ));
+        let both = [
+            "anvil",
+            "repos",
+            "protect",
+            "anvil",
+            "--no-protected-branches",
+            "--branch",
+            "x",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
         Ok(())
     }
 
