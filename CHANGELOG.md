@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Editing a PR's title or body: `PATCH /api/v1/repos/{repo}/prs/{n}`, `anvil pr edit` and the `anvil_pr_update`
+  MCP tool (#25).
 - A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the HTTP
   API and the MCP tools (#17).
 

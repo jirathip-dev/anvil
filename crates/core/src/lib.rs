@@ -132,6 +132,42 @@ mod tests {
     }
 
     #[test]
+    fn update_pr_edits_title_and_body() -> Result<()> {
+        let (base, svc) = seed_demo("update-pr")?;
+        let pr = svc.create_pr("demo", None, "feat/1", "staging", "Add b.txt", "Fixes #1", "test")?;
+
+        let body = "## For humans\n\nAdds b.txt.\n";
+        let edited = svc.update_pr("demo", pr.number, None, Some(body), "test")?;
+        assert_eq!((edited.title.as_str(), edited.body.as_str()), ("Add b.txt", body));
+        assert!(edited.updated_at >= pr.updated_at);
+
+        let retitled = svc.update_pr("demo", pr.number, Some("Add b.txt file"), None, "test")?;
+        assert_eq!(
+            (retitled.title.as_str(), retitled.body.as_str()),
+            ("Add b.txt file", body)
+        );
+        assert_eq!(svc.get_pr("demo", pr.number)?.title, "Add b.txt file");
+        let events = svc.recent_events(Some("demo"), 10)?;
+        assert_eq!(events.iter().filter(|e| e.kind == "pr.edited").count(), 2);
+
+        let missing = svc.update_pr("demo", 999, Some("x"), None, "test");
+        assert!(missing.is_err_and(|e| e.to_string().contains("#999 not found")));
+        let empty = svc.update_pr("demo", pr.number, None, None, "test");
+        assert!(empty.is_err_and(|e| e.to_string().contains("nothing to update")));
+        assert_eq!(svc.get_pr("demo", pr.number)?.body, body);
+
+        svc.merge_pr("demo", pr.number, false, "test")?;
+        let merged = svc.update_pr("demo", pr.number, Some("too late"), None, "test");
+        assert!(merged.is_err_and(|e| e.to_string().contains("only open PRs can be edited")));
+        assert_eq!(svc.get_pr("demo", pr.number)?.title, "Add b.txt file");
+        let events = svc.recent_events(Some("demo"), 20)?;
+        assert_eq!(events.iter().filter(|e| e.kind == "pr.edited").count(), 2);
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
     fn create_pr_links_only_existing_issues() -> Result<()> {
         let (base, svc) = seed_demo("link")?;
         let issue = svc.create_issue("demo", "Add b.txt", "body", &[], "test")?;

@@ -45,6 +45,7 @@ anvil issues close <repo> <number>
 ```sh
 anvil pr ls <repo> [--all]
 anvil pr create --repo <repo> --head <branch> --base <branch> --title T [--body B] [--issue N]
+anvil pr edit <repo> <number> [--title T] [--body B | --body-file PATH]
 anvil pr diff <repo> <number>                  # unified diff base...head
 anvil pr merge <repo> <number> [--allow-main]
 ```
@@ -52,6 +53,7 @@ anvil pr merge <repo> <number> [--allow-main]
 - `create` takes the repo as a positional argument or as `--repo`. With no `--issue`, the PR links the first
   issue its body names with a closing keyword (`Fixes #N`, `Closes #N`, `Resolves #N` and their forms) that
   exists in the repo.
+- `edit` replaces the title, the body, or both, on an open PR; give at least one. `--body-file -` reads the body from stdin.
 - `merge` merges in a scratch clone and pushes the result to the base branch:
   - a feature head (anything but `staging`, `main` or `master`) is squashed into one commit titled
     `<title> (#<issue>)`, or `(#<pr>)` with no linked issue; its body lists the squashed commits, with AI

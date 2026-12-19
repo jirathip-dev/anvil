@@ -270,6 +270,17 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
                 svc.create_pr(repo, issue, head, base, title, body, actor)?,
             )?)
         }
+        "anvil_pr_update" => {
+            let repo = req_str(args, "repo")?;
+            let number = req_u64(args, "number")?;
+            Ok(serde_json::to_value(svc.update_pr(
+                repo,
+                number,
+                opt_str(args, "title"),
+                opt_str(args, "body"),
+                actor,
+            )?)?)
+        }
         "anvil_pr_diff" => {
             let repo = req_str(args, "repo")?;
             let number = req_u64(args, "number")?;
@@ -359,6 +370,11 @@ pub fn tool_definitions() -> Vec<Value> {
             "anvil_pr_create",
             "Open a pull request from a pushed branch.",
             &json!({"type":"object","required":["repo","head_branch","title"],"properties":{"repo":{"type":"string"},"issue":{"type":"integer"},"head_branch":{"type":"string"},"base_branch":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}}}),
+        ),
+        tool_def(
+            "anvil_pr_update",
+            "Edit a pull request's title and/or body (at least one is required).",
+            &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"title":{"type":"string"},"body":{"type":"string"}}}),
         ),
         tool_def(
             "anvil_pr_diff",

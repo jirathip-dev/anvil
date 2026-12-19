@@ -7,7 +7,7 @@ The focused docs for anvil, reviewed in pull requests like the code. Start with 
 - [Commands](commands.md): every CLI command, branch protection, mirrors, the background service and
   self-update.
 - [HTTP API](api.md): `/api/v1`, Git Smart HTTP, browsing, the event stream and webhooks.
-- [MCP server](mcp.md): the stdio and HTTP transports, agent keys and the 14 tools.
+- [MCP server](mcp.md): the stdio and HTTP transports, agent keys and the 15 tools.
 
 ## The project
 
@@ -15,4 +15,4 @@ The focused docs for anvil, reviewed in pull requests like the code. Start with 
 - [Security](../SECURITY.md): reporting a vulnerability, and the security model.
 - [Changelog](../CHANGELOG.md).
 - [Architecture notes](../.drover/docs.md): what each crate does.
-- [Logo](../assets/logo/anvil.svg): a flat placeholder, to be replaced by the winner of anvil-ui's logo contest.
+- [Logo](../assets/logo/anvil.svg): the approved G1 mark (Clean Git Merge + Hearth), identical to anvil-ui's app icon and favicon.
