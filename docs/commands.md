@@ -99,8 +99,8 @@ anvil mirror <repo> <remote-url> [--branch main] [--no-leak-check]
 ```
 
 Pushes `refs/heads/<branch>` to the remote. First it scans the branch for strings that look like GitHub, OpenAI,
-Anthropic or AWS access keys and PEM private keys, and refuses to push when any match. `--no-leak-check` skips the
-scan; use it only when you know why it matched.
+Anthropic, Slack or AWS access keys and PEM private keys, and refuses to push when any match. `--no-leak-check` skips
+the scan; use it only when you know why it matched.
 
 ## Webhooks and agent keys
 
