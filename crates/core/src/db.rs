@@ -116,6 +116,7 @@ impl AnvilStore {
                protected_branches TEXT NOT NULL,
                require_checks TEXT NOT NULL DEFAULT '[]',
                owner_token_hash TEXT,
+               reject_co_authored_by INTEGER NOT NULL DEFAULT 0,
                updated_at INTEGER NOT NULL
              );
 
@@ -129,6 +130,7 @@ impl AnvilStore {
              );",
         )?;
         migrate_comment_anchors(&conn)?;
+        migrate_repo_protection(&conn)?;
         Ok(Self { conn })
     }
 
@@ -664,7 +666,7 @@ impl AnvilStore {
         let row = self
             .conn
             .query_row(
-                "SELECT protected_branches, require_checks, owner_token_hash, updated_at
+                "SELECT protected_branches, require_checks, owner_token_hash, reject_co_authored_by, updated_at
                  FROM repo_protection WHERE repo = ?1",
                 params![repo],
                 |r| {
@@ -673,11 +675,12 @@ impl AnvilStore {
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((branches, checks, owner_token_hash, updated_at)) = row else {
+        let Some((branches, checks, owner_token_hash, reject_co_authored_by, updated_at)) = row else {
             return Ok(None);
         };
         let protection = BranchProtection {
@@ -685,6 +688,7 @@ impl AnvilStore {
             protected_branches: serde_json::from_str(&branches).context("corrupt protected_branches")?,
             require_checks: serde_json::from_str(&checks).context("corrupt require_checks")?,
             owner_token_set: owner_token_hash.is_some(),
+            reject_co_authored_by: reject_co_authored_by != 0,
             updated_at: Some(updated_at),
         };
         Ok(Some((protection, owner_token_hash)))
@@ -697,18 +701,20 @@ impl AnvilStore {
         branches: &[String],
         checks: &[String],
         owner_token_hash: Option<&str>,
+        reject_co_authored_by: bool,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, reject_co_authored_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(repo) DO UPDATE SET protected_branches = excluded.protected_branches,
                require_checks = excluded.require_checks, owner_token_hash = excluded.owner_token_hash,
-               updated_at = excluded.updated_at",
+               reject_co_authored_by = excluded.reject_co_authored_by, updated_at = excluded.updated_at",
             params![
                 repo,
                 serde_json::to_string(branches)?,
                 serde_json::to_string(checks)?,
                 owner_token_hash,
+                i64::from(reject_co_authored_by),
                 Self::now_ts()
             ],
         )?;
@@ -861,22 +867,37 @@ impl AnvilStore {
 
 /// Additive migration: older databases get the nullable inline-comment anchor columns; existing rows stay general
 /// comments (all three `NULL`).
-///
-/// The column check and the `ALTER`s run in one `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up
-/// front: a second process opening the same old database at once waits (`busy_timeout`), then sees the columns and
-/// adds nothing, instead of failing with a duplicate-column error.
 fn migrate_comment_anchors(conn: &Connection) -> Result<()> {
+    migrate_columns(
+        conn,
+        "issue_comments",
+        &[("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")],
+    )
+}
+
+/// Additive migration: older databases get `reject_co_authored_by` on `repo_protection` defaulting to off (`0`).
+fn migrate_repo_protection(conn: &Connection) -> Result<()> {
+    migrate_columns(
+        conn,
+        "repo_protection",
+        &[("reject_co_authored_by", "INTEGER NOT NULL DEFAULT 0")],
+    )
+}
+
+/// Add any missing `columns` to `table` in one `BEGIN IMMEDIATE` transaction so concurrent openers wait on
+/// `busy_timeout` instead of racing on duplicate-column errors.
+fn migrate_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let cols = {
-        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('issue_comments')")?;
+        let mut stmt = tx.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
         let cols = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         cols
     };
-    for (col, ty) in [("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")] {
+    for (col, ty) in columns {
         if !cols.iter().any(|c| c == col) {
-            tx.execute_batch(&format!("ALTER TABLE issue_comments ADD COLUMN {col} {ty}"))?;
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"))?;
         }
     }
     tx.commit()?;
@@ -955,4 +976,38 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ForgeEvent> {
         actor: r.get(4)?,
         data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_repo_protection_without_reject_co_authored_by() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE repo_protection (
+               repo TEXT PRIMARY KEY,
+               protected_branches TEXT NOT NULL,
+               require_checks TEXT NOT NULL DEFAULT '[]',
+               owner_token_hash TEXT,
+               updated_at INTEGER NOT NULL
+             );
+             INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
+             VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);",
+        )?;
+        let store = AnvilStore::init(conn)?;
+        let (prot, _) = store
+            .get_protection("legacy")?
+            .ok_or_else(|| anyhow!("expected legacy row"))?;
+        assert!(!prot.reject_co_authored_by);
+        assert_eq!(prot.protected_branches, ["main"]);
+        assert_eq!(prot.require_checks, ["gatekeeper"]);
+        store.put_protection("legacy", &["main".into()], &["gatekeeper".into()], None, true)?;
+        let (updated, _) = store
+            .get_protection("legacy")?
+            .ok_or_else(|| anyhow!("expected updated legacy row"))?;
+        assert!(updated.reject_co_authored_by);
+        Ok(())
+    }
 }

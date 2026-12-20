@@ -167,10 +167,10 @@ fn protection_settings_are_configurable_per_repo() -> Result<()> {
     let fx = fixture("settings")?;
     let defaults = fx.svc.get_protection("demo")?;
     assert_eq!(defaults.protected_branches, ["main", "master", "staging"]);
-    assert!(defaults.require_checks.is_empty() && defaults.updated_at.is_none());
+    assert!(defaults.require_checks.is_empty() && !defaults.reject_co_authored_by && defaults.updated_at.is_none());
 
     let globs = ["main".to_string(), "release/*".to_string()];
-    let updated = fx.svc.set_protection("demo", Some(&globs), None, "test")?;
+    let updated = fx.svc.set_protection("demo", Some(&globs), None, None, "test")?;
     assert_eq!(updated.protected_branches, globs);
     // staging is no longer protected; release/* is.
     git(&fx.work, &["checkout", "-q", "staging"])?;
@@ -183,15 +183,15 @@ fn protection_settings_are_configurable_per_repo() -> Result<()> {
     assert_rejected(&push_env(&fx.work, &["origin", ":release/1"], &[])?, "delete");
 
     let checks = ["gatekeeper".to_string()];
-    let updated = fx.svc.set_protection("demo", None, Some(&checks), "test")?;
+    let updated = fx.svc.set_protection("demo", None, Some(&checks), None, "test")?;
     assert_eq!(
         (updated.protected_branches, updated.require_checks),
         (globs.to_vec(), checks.to_vec())
     );
 
     let bad = ["main'; rm -rf /".to_string()];
-    assert!(fx.svc.set_protection("demo", Some(&bad), None, "test").is_err());
-    assert!(fx.svc.set_protection("missing", None, None, "test").is_err());
+    assert!(fx.svc.set_protection("demo", Some(&bad), None, None, "test").is_err());
+    assert!(fx.svc.set_protection("missing", None, None, None, "test").is_err());
     Ok(())
 }
 
@@ -199,7 +199,7 @@ fn protection_settings_are_configurable_per_repo() -> Result<()> {
 fn merge_pr_requires_passing_checks_on_live_head_sha() -> Result<()> {
     let fx = fixture("checks")?;
     fx.svc
-        .set_protection("demo", None, Some(&["gatekeeper".to_string()]), "test")?;
+        .set_protection("demo", None, Some(&["gatekeeper".to_string()]), None, "test")?;
     let pr = fx
         .svc
         .create_pr("demo", None, "feat/1", "staging", "feat", "", "test")?;
@@ -337,7 +337,7 @@ fn failed_hook_install_leaves_stored_settings_and_token_unchanged() -> Result<()
     let fx = fixture("atomic")?;
     let hooks = fx.base.join("forge/demo.git/hooks");
     let checks = ["gatekeeper".to_string()];
-    fx.svc.set_protection("demo", None, Some(&checks), "test")?;
+    fx.svc.set_protection("demo", None, Some(&checks), None, "test")?;
     let token = fx.svc.rotate_owner_token("demo", "test")?;
     let before = fx.svc.get_protection("demo")?;
     let managed = std::fs::read_to_string(hooks.join("pre-receive"))?;
@@ -345,7 +345,10 @@ fn failed_hook_install_leaves_stored_settings_and_token_unchanged() -> Result<()
     // A foreign hook plus a taken chain slot makes every install fail.
     std::fs::write(hooks.join("pre-receive"), "#!/bin/sh\nexit 0\n")?;
     std::fs::write(hooks.join("pre-receive.chained"), "#!/bin/sh\nexit 0\n")?;
-    assert!(fx.svc.set_protection("demo", Some(&[]), Some(&[]), "test").is_err());
+    assert!(fx
+        .svc
+        .set_protection("demo", Some(&[]), Some(&[]), None, "test")
+        .is_err());
     assert!(fx.svc.rotate_owner_token("demo", "test").is_err());
     assert_eq!(fx.svc.get_protection("demo")?, before);
 
@@ -356,6 +359,80 @@ fn failed_hook_install_leaves_stored_settings_and_token_unchanged() -> Result<()
     commit(&fx.work, "hotfix")?;
     let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &token)])?;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Ok(())
+}
+
+#[test]
+fn reject_co_authored_by_blocks_ai_trailers_on_push() -> Result<()> {
+    let fx = fixture("ai-push")?;
+    let updated = fx.svc.set_protection("demo", None, None, Some(true), "test")?;
+    assert!(updated.reject_co_authored_by);
+    let base_sha = remote_sha(&fx, "feat/1")?;
+
+    for (idx, trailer) in [
+        "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+        "Co-Authored-By: Anthropic Bot <bot@anthropic.com>",
+        "co-authored-by: Codex <codex@openai.com>",
+        "Co-Authored-By: GitHub Copilot <copilot@github.com>",
+        "  Co-Authored-By: Antigravity <agent@local>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        git(&fx.work, &["reset", "-q", "--hard", &base_sha])?;
+        commit(&fx.work, &format!("feat {idx}\n\n{trailer}"))?;
+        let out = push_env(&fx.work, &["origin", "feat/1"], &[])?;
+        assert_rejected(&out, "AI Co-Authored-By");
+        assert_rejected(
+            &push_env(&fx.work, &["origin", "HEAD:feat/new"], &[])?,
+            "AI Co-Authored-By",
+        );
+    }
+
+    // Even an owner-token hotfix to a protected branch cannot bypass AI trailer hygiene.
+    let token = fx.svc.rotate_owner_token("demo", "test")?;
+    git(&fx.work, &["checkout", "-q", "staging"])?;
+    commit(&fx.work, "hotfix\n\nCo-Authored-By: Claude <noreply@anthropic.com>")?;
+    let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &token)])?;
+    assert_rejected(&out, "AI Co-Authored-By");
+
+    // Human co-authors and prose mentioning AI names still push cleanly.
+    git(&fx.work, &["checkout", "-q", "feat/1"])?;
+    git(&fx.work, &["reset", "-q", "--hard", &base_sha])?;
+    let clean = commit(
+        &fx.work,
+        "mention Claude and Copilot in body\n\nCo-Authored-By: Jane Doe <jane@example.com>",
+    )?;
+    push(&fx.work, &["origin", "feat/1"])?;
+    assert_eq!(remote_sha(&fx, "feat/1")?, clean);
+    Ok(())
+}
+
+#[test]
+fn reject_co_authored_by_blocks_merge_pr_with_ai_trailers() -> Result<()> {
+    let fx = fixture("ai-merge")?;
+    // Push an AI-trailer commit while the check is still off (default), then enable it.
+    commit(&fx.work, "wip\n\nCo-Authored-By: Copilot <copilot@github.com>")?;
+    push(&fx.work, &["origin", "feat/1"])?;
+    let pr = fx
+        .svc
+        .create_pr("demo", None, "feat/1", "staging", "Feature", "", "test")?;
+    fx.svc.set_protection("demo", None, None, Some(true), "test")?;
+
+    let err = fx.svc.merge_pr("demo", pr.number, false, "test");
+    assert!(err.is_err_and(|e| e.to_string().contains("AI Co-Authored-By")));
+    assert_eq!(fx.svc.get_pr("demo", pr.number)?.state, "open");
+
+    // Turning the check back off lets squash merge succeed and strips the AI trailer.
+    fx.svc.set_protection("demo", None, None, Some(false), "test")?;
+    let merged = fx.svc.merge_pr("demo", pr.number, false, "test")?;
+    assert_eq!(merged.state, "merged");
+    git(&fx.work, &["fetch", "-q", "origin"])?;
+    let body = git(&fx.work, &["log", "-1", "--format=%B", "origin/staging"])?;
+    assert!(
+        !body.contains("Copilot"),
+        "squash merge should strip Copilot trailer: {body}"
+    );
     Ok(())
 }
 

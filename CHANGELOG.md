@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Per-repo `reject_co_authored_by` protection setting (`anvil repos protect --reject-co-authored-by`,
+  `PATCH /api/v1/repos/{repo}/protection`) rejecting pushes and PR merges containing AI `Co-Authored-By:` trailers
+  (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini), plus a startup warning in `anvil serve` when
+  `CommitIdentity::from_host()` falls back to `anvil <anvil@local>` (#37).
 - Editing a PR's title or body: `PATCH /api/v1/repos/{repo}/prs/{n}`, `anvil pr edit` and the `anvil_pr_update`
   MCP tool (#25).
 - A README, logo, `CONTRIBUTING.md`, `SECURITY.md`, this changelog and focused docs for the commands, the HTTP

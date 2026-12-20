@@ -35,9 +35,9 @@ give the owner token over HTTP is `git push -o anvil-owner-token=<token>`. Reque
 | `GET` | `/api/v1/repos` | | repos with default branch and open issue/PR counts |
 | `POST` | `/api/v1/repos` | `{"name", "default_branch"?}` | the new repo |
 | `GET` | `/api/v1/repos/{repo}/protection` | | protection settings |
-| `PATCH` | `/api/v1/repos/{repo}/protection` | `{"protected_branches"?, "require_checks"?}` | protection settings |
+| `PATCH` | `/api/v1/repos/{repo}/protection` | `{"protected_branches"?, "require_checks"?, "reject_co_authored_by"?}` | protection settings |
 
-Protection settings look like this; `PATCH` replaces each list it is given and leaves the other alone:
+Protection settings look like this; `PATCH` replaces each field it is given and leaves the others alone:
 
 ```json
 {
@@ -45,6 +45,7 @@ Protection settings look like this; `PATCH` replaces each list it is given and l
   "protected_branches": ["main", "master", "staging"],
   "require_checks": ["gatekeeper"],
   "owner_token_set": false,
+  "reject_co_authored_by": false,
   "updated_at": 1766102400
 }
 ```

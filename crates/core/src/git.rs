@@ -198,6 +198,24 @@ impl CommitIdentity {
         }
     }
 
+    /// Whether either field fell back to the built-in `anvil <anvil@local>` default.
+    fn uses_fallback(&self) -> bool {
+        self.name == FALLBACK_NAME || self.email == FALLBACK_EMAIL
+    }
+
+    /// Startup warning when either field fell back to `anvil <anvil@local>`, or `None` when both are configured.
+    #[must_use]
+    pub fn fallback_warning(&self) -> Option<String> {
+        if !self.uses_fallback() {
+            return None;
+        }
+        Some(format!(
+            "anvil: warning: merge commit identity fell back to `{} <{}>` \
+             (set {COMMIT_NAME_ENV}/{COMMIT_EMAIL_ENV} or global git user.name/user.email)",
+            self.name, self.email
+        ))
+    }
+
     /// Author and committer env for a `git commit`/`git merge`; overrides any `GIT_AUTHOR_*` in anvil's own env.
     fn env(&self) -> [(&'static str, &str); 4] {
         [
@@ -229,20 +247,57 @@ impl MergeStrategy {
 }
 
 /// Words that mark a `Co-Authored-By:` trailer as an AI assistant's (matched case-insensitively).
-const AI_COAUTHOR_MARKERS: &[&str] = &[
+pub(crate) const AI_COAUTHOR_MARKERS: &[&str] = &[
     "claude",
     "codex",
+    "copilot",
+    "antigravity",
     "anthropic",
     "openai",
     "gemini",
     "noreply@anthropic.com",
 ];
 
-fn is_ai_coauthor(line: &str) -> bool {
+pub(crate) fn is_ai_coauthor(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
     lower
         .strip_prefix("co-authored-by:")
         .is_some_and(|who| AI_COAUTHOR_MARKERS.iter().any(|m| who.contains(m)))
+}
+
+/// Whether commit `message` carries any AI `Co-Authored-By:` trailer line.
+pub(crate) fn has_ai_coauthor(message: &str) -> bool {
+    message.lines().any(is_ai_coauthor)
+}
+
+/// Short SHAs of commits in `base_branch..head_sha` whose commit message contains an AI `Co-Authored-By:` trailer.
+pub(crate) fn ai_coauthor_commits(
+    forge_dir: &Path,
+    repo: &str,
+    base_branch: &str,
+    head_sha: &str,
+) -> Result<Vec<String>> {
+    let bare = bare_path(forge_dir, repo)?;
+    let range = format!("refs/heads/{base_branch}..{head_sha}");
+    let log = run_git(
+        &[
+            "--git-dir",
+            &bare.to_string_lossy(),
+            "log",
+            "-z",
+            "--format=%h%x1f%B",
+            &range,
+        ],
+        None,
+    )?;
+    Ok(log
+        .split('\0')
+        .filter_map(|rec| {
+            let (sha, body) = rec.split_once('\x1f')?;
+            let sha = sha.trim();
+            (!sha.is_empty() && has_ai_coauthor(body)).then(|| sha.to_string())
+        })
+        .collect())
 }
 
 /// Drop AI `Co-Authored-By:` trailers from a commit message, then trim trailing blank lines.
@@ -363,40 +418,75 @@ fn push_internal(dir: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-const LEAK_PARTS: &[(&str, &str)] = &[
-    ("gh", "p_"),
-    ("github_", "pat_"),
-    ("sk-", "ant-"),
-    ("sk-", "proj-"),
-    ("AK", "IA"),
-    ("BEGIN PRIV", "ATE KEY"),
-    ("BEGIN RSA PRIV", "ATE KEY"),
-    ("BEGIN OPENSSH PRIV", "ATE KEY"),
+struct LeakRule {
+    label: &'static str,
+    regex: &'static str,
+}
+
+// Split literal prefixes so older fixed-string leak scanners do not flag this file.
+const LEAK_RULES: &[LeakRule] = &[
+    LeakRule {
+        label: "github-classic-token",
+        regex: concat!("gh", "p_", "[A-Za-z0-9]{20,}"),
+    },
+    LeakRule {
+        label: "github-pat",
+        regex: concat!("github_", "pat_", "[A-Za-z0-9_]{20,}"),
+    },
+    LeakRule {
+        label: "anthropic-key",
+        regex: concat!("sk-", "ant-", "[A-Za-z0-9_-]{20,}"),
+    },
+    LeakRule {
+        label: "openai-project-key",
+        regex: concat!("sk-", "proj-", "[A-Za-z0-9_-]{20,}"),
+    },
+    LeakRule {
+        label: "slack-token",
+        regex: concat!("xox", "[baprs]-[A-Za-z0-9-]{20,}"),
+    },
+    LeakRule {
+        label: "aws-access-key",
+        regex: concat!("AK", "IA", "[0-9A-Z]{16}"),
+    },
+    LeakRule {
+        label: "private-key",
+        regex: concat!("-----BEGIN ", "[A-Z ]*", "PRIV", "ATE KEY-----"),
+    },
 ];
 
 /// Scan a tree or branch head for obvious secret leaks before mirroring to an external remote.
 pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<String>> {
     let bare = bare_path(forge_dir, repo)?;
+    let rev = format!("refs/heads/{branch}");
     let mut hits = Vec::new();
-    for (a, b) in LEAK_PARTS {
-        let pat = format!("{a}{b}");
+    for rule in LEAK_RULES {
         let out = Command::new("git")
+            .env("LC_ALL", "C")
             .args([
                 "--git-dir",
                 &bare.to_string_lossy(),
                 "grep",
                 "-I",
                 "-l",
-                "-F",
-                &pat,
-                &format!("refs/heads/{branch}"),
+                "-E",
+                "--no-color",
+                "--no-recurse-submodules",
+                "-e",
+                rule.regex,
+                &rev,
+                "--",
             ])
-            .output()?;
+            .output()
+            .with_context(|| format!("spawning git grep for {}", rule.label))?;
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines().take(5) {
-                hits.push(format!("{pat} in {line}"));
+                hits.push(format!("{} in {line}", rule.label));
             }
+        } else if out.status.code() != Some(1) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("git grep for {} failed ({}): {}", rule.label, out.status, stderr.trim());
         }
     }
     Ok(hits)
@@ -458,6 +548,47 @@ mod tests {
     }
 
     #[test]
+    fn identity_fallback_warning_fires_when_either_field_falls_back() {
+        let none = |_: &str| None;
+        let global = |k: &str| match k {
+            "user.name" => Some("Host Name\n".to_string()),
+            "user.email" => Some("host@example.com\n".to_string()),
+            _ => None,
+        };
+        let only_name = |k: &str| (k == "user.name").then(|| "Host Name".to_string());
+        let only_email = |k: &str| (k == "user.email").then(|| "host@example.com".to_string());
+
+        assert_eq!(CommitIdentity::resolve(none, global).fallback_warning(), None);
+
+        let full_fallback = CommitIdentity::resolve(none, none);
+        let warn = full_fallback.fallback_warning();
+        assert!(
+            warn.as_deref().is_some_and(|w| {
+                w.contains("anvil <anvil@local>") && w.contains(COMMIT_NAME_ENV) && w.contains("user.name")
+            }),
+            "unexpected warning: {warn:?}"
+        );
+
+        let email_fallback = CommitIdentity::resolve(none, only_name);
+        assert!(
+            email_fallback
+                .fallback_warning()
+                .as_deref()
+                .is_some_and(|w| w.contains("Host Name <anvil@local>")),
+            "expected warning on email fallback"
+        );
+
+        let name_fallback = CommitIdentity::resolve(none, only_email);
+        assert!(
+            name_fallback
+                .fallback_warning()
+                .as_deref()
+                .is_some_and(|w| w.contains("anvil <host@example.com>")),
+            "expected warning on name fallback"
+        );
+    }
+
+    #[test]
     fn strategy_squashes_feature_heads_only() {
         for head in ["staging", "main", "master"] {
             assert_eq!(MergeStrategy::for_head(head), MergeStrategy::NoFf);
@@ -468,9 +599,35 @@ mod tests {
     }
 
     #[test]
-    fn strips_only_ai_coauthor_trailers() {
+    fn detects_and_strips_only_ai_coauthor_trailers() {
+        let ai_lines = [
+            "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+            "co-authored-by: Codex <codex@openai.com>",
+            "Co-authored-by: Gemini <g@google.com>",
+            "Co-Authored-By: GitHub Copilot <copilot@github.com>",
+            "  Co-Authored-By: Antigravity <bot@example.com>",
+            "Co-Authored-By: Bot <noreply@anthropic.com>",
+            "Co-Authored-By: Anthropic Assistant <ai@example.com>",
+        ];
+        for line in ai_lines {
+            assert!(is_ai_coauthor(line), "expected AI trailer match: {line}");
+            assert!(has_ai_coauthor(&format!("Fix\n\n{line}\n")));
+        }
+
+        let clean_lines = [
+            "Co-Authored-By: Jane Doe <jane@example.com>",
+            "Co-Authored-By: Guy <115384744+jirathip-k@users.noreply.github.com>",
+            "Mentioning Claude, Copilot, and Antigravity in the commit body is fine.",
+            "Signed-off-by: Claude User <person@example.com>",
+        ];
+        for line in clean_lines {
+            assert!(!is_ai_coauthor(line), "unexpected AI trailer match: {line}");
+            assert!(!has_ai_coauthor(&format!("Fix\n\n{line}\n")));
+        }
+
         let msg = "Fix it\n\nBody line\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\
                    co-authored-by: Codex <codex@openai.com>\nCo-authored-by: Gemini <g@google.com>\n\
+                   Co-Authored-By: Copilot <copilot@github.com>\nCo-Authored-By: Antigravity <bot@local>\n\
                    Co-Authored-By: Bot <noreply@anthropic.com>\nCo-Authored-By: Jane Doe <jane@example.com>\n";
         assert_eq!(
             strip_ai_coauthors(msg),
@@ -494,5 +651,218 @@ mod tests {
             "Title (#20)\n\n* one\n\n  detail\n\n* two"
         );
         assert_eq!(squash_message("Title (#20)", &[]), "Title (#20)");
+    }
+
+    struct LeakFixture {
+        base: PathBuf,
+        forge: PathBuf,
+        work: PathBuf,
+        remote: PathBuf,
+    }
+
+    impl Drop for LeakFixture {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.base));
+        }
+    }
+
+    impl LeakFixture {
+        fn new(tag: &str) -> Result<Self> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!("anvil-leak-{tag}-{}-{n}", std::process::id()));
+            drop(std::fs::remove_dir_all(&base));
+            let forge = base.join("forge");
+            let work = base.join("work");
+            let remote = base.join("remote.git");
+            let bare_repo = init_bare_repo(&forge, "demo", "main")?;
+            let _ = run_git(&["init", "--bare", "-b", "main", &remote.to_string_lossy()], None)?;
+            std::fs::create_dir_all(&work)?;
+            let origin = bare_repo.to_string_lossy().into_owned();
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.name", "Test"],
+                &["config", "user.email", "test@local"],
+                &["remote", "add", "origin", &origin],
+            ] {
+                let _ = run_git(args, Some(&work))?;
+            }
+            Ok(Self {
+                base,
+                forge,
+                work,
+                remote,
+            })
+        }
+
+        fn commit_file(&self, rel: &str, content: &str) -> Result<()> {
+            let path = self.work.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, content)?;
+            let _ = run_git(&["add", "-A"], Some(&self.work))?;
+            let _ = run_git(&["commit", "-qm", &format!("write {rel}")], Some(&self.work))?;
+            let _ = run_git(&["push", "-q", "origin", "main"], Some(&self.work))?;
+            Ok(())
+        }
+
+        fn remote_url(&self) -> String {
+            self.remote.to_string_lossy().into_owned()
+        }
+    }
+
+    #[test]
+    fn leak_scan_allows_bare_prefixes_short_values_and_scanner_regexes() -> Result<()> {
+        let fx = LeakFixture::new("false-positives")?;
+        let ghp = concat!("gh", "p_");
+        let gh_pat = concat!("github_", "pat_");
+        let sk_ant = concat!("sk-", "ant-");
+        let sk_proj = concat!("sk-", "proj-");
+        let xoxb = concat!("xox", "b-");
+        let slack_invalid = concat!("xox", "z-");
+        let akia = concat!("AK", "IA");
+
+        let accounts_toml = format!(
+            "prefix = \"{sk_ant}\"\nalt = \"{sk_proj}\"\ngithub = \"{ghp}\"\npat = \"{gh_pat}\"\nslack = \"{xoxb}\"\naws = \"{akia}\"\n"
+        );
+        fx.commit_file("providers/claude/accounts.toml", &accounts_toml)?;
+
+        let short19 = "a1B2c3D4e5F6g7H8i9J";
+        assert_eq!(short19.len(), 19);
+        let docs = format!(
+            "# Token shapes — résumé\n\
+             - bare: `{ghp}`, `{gh_pat}`, `{sk_ant}`, `{sk_proj}`, `{xoxb}`, `{akia}`\n\
+             - placeholder: `{sk_ant}api03-...` / `{ghp}example_value`\n\
+             - just below threshold:\n\
+               - {ghp}{short19}\n\
+               - {gh_pat}{short19}\n\
+               - {sk_ant}{short19}\n\
+               - {sk_ant}api03-1234567890123\n\
+               - {sk_proj}{short19}\n\
+               - {xoxb}{short19}\n\
+               - {slack_invalid}123456789012345678901234567890\n\
+               - {akia}1234567890ABCDE\n\
+               - {akia}abcdefghijklmnop\n\
+               - {akia}_EXAMPLE_KEY_1234\n\
+             - non-private PEM headers:\n\
+               -----BEGIN PUBLIC KEY-----\n\
+               -----BEGIN CERTIFICATE-----\n\
+               prose mentioning BEGIN PRIV{}ATE KEY without PEM fences\n",
+            ""
+        );
+        fx.commit_file("docs/shapes.md", &docs)?;
+
+        let scanner_patterns: String = LEAK_RULES
+            .iter()
+            .map(|r| format!("const {} = /{}/;\n", r.label.replace('-', "_"), r.regex))
+            .collect();
+        fx.commit_file("scripts/check-ui.mjs", &scanner_patterns)?;
+
+        let hits = check_leaks(&fx.forge, "demo", "main")?;
+        assert!(hits.is_empty(), "expected no false-positive hits, got: {hits:?}");
+
+        let pushed_sha = mirror_push(&fx.forge, "demo", &fx.remote_url(), "main", true)?;
+        let remote_sha = run_git(&["--git-dir", &fx.remote_url(), "rev-parse", "refs/heads/main"], None)?;
+        assert_eq!(pushed_sha, remote_sha.trim());
+        Ok(())
+    }
+
+    #[test]
+    fn leak_scan_rejects_real_length_tokens_and_private_keys() -> Result<()> {
+        let body20 = "a1B2c3D4e5F6g7H8i9J0";
+        let body36 = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+        let cases: &[(&str, String)] = &[
+            ("github-classic-token", format!("{}{body20}", concat!("gh", "p_"))),
+            ("github-classic-token", format!("{}{body36}", concat!("gh", "p_"))),
+            ("github-pat", format!("{}{body20}_extra", concat!("github_", "pat_"))),
+            ("anthropic-key", format!("{}{body20}", concat!("sk-", "ant-"))),
+            (
+                "anthropic-key",
+                format!("{}api03-{}", concat!("sk-", "ant-"), "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5"),
+            ),
+            ("openai-project-key", format!("{}{body20}", concat!("sk-", "proj-"))),
+            ("slack-token", format!("{}b-1234567890-abcdefghij", concat!("xox", ""))),
+            ("slack-token", format!("{}p-1234567890-abcdefghij", concat!("xox", ""))),
+            ("slack-token", format!("{}a-1234567890-abcdefghij", concat!("xox", ""))),
+            ("slack-token", format!("{}r-1234567890-abcdefghij", concat!("xox", ""))),
+            ("slack-token", format!("{}s-1234567890-abcdefghij", concat!("xox", ""))),
+            ("aws-access-key", format!("{}IOSFODNN7EXAMPLE", concat!("AK", "IA"))),
+            (
+                "private-key",
+                concat!("-----BEGIN ", "PRIV", "ATE KEY-----").to_string(),
+            ),
+            (
+                "private-key",
+                concat!("-----BEGIN RSA ", "PRIV", "ATE KEY-----").to_string(),
+            ),
+            (
+                "private-key",
+                concat!("-----BEGIN OPENSSH ", "PRIV", "ATE KEY-----").to_string(),
+            ),
+            (
+                "private-key",
+                concat!("-----BEGIN EC ", "PRIV", "ATE KEY-----").to_string(),
+            ),
+        ];
+
+        let fx = LeakFixture::new("true-positives")?;
+        for (idx, (expected_label, secret)) in cases.iter().enumerate() {
+            fx.commit_file("secret.txt", &format!("value = \"{secret}\"\n"))?;
+            let hits = check_leaks(&fx.forge, "demo", "main")?;
+            assert!(
+                hits.iter()
+                    .any(|h| h.contains(expected_label) && h.contains("secret.txt")),
+                "case {idx} ({expected_label}) did not trigger; hits={hits:?}"
+            );
+            assert_eq!(
+                hits.len(),
+                1,
+                "case {idx} ({expected_label}) matched unexpected extra rules: {hits:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_push_refuses_leaked_branch_unless_disabled() -> Result<()> {
+        let fx = LeakFixture::new("mirror-refuse")?;
+        let token = format!("{}api03-{}", concat!("sk-", "ant-"), "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5");
+        fx.commit_file("leaked.env", &format!("API_KEY={token}\n"))?;
+
+        let err = mirror_push(&fx.forge, "demo", &fx.remote_url(), "main", true)
+            .err()
+            .ok_or_else(|| anyhow!("expected mirror_push to refuse leaked token"))?;
+        let msg = err.to_string();
+        assert!(msg.contains("mirror push refused"), "unexpected error: {msg}");
+        assert!(msg.contains("anthropic-key"), "unexpected error: {msg}");
+        assert!(
+            run_git(
+                &[
+                    "--git-dir",
+                    &fx.remote_url(),
+                    "rev-parse",
+                    "--verify",
+                    "refs/heads/main",
+                ],
+                None
+            )
+            .is_err(),
+            "refused push must not update remote"
+        );
+
+        let sha = mirror_push(&fx.forge, "demo", &fx.remote_url(), "main", false)?;
+        let remote_sha = run_git(&["--git-dir", &fx.remote_url(), "rev-parse", "refs/heads/main"], None)?;
+        assert_eq!(sha, remote_sha.trim());
+        Ok(())
+    }
+
+    #[test]
+    fn check_leaks_errors_on_missing_branch() -> Result<()> {
+        let fx = LeakFixture::new("missing-branch")?;
+        fx.commit_file("readme.txt", "hello\n")?;
+        assert!(check_leaks(&fx.forge, "demo", "does-not-exist").is_err());
+        Ok(())
     }
 }

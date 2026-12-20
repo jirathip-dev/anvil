@@ -45,8 +45,56 @@ pub(crate) fn validate_check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Render the hook script for `protected` branch patterns and an optional owner token sha256 (hex).
-pub(crate) fn render_hook(protected: &[String], owner_token_hash: Option<&str>) -> Result<String> {
+/// Escape POSIX ERE metacharacters in `lit` so it matches literally.
+fn escape_ere(lit: &str) -> String {
+    let mut out = String::with_capacity(lit.len());
+    for ch in lit.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// POSIX ERE matching any commit message line carrying an AI `Co-Authored-By:` trailer.
+fn ai_coauthor_regex() -> String {
+    let alts: Vec<String> = crate::git::AI_COAUTHOR_MARKERS.iter().map(|m| escape_ere(m)).collect();
+    format!(r"^[[:blank:]]*co-authored-by:.*({})", alts.join("|"))
+}
+
+/// Shell function checking newly pushed commits for AI `Co-Authored-By:` trailers (a no-op when disabled).
+fn render_ai_coauthor_check(reject_co_authored_by: bool) -> String {
+    if !reject_co_authored_by {
+        return "check_ai_coauthor() { return 0; }".to_string();
+    }
+    let re = ai_coauthor_regex();
+    format!(
+        "ai_coauthor_re='{re}'\n\
+         check_ai_coauthor() {{\n    \
+             is_zero \"$2\" && return 0\n    \
+             if is_zero \"$1\"; then\n        \
+                 bad=$(LC_ALL=C git log --format='%h' --extended-regexp --regexp-ignore-case --grep=\"$ai_coauthor_re\" \"$2\" --not --all -n 1)\n    \
+             else\n        \
+                 bad=$(LC_ALL=C git log --format='%h' --extended-regexp --regexp-ignore-case --grep=\"$ai_coauthor_re\" \"$1..$2\" -n 1)\n    \
+             fi || {{\n        \
+                 reject \"failed to inspect commits on '$3' for AI Co-Authored-By trailers\"\n        \
+                 return\n    \
+             }}\n    \
+             [ -z \"$bad\" ] || reject \"refusing push to '$3': commit $bad contains an AI Co-Authored-By trailer\"\n\
+         }}"
+    )
+}
+
+/// Render the hook script for `protected` branch patterns, optional owner token sha256 (hex), and trailer hygiene.
+pub(crate) fn render_hook(
+    protected: &[String],
+    owner_token_hash: Option<&str>,
+    reject_co_authored_by: bool,
+) -> Result<String> {
     for pattern in protected {
         validate_branch_pattern(pattern)?;
     }
@@ -62,6 +110,7 @@ pub(crate) fn render_hook(protected: &[String], owner_token_hash: Option<&str>) 
             protected.join("|")
         )
     };
+    let check_ai_coauthor = render_ai_coauthor_check(reject_co_authored_by);
     Ok(format!(
         r#"#!/bin/sh
 {MARKER}
@@ -92,11 +141,13 @@ reject() {{
     echo "anvil: $1" >&2
     status=1
 }}
+{check_ai_coauthor}
 input=
 while read -r old new ref; do
     input="$input$old $new $ref
 "
     case "$ref" in refs/heads/*) branch=${{ref#refs/heads/}} ;; *) continue ;; esac
+    check_ai_coauthor "$old" "$new" "$branch"
     is_protected "$branch" || continue
     if is_zero "$new"; then
         reject "refusing to delete protected branch '$branch'"
@@ -121,11 +172,16 @@ printf '%s' "$input" | "$chained"
 ///
 /// A `pre-receive` hook Anvil did not write is kept as `pre-receive.chained` and still runs, with the same input,
 /// once Anvil's checks pass. Refuses when both a foreign hook and a chained one already exist.
-pub(crate) fn install_hook(bare: &Path, protected: &[String], owner_token_hash: Option<&str>) -> Result<()> {
+pub(crate) fn install_hook(
+    bare: &Path,
+    protected: &[String],
+    owner_token_hash: Option<&str>,
+    reject_co_authored_by: bool,
+) -> Result<()> {
     if !bare.is_dir() {
         bail!("bare repo {} does not exist", bare.display());
     }
-    let script = render_hook(protected, owner_token_hash)?;
+    let script = render_hook(protected, owner_token_hash, reject_co_authored_by)?;
     let hooks = bare.join("hooks");
     std::fs::create_dir_all(&hooks)?;
     let hook = hooks.join("pre-receive");
@@ -169,4 +225,31 @@ fn set_executable(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_hook_toggles_ai_coauthor_check() -> Result<()> {
+        let branches = vec!["main".to_string(), "staging".to_string()];
+        let off = render_hook(&branches, None, false)?;
+        assert!(off.contains("check_ai_coauthor() { return 0; }"));
+        assert!(!off.contains("ai_coauthor_re="));
+
+        let on = render_hook(&branches, None, true)?;
+        assert!(on.contains("ai_coauthor_re='^[[:blank:]]*co-authored-by:.*("));
+        for marker in [
+            "claude",
+            "codex",
+            "copilot",
+            "antigravity",
+            "anthropic",
+            r"noreply@anthropic\.com",
+        ] {
+            assert!(on.contains(marker), "hook regex missing `{marker}`:\n{on}");
+        }
+        Ok(())
+    }
 }

@@ -457,8 +457,12 @@ impl AnvilService {
                 pr.base_branch
             );
         }
-        self.verify_required_checks(&pr)?;
+        let protection = self.get_protection(&pr.repo)?;
+        self.verify_required_checks(&pr, &protection.require_checks)?;
         let msg = merge_message(&pr);
+        if protection.reject_co_authored_by {
+            self.verify_no_ai_coauthors(&pr, &msg)?;
+        }
         let merge_sha = git::merge_branch(
             &self.forge_dir,
             repo,
@@ -480,8 +484,7 @@ impl AnvilService {
 
     /// Fail unless every required check recorded for `pr`'s live `head_sha` is `pass`. Reads stored results only;
     /// nothing is re-run.
-    fn verify_required_checks(&self, pr: &PullRequest) -> Result<()> {
-        let required = self.get_protection(&pr.repo)?.require_checks;
+    fn verify_required_checks(&self, pr: &PullRequest, required: &[String]) -> Result<()> {
         if required.is_empty() {
             return Ok(());
         }
@@ -503,6 +506,28 @@ impl AnvilService {
             pr.number,
             pr.head_sha,
             failing.join(", ")
+        )
+    }
+
+    /// Fail when any commit in `base_branch..head_sha` (or the merge message itself) carries an AI `Co-Authored-By:`
+    /// trailer.
+    fn verify_no_ai_coauthors(&self, pr: &PullRequest, merge_msg: &str) -> Result<()> {
+        if git::has_ai_coauthor(merge_msg) {
+            bail!(
+                "refusing to merge PR {} #{}: merge message contains an AI Co-Authored-By trailer",
+                pr.repo,
+                pr.number
+            );
+        }
+        let offending = git::ai_coauthor_commits(&self.forge_dir, &pr.repo, &pr.base_branch, &pr.head_sha)?;
+        if offending.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "refusing to merge PR {} #{}: commit(s) {} contain an AI Co-Authored-By trailer",
+            pr.repo,
+            pr.number,
+            offending.join(", ")
         )
     }
 
@@ -535,13 +560,14 @@ impl AnvilService {
         Ok(())
     }
 
-    /// Replace `repo`'s protected branch patterns and/or required checks (`None` keeps the current value), persist
-    /// them, and regenerate the repo's `pre-receive` hook.
+    /// Replace `repo`'s protected branch patterns, required checks, and/or AI `Co-Authored-By:` rejection (`None`
+    /// keeps the current value), persist them, and regenerate the repo's `pre-receive` hook.
     pub fn set_protection(
         &self,
         repo: &str,
         protected_branches: Option<&[String]>,
         require_checks: Option<&[String]>,
+        reject_co_authored_by: Option<bool>,
         actor: &str,
     ) -> Result<BranchProtection> {
         let updated = self.update_protection(repo, |row| {
@@ -551,12 +577,19 @@ impl AnvilService {
             if let Some(checks) = require_checks {
                 row.checks = checks.to_vec();
             }
+            if let Some(reject) = reject_co_authored_by {
+                row.reject_co_authored_by = reject;
+            }
         })?;
         self.emit(
             repo,
             "repo.protection",
             actor,
-            &json!({ "protected_branches": updated.protected_branches, "require_checks": updated.require_checks }),
+            &json!({
+                "protected_branches": updated.protected_branches,
+                "require_checks": updated.require_checks,
+                "reject_co_authored_by": updated.reject_co_authored_by,
+            }),
         );
         Ok(updated)
     }
@@ -583,12 +616,24 @@ impl AnvilService {
                 branches: current.protected_branches.clone(),
                 checks: current.require_checks.clone(),
                 owner: owner.clone(),
+                reject_co_authored_by: current.reject_co_authored_by,
             };
             change(&mut row);
             Self::validate_protection(&row.branches, &row.checks)?;
-            protect::install_hook(&bare, &row.branches, row.owner.as_deref())?;
-            if let Err(err) = s.put_protection(repo, &row.branches, &row.checks, row.owner.as_deref()) {
-                if let Err(restore) = protect::install_hook(&bare, &current.protected_branches, owner.as_deref()) {
+            protect::install_hook(&bare, &row.branches, row.owner.as_deref(), row.reject_co_authored_by)?;
+            if let Err(err) = s.put_protection(
+                repo,
+                &row.branches,
+                &row.checks,
+                row.owner.as_deref(),
+                row.reject_co_authored_by,
+            ) {
+                if let Err(restore) = protect::install_hook(
+                    &bare,
+                    &current.protected_branches,
+                    owner.as_deref(),
+                    current.reject_co_authored_by,
+                ) {
                     return Err(err.context(format!("restoring the previous hook also failed: {restore:#}")));
                 }
                 return Err(err);
@@ -611,7 +656,12 @@ impl AnvilService {
         let bare = git::bare_path(&self.forge_dir, repo)?;
         self.with_store(|s| {
             let (settings, owner_hash) = stored_protection(s, repo)?;
-            protect::install_hook(&bare, &settings.protected_branches, owner_hash.as_deref())
+            protect::install_hook(
+                &bare,
+                &settings.protected_branches,
+                owner_hash.as_deref(),
+                settings.reject_co_authored_by,
+            )
         })
     }
 
@@ -753,6 +803,7 @@ struct ProtectionRow {
     branches: Vec<String>,
     checks: Vec<String>,
     owner: Option<String>,
+    reject_co_authored_by: bool,
 }
 
 /// `repo`'s stored protection and owner token hash, or the defaults when nothing is stored.
@@ -763,6 +814,7 @@ fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection
             protected_branches: protect::DEFAULT_PROTECTED.iter().map(ToString::to_string).collect(),
             require_checks: Vec::new(),
             owner_token_set: false,
+            reject_co_authored_by: false,
             updated_at: None,
         };
         (defaults, None)

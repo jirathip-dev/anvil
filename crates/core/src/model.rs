@@ -123,6 +123,9 @@ pub struct BranchProtection {
     pub require_checks: Vec<String>,
     /// Whether an owner promotion/hotfix token is configured for direct pushes.
     pub owner_token_set: bool,
+    /// Reject pushes and PR merges whose commits contain AI `Co-Authored-By:` trailers.
+    #[serde(default)]
+    pub reject_co_authored_by: bool,
     /// `None` while the repo still runs on the defaults.
     pub updated_at: Option<i64>,
 }
