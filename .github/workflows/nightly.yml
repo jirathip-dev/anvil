@@ -1,0 +1,44 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "0 19 * * *" # 02:00 ICT
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: setup rust
+        run: |
+          # rust-toolchain.toml pins the version (with rustfmt and clippy), so a new stable lint can't turn CI red
+          # on an unrelated change. Bump it there on purpose.
+          rustc --version && cargo --version
+      - name: gatekeeper nightly
+        env:
+          DROVER_PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
+        run: ./.gatekeeper/run check --ci --nightly
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gatekeeper-nightly-${{ matrix.os }}
+          path: target/gatekeeper/
+          if-no-files-found: ignore
