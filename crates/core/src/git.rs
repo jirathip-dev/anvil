@@ -198,6 +198,24 @@ impl CommitIdentity {
         }
     }
 
+    /// Whether either field fell back to the built-in `anvil <anvil@local>` default.
+    fn uses_fallback(&self) -> bool {
+        self.name == FALLBACK_NAME || self.email == FALLBACK_EMAIL
+    }
+
+    /// Startup warning when either field fell back to `anvil <anvil@local>`, or `None` when both are configured.
+    #[must_use]
+    pub fn fallback_warning(&self) -> Option<String> {
+        if !self.uses_fallback() {
+            return None;
+        }
+        Some(format!(
+            "anvil: warning: merge commit identity fell back to `{} <{}>` \
+             (set {COMMIT_NAME_ENV}/{COMMIT_EMAIL_ENV} or global git user.name/user.email)",
+            self.name, self.email
+        ))
+    }
+
     /// Author and committer env for a `git commit`/`git merge`; overrides any `GIT_AUTHOR_*` in anvil's own env.
     fn env(&self) -> [(&'static str, &str); 4] {
         [
@@ -229,20 +247,57 @@ impl MergeStrategy {
 }
 
 /// Words that mark a `Co-Authored-By:` trailer as an AI assistant's (matched case-insensitively).
-const AI_COAUTHOR_MARKERS: &[&str] = &[
+pub(crate) const AI_COAUTHOR_MARKERS: &[&str] = &[
     "claude",
     "codex",
+    "copilot",
+    "antigravity",
     "anthropic",
     "openai",
     "gemini",
     "noreply@anthropic.com",
 ];
 
-fn is_ai_coauthor(line: &str) -> bool {
+pub(crate) fn is_ai_coauthor(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
     lower
         .strip_prefix("co-authored-by:")
         .is_some_and(|who| AI_COAUTHOR_MARKERS.iter().any(|m| who.contains(m)))
+}
+
+/// Whether commit `message` carries any AI `Co-Authored-By:` trailer line.
+pub(crate) fn has_ai_coauthor(message: &str) -> bool {
+    message.lines().any(is_ai_coauthor)
+}
+
+/// Short SHAs of commits in `base_branch..head_sha` whose commit message contains an AI `Co-Authored-By:` trailer.
+pub(crate) fn ai_coauthor_commits(
+    forge_dir: &Path,
+    repo: &str,
+    base_branch: &str,
+    head_sha: &str,
+) -> Result<Vec<String>> {
+    let bare = bare_path(forge_dir, repo)?;
+    let range = format!("refs/heads/{base_branch}..{head_sha}");
+    let log = run_git(
+        &[
+            "--git-dir",
+            &bare.to_string_lossy(),
+            "log",
+            "-z",
+            "--format=%h%x1f%B",
+            &range,
+        ],
+        None,
+    )?;
+    Ok(log
+        .split('\0')
+        .filter_map(|rec| {
+            let (sha, body) = rec.split_once('\x1f')?;
+            let sha = sha.trim();
+            (!sha.is_empty() && has_ai_coauthor(body)).then(|| sha.to_string())
+        })
+        .collect())
 }
 
 /// Drop AI `Co-Authored-By:` trailers from a commit message, then trim trailing blank lines.
@@ -493,6 +548,47 @@ mod tests {
     }
 
     #[test]
+    fn identity_fallback_warning_fires_when_either_field_falls_back() {
+        let none = |_: &str| None;
+        let global = |k: &str| match k {
+            "user.name" => Some("Host Name\n".to_string()),
+            "user.email" => Some("host@example.com\n".to_string()),
+            _ => None,
+        };
+        let only_name = |k: &str| (k == "user.name").then(|| "Host Name".to_string());
+        let only_email = |k: &str| (k == "user.email").then(|| "host@example.com".to_string());
+
+        assert_eq!(CommitIdentity::resolve(none, global).fallback_warning(), None);
+
+        let full_fallback = CommitIdentity::resolve(none, none);
+        let warn = full_fallback.fallback_warning();
+        assert!(
+            warn.as_deref().is_some_and(|w| {
+                w.contains("anvil <anvil@local>") && w.contains(COMMIT_NAME_ENV) && w.contains("user.name")
+            }),
+            "unexpected warning: {warn:?}"
+        );
+
+        let email_fallback = CommitIdentity::resolve(none, only_name);
+        assert!(
+            email_fallback
+                .fallback_warning()
+                .as_deref()
+                .is_some_and(|w| w.contains("Host Name <anvil@local>")),
+            "expected warning on email fallback"
+        );
+
+        let name_fallback = CommitIdentity::resolve(none, only_email);
+        assert!(
+            name_fallback
+                .fallback_warning()
+                .as_deref()
+                .is_some_and(|w| w.contains("anvil <host@example.com>")),
+            "expected warning on name fallback"
+        );
+    }
+
+    #[test]
     fn strategy_squashes_feature_heads_only() {
         for head in ["staging", "main", "master"] {
             assert_eq!(MergeStrategy::for_head(head), MergeStrategy::NoFf);
@@ -503,9 +599,35 @@ mod tests {
     }
 
     #[test]
-    fn strips_only_ai_coauthor_trailers() {
+    fn detects_and_strips_only_ai_coauthor_trailers() {
+        let ai_lines = [
+            "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+            "co-authored-by: Codex <codex@openai.com>",
+            "Co-authored-by: Gemini <g@google.com>",
+            "Co-Authored-By: GitHub Copilot <copilot@github.com>",
+            "  Co-Authored-By: Antigravity <bot@example.com>",
+            "Co-Authored-By: Bot <noreply@anthropic.com>",
+            "Co-Authored-By: Anthropic Assistant <ai@example.com>",
+        ];
+        for line in ai_lines {
+            assert!(is_ai_coauthor(line), "expected AI trailer match: {line}");
+            assert!(has_ai_coauthor(&format!("Fix\n\n{line}\n")));
+        }
+
+        let clean_lines = [
+            "Co-Authored-By: Jane Doe <jane@example.com>",
+            "Co-Authored-By: Guy <115384744+jirathip-k@users.noreply.github.com>",
+            "Mentioning Claude, Copilot, and Antigravity in the commit body is fine.",
+            "Signed-off-by: Claude User <person@example.com>",
+        ];
+        for line in clean_lines {
+            assert!(!is_ai_coauthor(line), "unexpected AI trailer match: {line}");
+            assert!(!has_ai_coauthor(&format!("Fix\n\n{line}\n")));
+        }
+
         let msg = "Fix it\n\nBody line\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\
                    co-authored-by: Codex <codex@openai.com>\nCo-authored-by: Gemini <g@google.com>\n\
+                   Co-Authored-By: Copilot <copilot@github.com>\nCo-Authored-By: Antigravity <bot@local>\n\
                    Co-Authored-By: Bot <noreply@anthropic.com>\nCo-Authored-By: Jane Doe <jane@example.com>\n";
         assert_eq!(
             strip_ai_coauthors(msg),

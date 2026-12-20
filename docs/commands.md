@@ -20,6 +20,8 @@ anvil repos protect <repo> --branch main --branch 'release/*'   # replace the pr
 anvil repos protect <repo> --no-protected-branches
 anvil repos protect <repo> --require-check gatekeeper       # replace the required checks
 anvil repos protect <repo> --no-required-checks
+anvil repos protect <repo> --reject-co-authored-by          # reject pushes/merges with AI Co-Authored-By trailers
+anvil repos protect <repo> --no-reject-co-authored-by
 anvil repos protect <repo> --rotate-owner-token             # print a new owner token once
 anvil repos protect --all                                   # install or refresh the hook on every repo
 ```
@@ -57,15 +59,16 @@ anvil pr merge <repo> <number> [--allow-main]
 - `merge` merges in a scratch clone and pushes the result to the base branch:
   - a feature head (anything but `staging`, `main` or `master`) is squashed into one commit titled
     `<title> (#<issue>)`, or `(#<pr>)` with no linked issue; its body lists the squashed commits, with AI
-    `Co-Authored-By:` trailers (Claude, Codex, Anthropic, OpenAI, Gemini) removed;
+    `Co-Authored-By:` trailers (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini) removed;
   - a `staging`, `main` or `master` head (a promotion) gets a `--no-ff` merge commit, so the base keeps its full
     history;
   - commits are written as `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the host's global git `user.name` /
-    `user.email`, else `anvil <anvil@local>`.
+    `user.email`, else `anvil <anvil@local>` (with a warning logged at `anvil serve` startup when the fallback is used).
 
   It refuses:
   - a base of `main` or `master` without `--allow-main`;
   - when a required check is not `pass` on the PR's live head commit;
+  - when `reject_co_authored_by` is enabled on the repo and any unmerged commit carries an AI `Co-Authored-By:` trailer;
   - when the head branch moved after the checks were read (retry the merge).
 
 ## Branch protection
@@ -78,9 +81,13 @@ filesystem pushes and Git Smart HTTP alike. On a protected branch it:
 - refuses creating the branch by direct push, except while the repo has no branches yet (so a fresh repo can be
   seeded) or with the owner token.
 
-Feature branches match no pattern and the hook exits at once. A `pre-receive` hook that was there before anvil's is
-kept as `pre-receive.chained` and runs after anvil's checks pass. `anvil serve` reinstalls the hook on every repo at
-start.
+When `--reject-co-authored-by` is enabled on a repo, the hook also rejects any branch push introducing a commit with an
+AI `Co-Authored-By:` trailer (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini), and `anvil pr merge`
+refuses PRs whose commits carry one.
+
+Feature branches match no pattern and, with `reject_co_authored_by` off, the hook exits at once. A `pre-receive` hook
+that was there before anvil's is kept as `pre-receive.chained` and runs after anvil's checks pass. `anvil serve`
+reinstalls the hook on every repo at start.
 
 The owner token is for promotions and hotfixes. Only its sha256 is stored; give it on a push as either:
 

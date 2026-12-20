@@ -161,12 +161,19 @@ enum ReposCmd {
         /// Clear the required checks
         #[arg(long)]
         no_required_checks: bool,
+        /// Reject pushes and PR merges whose commits carry AI `Co-Authored-By:` trailers
+        #[arg(long, conflicts_with = "no_reject_co_authored_by")]
+        reject_co_authored_by: bool,
+        /// Allow AI `Co-Authored-By:` trailers on pushes (squash merges still strip them)
+        #[arg(long)]
+        no_reject_co_authored_by: bool,
         /// Mint a new owner promotion/hotfix token for direct pushes and print it once
         #[arg(long)]
         rotate_owner_token: bool,
         /// Install or refresh the hook on every bare repo in the forge dir (backfill)
         #[arg(long, conflicts_with_all = [
-            "branches", "no_protected_branches", "require_checks", "no_required_checks", "rotate_owner_token"
+            "branches", "no_protected_branches", "require_checks", "no_required_checks",
+            "reject_co_authored_by", "no_reject_co_authored_by", "rotate_owner_token"
         ])]
         all: bool,
     },
@@ -329,6 +336,8 @@ async fn main() -> Result<()> {
                 no_protected_branches,
                 require_checks,
                 no_required_checks,
+                reject_co_authored_by,
+                no_reject_co_authored_by,
                 rotate_owner_token,
                 all,
             } => {
@@ -338,7 +347,14 @@ async fn main() -> Result<()> {
                 let repo = repo.ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
                 let checks = (no_required_checks || !require_checks.is_empty()).then_some(require_checks);
                 let branches = (no_protected_branches || !branches.is_empty()).then_some(branches);
-                let p = svc.set_protection(&repo, branches.as_deref(), checks.as_deref(), "cli")?;
+                let reject_co_authored = if reject_co_authored_by {
+                    Some(true)
+                } else if no_reject_co_authored_by {
+                    Some(false)
+                } else {
+                    None
+                };
+                let p = svc.set_protection(&repo, branches.as_deref(), checks.as_deref(), reject_co_authored, "cli")?;
                 if rotate_owner_token {
                     let token = svc.rotate_owner_token(&repo, "cli")?;
                     eprintln!(
@@ -725,6 +741,39 @@ mod tests {
             "x",
         ];
         assert!(Cli::try_parse_from(both).is_err());
+
+        let reject = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--reject-co-authored-by"])?;
+        assert!(matches!(
+            reject.cmd,
+            Cmd::Repos {
+                sub: ReposCmd::Protect {
+                    reject_co_authored_by: true,
+                    no_reject_co_authored_by: false,
+                    ..
+                }
+            }
+        ));
+        let allow = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--no-reject-co-authored-by"])?;
+        assert!(matches!(
+            allow.cmd,
+            Cmd::Repos {
+                sub: ReposCmd::Protect {
+                    reject_co_authored_by: false,
+                    no_reject_co_authored_by: true,
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "anvil",
+            "repos",
+            "protect",
+            "anvil",
+            "--reject-co-authored-by",
+            "--no-reject-co-authored-by",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all", "--reject-co-authored-by"]).is_err());
         Ok(())
     }
 

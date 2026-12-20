@@ -1,4 +1,7 @@
-#![allow(clippy::print_stderr, reason = "daemon prints listening address to stderr")]
+#![allow(
+    clippy::print_stderr,
+    reason = "daemon prints listening address and startup warnings to stderr"
+)]
 
 pub mod api;
 mod browse;
@@ -45,6 +48,9 @@ pub async fn serve(service: Arc<AnvilService>, bind: &str, ui_dir: Option<PathBu
     eprintln!("anvil listening on http://{addr}");
     if let Some(dir) = &ui_dir {
         eprintln!("anvil serving ui from {}", dir.display());
+    }
+    if let Some(warning) = anvil_core::git::CommitIdentity::from_host().fallback_warning() {
+        eprintln!("{warning}");
     }
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
@@ -641,6 +647,21 @@ mod tests {
         let hotfix = git_try(&work, &["push", "-q", "-o", &opt, "origin", "HEAD:staging"])?;
         assert!(hotfix.0, "{}", hotfix.1);
 
+        // Enabling reject_co_authored_by rejects AI trailers on feature pushes over Smart HTTP.
+        svc.set_protection("demo", None, None, Some(true), "test")?;
+        git(&work, &["checkout", "-q", "-b", "drover/issue-37"])?;
+        std::fs::write(work.join("f.txt"), "ai")?;
+        git(
+            &work,
+            &[
+                "commit",
+                "-qam",
+                "feat\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            ],
+        )?;
+        let ai_push = git_try(&work, &["push", "-q", "origin", "HEAD"])?;
+        assert!(!ai_push.0 && ai_push.1.contains("AI Co-Authored-By"), "{}", ai_push.1);
+
         server.abort();
         drop(std::fs::remove_dir_all(&base));
         Ok(())
@@ -672,13 +693,29 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
         let got: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(got.get("require_checks"), Some(&json!([])));
+        assert_eq!(got.get("reject_co_authored_by"), Some(&json!(false)));
 
-        let patch = json!({ "require_checks": ["gatekeeper"] });
+        let patch = json!({ "require_checks": ["gatekeeper"], "reject_co_authored_by": true });
         let resp = app.clone().oneshot(request("PATCH", Some(patch))?).await?;
         assert_eq!(resp.status(), StatusCode::OK);
         let stored = svc.get_protection("demo")?;
         assert_eq!(stored.require_checks, ["gatekeeper"]);
         assert_eq!(stored.protected_branches, ["main", "master", "staging"]);
+        assert!(stored.reject_co_authored_by);
+
+        // Patching another field keeps reject_co_authored_by enabled until explicitly toggled off.
+        let resp = app
+            .clone()
+            .oneshot(request("PATCH", Some(json!({ "require_checks": [] })))?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(svc.get_protection("demo")?.reject_co_authored_by);
+        let resp = app
+            .clone()
+            .oneshot(request("PATCH", Some(json!({ "reject_co_authored_by": false })))?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!svc.get_protection("demo")?.reject_co_authored_by);
 
         let bad = json!({ "protected_branches": ["$(touch pwned)"] });
         let resp = app.clone().oneshot(request("PATCH", Some(bad))?).await?;

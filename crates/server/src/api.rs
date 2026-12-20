@@ -147,6 +147,7 @@ async fn protection_get(State(st): State<AppState>, Path(repo): Path<String>) ->
 struct ProtectionBody {
     protected_branches: Option<Vec<String>>,
     require_checks: Option<Vec<String>>,
+    reject_co_authored_by: Option<bool>,
     actor: Option<String>,
 }
 
@@ -168,6 +169,7 @@ async fn protection_update(
             &repo,
             body.protected_branches.as_deref(),
             body.require_checks.as_deref(),
+            body.reject_co_authored_by,
             &actor,
         )
     })
