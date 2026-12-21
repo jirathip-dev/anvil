@@ -3408,23 +3408,7 @@ mod tests {
             return Ok(());
         }
         let tree = run_git(&["--git-dir", &bare_s, "hash-object", "-t", "tree", "/dev/null"], None)?;
-        let c1 = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@local",
-                "commit-tree",
-                tree.trim(),
-                "-m",
-                "initial",
-            ],
-            None,
-        )?
-        .trim()
-        .to_string();
+        let c1 = commit_tree_in_bare(&bare_s, tree.trim(), None, "initial")?;
         assert_eq!(c1.len(), 64);
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/main", &c1], None)?;
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/packed", &c1], None)?;
@@ -4007,6 +3991,24 @@ mod tests {
         Ok(())
     }
 
+    fn commit_tree_in_bare(bare_s: &str, tree: &str, parent: Option<&str>, message: &str) -> Result<String> {
+        let mut args = vec![
+            "--git-dir",
+            bare_s,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@local",
+            "commit-tree",
+            tree,
+        ];
+        if let Some(p) = parent {
+            args.extend(["-p", p]);
+        }
+        args.extend(["-m", message]);
+        Ok(run_git(&args, None)?.trim().to_string())
+    }
+
     fn seed_sha256_repo_with_config(
         bare: &Path,
         transform: impl FnOnce(Vec<u8>) -> Vec<u8>,
@@ -4022,42 +4024,8 @@ mod tests {
         let tree = String::from_utf8(run_git_bytes(&["--git-dir", &bare_s, "mktree"], None, &[])?)?
             .trim()
             .to_string();
-        let staging_sha = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@local",
-                "commit-tree",
-                &tree,
-                "-m",
-                "init",
-            ],
-            None,
-        )?
-        .trim()
-        .to_string();
-        let topic_sha = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@local",
-                "commit-tree",
-                &tree,
-                "-p",
-                &staging_sha,
-                "-m",
-                "topic",
-            ],
-            None,
-        )?
-        .trim()
-        .to_string();
+        let staging_sha = commit_tree_in_bare(&bare_s, &tree, None, "init")?;
+        let topic_sha = commit_tree_in_bare(&bare_s, &tree, Some(&staging_sha), "topic")?;
         let _ = run_git(
             &["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &staging_sha],
             None,
