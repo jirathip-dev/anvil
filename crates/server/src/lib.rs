@@ -3,9 +3,9 @@
     reason = "daemon prints listening address and startup warnings to stderr"
 )]
 
-pub mod api;
+mod api;
 mod browse;
-pub mod git_http;
+mod git_http;
 pub mod mcp;
 mod ui;
 
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-pub fn build_router(service: Arc<AnvilService>) -> (Router, broadcast::Sender<()>) {
+pub(crate) fn build_router(service: Arc<AnvilService>) -> (Router, broadcast::Sender<()>) {
     let (events_tx, _) = broadcast::channel(64);
     let state = AppState {
         service,
@@ -607,6 +607,46 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("expected an MCP result"))?;
             assert_eq!(resp.get("isError"), Some(&json!(true)), "{bad} -> {resp}");
         }
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_endpoints_ignore_unrelated_fields() -> Result<()> {
+        let (base, svc) = seeded_service("ignored-fields")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let issue = svc.create_issue("demo", "Old issue", "", &[], "test")?;
+        let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Old PR", "", false, "test")?;
+
+        let (s, updated_pr) = send_json(
+            &app,
+            "PATCH",
+            &format!("/api/v1/repos/demo/prs/{}", pr.number),
+            &json!({ "title": "new", "labels": [{ "name": "bug" }], "state": 123 }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{updated_pr}");
+        assert_eq!(updated_pr.get("title"), Some(&json!("new")));
+
+        let (s, updated_issue) = send_json(
+            &app,
+            "PATCH",
+            &format!("/api/v1/repos/demo/issues/{}", issue.number),
+            &json!({ "title": "new", "draft": "yes" }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{updated_issue}");
+        assert_eq!(updated_issue.get("title"), Some(&json!("new")));
+
+        let (s, comment) = post_json(
+            &app,
+            &format!("/api/v1/repos/demo/issues/{}/comments", issue.number),
+            &json!({ "body": "ok", "line": "12", "file_path": 99, "side": true }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{comment}");
+        assert_eq!(comment.get("body"), Some(&json!("ok")));
 
         drop(std::fs::remove_dir_all(&base));
         Ok(())

@@ -166,6 +166,11 @@ impl AnvilService {
         f(&mut guard)
     }
 
+    fn with_repo_store<R>(&self, repo: &str, f: impl FnOnce(&mut AnvilStore) -> Result<R>) -> Result<R> {
+        git::validate_repo_name(repo)?;
+        self.with_store(f)
+    }
+
     fn emit(&self, repo: &str, kind: &str, actor: &str, data: &Value) {
         let subs = self
             .with_store(|s| {
@@ -177,11 +182,7 @@ impl AnvilService {
             return;
         }
         let payload = json!({
-            "event": kind,
-            "repo": repo,
-            "actor": actor,
-            "ts": AnvilStore::now_ts(),
-            "data": data,
+            "event": kind, "repo": repo, "actor": actor, "ts": AnvilStore::now_ts(), "data": data,
         })
         .to_string();
         for (url, secret) in subs {
@@ -221,10 +222,11 @@ impl AnvilService {
             name: name.to_string(),
             path: path.display().to_string(),
             default_branch: if default_branch.is_empty() {
-                "main".into()
+                "main"
             } else {
-                default_branch.into()
-            },
+                default_branch
+            }
+            .into(),
             branches: Vec::new(),
             open_issues: 0,
             open_prs: 0,
@@ -232,18 +234,15 @@ impl AnvilService {
     }
 
     pub fn list_issues(&self, repo: &str, open_only: bool) -> Result<Vec<Issue>> {
-        git::validate_repo_name(repo)?;
-        self.with_store(|s| s.list_issues(repo, open_only))
+        self.with_repo_store(repo, |s| s.list_issues(repo, open_only))
     }
 
     pub fn get_issue(&self, repo: &str, number: u64) -> Result<Issue> {
-        git::validate_repo_name(repo)?;
-        self.with_store(|s| s.get_issue(repo, number))
+        self.with_repo_store(repo, |s| s.get_issue(repo, number))
     }
 
     pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String], actor: &str) -> Result<Issue> {
-        git::validate_repo_name(repo)?;
-        let issue = self.with_store(|s| s.create_issue(repo, title, body, labels))?;
+        let issue = self.with_repo_store(repo, |s| s.create_issue(repo, title, body, labels))?;
         self.emit(
             repo,
             "issue.opened",
@@ -264,8 +263,7 @@ impl AnvilService {
         labels: Option<&[String]>,
         actor: &str,
     ) -> Result<Issue> {
-        git::validate_repo_name(repo)?;
-        let issue = self.with_store(|s| s.update_issue(repo, number, title, body, state, labels))?;
+        let issue = self.with_repo_store(repo, |s| s.update_issue(repo, number, title, body, state, labels))?;
         self.emit(
             repo,
             "issue.updated",
@@ -276,13 +274,11 @@ impl AnvilService {
     }
 
     pub fn list_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
-        git::validate_repo_name(repo)?;
-        self.with_store(|s| s.list_comments(repo, number))
+        self.with_repo_store(repo, |s| s.list_comments(repo, number))
     }
 
     pub fn add_comment(&self, repo: &str, number: u64, author: &str, body: &str) -> Result<IssueComment> {
-        git::validate_repo_name(repo)?;
-        let comment = self.with_store(|s| s.add_comment(repo, number, author, body, None))?;
+        let comment = self.with_repo_store(repo, |s| s.add_comment(repo, number, author, body, None))?;
         self.emit(
             repo,
             "issue.commented",
@@ -323,8 +319,7 @@ impl AnvilService {
 
     /// All comments on PR `number`, general and inline. Errors when the PR doesn't exist.
     pub fn list_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
-        git::validate_repo_name(repo)?;
-        self.with_store(|s| {
+        self.with_repo_store(repo, |s| {
             s.get_pr(repo, number)?;
             s.list_comments(repo, number)
         })
@@ -341,19 +336,16 @@ impl AnvilService {
         anchor: Option<&LineAnchor>,
     ) -> Result<IssueComment> {
         git::validate_repo_name(repo)?;
-        if body.trim().is_empty() {
-            bail!("comment body is empty");
-        }
+        anyhow::ensure!(!body.trim().is_empty(), "comment body is empty");
         if let Some(a) = anchor {
             let diff = self.pr_diff(repo, number)?;
-            if !diff_lines::diff_shows(&diff, a) {
-                bail!(
-                    "PR {repo} #{number}'s diff has no {} line {} in `{}`",
-                    a.side,
-                    a.line,
-                    a.file_path
-                );
-            }
+            anyhow::ensure!(
+                diff_lines::diff_shows(&diff, a),
+                "PR {repo} #{number}'s diff has no {} line {} in `{}`",
+                a.side,
+                a.line,
+                a.file_path
+            );
         }
         let comment = self.with_store(|s| {
             s.get_pr(repo, number)?;
@@ -363,13 +355,7 @@ impl AnvilService {
             repo,
             "pr.commented",
             author,
-            &json!({
-                "number": number,
-                "comment_id": comment.id,
-                "file_path": comment.file_path,
-                "line": comment.line,
-                "side": comment.side,
-            }),
+            &json!({ "number": number, "comment_id": comment.id, "file_path": comment.file_path, "line": comment.line, "side": comment.side }),
         );
         Ok(comment)
     }
@@ -383,19 +369,12 @@ impl AnvilService {
             return Ok(false);
         }
         let before = std::mem::replace(&mut pr.head_sha, live_sha.to_string());
-        let moved = self.with_store(|s| s.update_pr_head_sha(&pr.repo, pr.number, &before, &pr.head_sha))?;
-        if moved {
+        if self.with_store(|s| s.update_pr_head_sha(&pr.repo, pr.number, &before, &pr.head_sha))? {
             self.emit(
                 &pr.repo,
                 "pr.synchronize",
                 actor,
-                &json!({
-                    "number": pr.number,
-                    "head": pr.head_branch,
-                    "base": pr.base_branch,
-                    "before": before,
-                    "sha": pr.head_sha,
-                }),
+                &json!({ "number": pr.number, "head": pr.head_branch, "base": pr.base_branch, "before": before, "sha": pr.head_sha }),
             );
         }
         Ok(true)
@@ -418,8 +397,7 @@ impl AnvilService {
     }
 
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
-        git::validate_repo_name(repo)?;
-        let mut prs = self.with_store(|s| s.list_prs(repo, open_only))?;
+        let mut prs = self.with_repo_store(repo, |s| s.list_prs(repo, open_only))?;
         let heads = if prs.iter().any(|pr| pr.state.eq_ignore_ascii_case("open")) {
             let branches = prs
                 .iter()
@@ -442,8 +420,7 @@ impl AnvilService {
     /// Refresh `head_sha` on every open PR in `repo` (e.g. right after a push) and return the
     /// PRs whose head moved. Each moved PR emits `pr.synchronize`.
     pub fn sync_pr_heads(&self, repo: &str, actor: &str) -> Result<Vec<PullRequest>> {
-        git::validate_repo_name(repo)?;
-        let prs = self.with_store(|s| s.list_prs(repo, true))?;
+        let prs = self.with_repo_store(repo, |s| s.list_prs(repo, true))?;
         if prs.is_empty() {
             return Ok(Vec::new());
         }
@@ -463,8 +440,7 @@ impl AnvilService {
     }
 
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
-        git::validate_repo_name(repo)?;
-        let mut pr = self.with_store(|s| s.get_pr(repo, number))?;
+        let mut pr = self.with_repo_store(repo, |s| s.get_pr(repo, number))?;
         self.refresh_open_pr_head(&mut pr, "anvil")?;
         Ok(pr)
     }
@@ -529,11 +505,12 @@ impl AnvilService {
         actor: &str,
     ) -> Result<PullRequest> {
         Self::validate_pr_update(title, body, draft)?;
-        git::validate_repo_name(repo)?;
-        let existing = self.with_store(|s| s.get_pr(repo, number))?;
-        if !existing.state.eq_ignore_ascii_case("open") {
-            bail!("PR {repo} #{number} is {}; only open PRs can be edited", existing.state);
-        }
+        let existing = self.with_repo_store(repo, |s| s.get_pr(repo, number))?;
+        anyhow::ensure!(
+            existing.state.eq_ignore_ascii_case("open"),
+            "PR {repo} #{number} is {}; only open PRs can be edited",
+            existing.state
+        );
         let pr = {
             let _lock = self.lock_pr(&existing)?;
             self.with_store(|s| s.update_pr(repo, number, title, body, draft))?
@@ -554,9 +531,10 @@ impl AnvilService {
 
     /// Refuse an edit that changes nothing: at least one of `title`, `body`, or `draft` is required.
     pub fn validate_pr_update(title: Option<&str>, body: Option<&str>, draft: Option<bool>) -> Result<()> {
-        if title.is_none() && body.is_none() && draft.is_none() {
-            bail!("nothing to update: give a title, body, and/or draft");
-        }
+        anyhow::ensure!(
+            title.is_some() || body.is_some() || draft.is_some(),
+            "nothing to update: give a title, body, and/or draft"
+        );
         Ok(())
     }
 
@@ -566,8 +544,7 @@ impl AnvilService {
     }
 
     pub fn merge_pr(&self, repo: &str, number: u64, allow_main: bool, actor: &str) -> Result<PullRequest> {
-        git::validate_repo_name(repo)?;
-        let existing = self.with_store(|s| s.get_pr(repo, number))?;
+        let existing = self.with_repo_store(repo, |s| s.get_pr(repo, number))?;
         validate_pr_mergeable(&existing, allow_main)?;
         let (merge_sha, updated) = {
             let lock = self.lock_pr(&existing)?;
@@ -620,38 +597,35 @@ impl AnvilService {
                 None => Some(format!("{name}=missing")),
             })
             .collect();
-        if failing.is_empty() {
-            return Ok(());
-        }
-        bail!(
+        anyhow::ensure!(
+            failing.is_empty(),
             "refusing to merge PR {} #{}: required checks not passing on head {}: {}",
             pr.repo,
             pr.number,
             pr.head_sha,
             failing.join(", ")
-        )
+        );
+        Ok(())
     }
 
     /// Fail when any commit in `base_branch..head_sha` (or the merge message itself) carries an AI `Co-Authored-By:`
     /// trailer.
     fn verify_no_ai_coauthors(&self, pr: &PullRequest, merge_msg: &str) -> Result<()> {
-        if git::has_ai_coauthor(merge_msg) {
-            bail!(
-                "refusing to merge PR {} #{}: merge message contains an AI Co-Authored-By trailer",
-                pr.repo,
-                pr.number
-            );
-        }
+        anyhow::ensure!(
+            !git::has_ai_coauthor(merge_msg),
+            "refusing to merge PR {} #{}: merge message contains an AI Co-Authored-By trailer",
+            pr.repo,
+            pr.number
+        );
         let offending = git::ai_coauthor_commits(&self.forge_dir, &pr.repo, &pr.base_branch, &pr.head_sha)?;
-        if offending.is_empty() {
-            return Ok(());
-        }
-        bail!(
+        anyhow::ensure!(
+            offending.is_empty(),
             "refusing to merge PR {} #{}: commit(s) {} contain an AI Co-Authored-By trailer",
             pr.repo,
             pr.number,
             offending.join(", ")
-        )
+        );
+        Ok(())
     }
 
     /// Protection settings for `repo`, falling back to the defaults when none are stored. Fails for an unknown repo.
@@ -662,8 +636,7 @@ impl AnvilService {
 
     /// Whether PR `number` exists in `repo`; `Err` for a bad repo name or a database failure.
     pub fn pr_exists(&self, repo: &str, number: u64) -> Result<bool> {
-        git::validate_repo_name(repo)?;
-        self.with_store(|s| s.pr_exists(repo, number))
+        self.with_repo_store(repo, |s| s.pr_exists(repo, number))
     }
 
     /// Whether `repo` names an existing bare repo in the forge dir.
@@ -674,13 +647,8 @@ impl AnvilService {
 
     /// Validate protected branch patterns and required check names without touching anything.
     pub fn validate_protection(branches: &[String], checks: &[String]) -> Result<()> {
-        for pattern in branches {
-            protect::validate_branch_pattern(pattern)?;
-        }
-        for name in checks {
-            protect::validate_check_name(name)?;
-        }
-        Ok(())
+        branches.iter().try_for_each(|p| protect::validate_branch_pattern(p))?;
+        checks.iter().try_for_each(|n| protect::validate_check_name(n))
     }
 
     /// Replace `repo`'s protected branch patterns, required checks, and/or AI `Co-Authored-By:` rejection (`None`
@@ -693,15 +661,15 @@ impl AnvilService {
         reject_co_authored_by: Option<bool>,
         actor: &str,
     ) -> Result<BranchProtection> {
-        let updated = self.update_protection(repo, |row| {
+        let updated = self.update_protection(repo, |p, _| {
             if let Some(branches) = protected_branches {
-                row.branches = branches.to_vec();
+                p.protected_branches = branches.to_vec();
             }
             if let Some(checks) = require_checks {
-                row.checks = checks.to_vec();
+                p.require_checks = checks.to_vec();
             }
             if let Some(reject) = reject_co_authored_by {
-                row.reject_co_authored_by = reject;
+                p.reject_co_authored_by = reject;
             }
         })?;
         self.emit(
@@ -723,7 +691,7 @@ impl AnvilService {
     pub fn rotate_owner_token(&self, repo: &str, actor: &str) -> Result<String> {
         let token = db::mint_token("anvo_")?;
         let hash = db::sha256_hex(&token);
-        let _ = self.update_protection(repo, |row| row.owner = Some(hash))?;
+        let _ = self.update_protection(repo, |_, owner| *owner = Some(hash))?;
         self.emit(repo, "repo.owner_token_rotated", actor, &json!({}));
         Ok(token)
     }
@@ -731,31 +699,35 @@ impl AnvilService {
     /// Read-modify-write `repo`'s protection under the store lock, so concurrent updates cannot resurrect a stale
     /// row. The hook is installed from the new settings before they are stored: a failed install leaves the DB as it
     /// was, and a failed store write puts the previous hook back.
-    fn update_protection(&self, repo: &str, change: impl FnOnce(&mut ProtectionRow)) -> Result<BranchProtection> {
+    fn update_protection(
+        &self,
+        repo: &str,
+        change: impl FnOnce(&mut BranchProtection, &mut Option<String>),
+    ) -> Result<BranchProtection> {
         let bare = self.existing_bare(repo)?;
         self.with_store(|s| {
-            let (current, owner) = stored_protection(s, repo)?;
-            let mut row = ProtectionRow {
-                branches: current.protected_branches.clone(),
-                checks: current.require_checks.clone(),
-                owner: owner.clone(),
-                reject_co_authored_by: current.reject_co_authored_by,
-            };
-            change(&mut row);
-            Self::validate_protection(&row.branches, &row.checks)?;
-            protect::install_hook(&bare, &row.branches, row.owner.as_deref(), row.reject_co_authored_by)?;
+            let (prev, prev_owner) = stored_protection(s, repo)?;
+            let (mut next, mut owner) = (prev.clone(), prev_owner.clone());
+            change(&mut next, &mut owner);
+            Self::validate_protection(&next.protected_branches, &next.require_checks)?;
+            protect::install_hook(
+                &bare,
+                &next.protected_branches,
+                owner.as_deref(),
+                next.reject_co_authored_by,
+            )?;
             if let Err(err) = s.put_protection(
                 repo,
-                &row.branches,
-                &row.checks,
-                row.owner.as_deref(),
-                row.reject_co_authored_by,
+                &next.protected_branches,
+                &next.require_checks,
+                owner.as_deref(),
+                next.reject_co_authored_by,
             ) {
                 if let Err(restore) = protect::install_hook(
                     &bare,
-                    &current.protected_branches,
-                    owner.as_deref(),
-                    current.reject_co_authored_by,
+                    &prev.protected_branches,
+                    prev_owner.as_deref(),
+                    prev.reject_co_authored_by,
                 ) {
                     return Err(err.context(format!("restoring the previous hook also failed: {restore:#}")));
                 }
@@ -768,9 +740,7 @@ impl AnvilService {
     /// The bare repo path for `repo`, or an error when it does not exist.
     fn existing_bare(&self, repo: &str) -> Result<PathBuf> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
-        if !bare.is_dir() {
-            bail!("repo `{repo}` not found");
-        }
+        anyhow::ensure!(bare.is_dir(), "repo `{repo}` not found");
         Ok(bare)
     }
 
@@ -778,20 +748,14 @@ impl AnvilService {
     fn install_protection_hook(&self, repo: &str) -> Result<()> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
         self.with_store(|s| {
-            let (settings, owner_hash) = stored_protection(s, repo)?;
-            protect::install_hook(
-                &bare,
-                &settings.protected_branches,
-                owner_hash.as_deref(),
-                settings.reject_co_authored_by,
-            )
+            let (p, owner) = stored_protection(s, repo)?;
+            protect::install_hook(&bare, &p.protected_branches, owner.as_deref(), p.reject_co_authored_by)
         })
     }
 
     /// Install or refresh the protection hook on every bare repo in the forge dir (backfill/reconcile).
     pub fn reconcile_protection(&self) -> Result<Vec<HookReport>> {
-        let repos = git::list_bare_repos(&self.forge_dir)?;
-        Ok(repos
+        Ok(git::list_bare_repos(&self.forge_dir)?
             .into_iter()
             .map(|r| {
                 let res = self.install_protection_hook(&r.name);
@@ -805,8 +769,7 @@ impl AnvilService {
     }
 
     pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
-        git::validate_repo_name(repo)?;
-        self.with_store(|s| s.list_checks(repo, sha))
+        self.with_repo_store(repo, |s| s.list_checks(repo, sha))
     }
 
     pub fn set_check(
@@ -818,8 +781,7 @@ impl AnvilService {
         summary: &str,
         actor: &str,
     ) -> Result<CheckRun> {
-        git::validate_repo_name(repo)?;
-        let run = self.with_store(|s| s.set_check(repo, sha, name, state, summary))?;
+        let run = self.with_repo_store(repo, |s| s.set_check(repo, sha, name, state, summary))?;
         self.emit(
             repo,
             "check.updated",
@@ -937,14 +899,6 @@ impl AnvilService {
             }
         }
     }
-}
-
-/// Protection fields as stored, edited by [`AnvilService::update_protection`].
-struct ProtectionRow {
-    branches: Vec<String>,
-    checks: Vec<String>,
-    owner: Option<String>,
-    reject_co_authored_by: bool,
 }
 
 /// `repo`'s stored protection and owner token hash, or the defaults when nothing is stored.

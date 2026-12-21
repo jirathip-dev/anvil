@@ -117,6 +117,11 @@ CREATE TABLE IF NOT EXISTS repo_stats (
 static NEXT_MEMORY_DB_ID: AtomicU64 = AtomicU64::new(1);
 static MEMORY_DB_ID_INIT: Mutex<()> = Mutex::new(());
 
+const ISSUE_SELECT: &str =
+    "SELECT repo, number, title, body, state, labels, created_at, updated_at, closed_at FROM issues";
+const PR_SELECT: &str = "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, \
+                         labels, merge_sha, created_at, updated_at, merged_at, draft FROM prs";
+
 pub struct AnvilStore {
     conn: Connection,
 }
@@ -133,8 +138,7 @@ impl AnvilStore {
     }
 
     pub fn open_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(Connection::open_in_memory()?)
     }
 
     /// SQLite's resolved filesystem path for the `main` database, or `None` for in-memory or temporary databases.
@@ -214,9 +218,17 @@ impl AnvilStore {
         retry_while_busy(&mut conn, deadline, |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA_SQL)?;
-            migrate_comment_anchors(&tx)?;
+            migrate_columns(
+                &tx,
+                "issue_comments",
+                &[("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")],
+            )?;
             migrate_prs(&tx)?;
-            migrate_repo_protection(&tx)?;
+            migrate_columns(
+                &tx,
+                "repo_protection",
+                &[("reject_co_authored_by", "INTEGER NOT NULL DEFAULT 0")],
+            )?;
             tx.commit()
         })?;
 
@@ -224,16 +236,33 @@ impl AnvilStore {
         Ok(Self { conn })
     }
 
+    fn query_vec<T, P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        p: P,
+        f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(p, f)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn query_opt<T, P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        p: P,
+        f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        Ok(self.conn.query_row(sql, p, f).optional()?)
+    }
+
     /// Cached `stats::RepoStats` JSON for `(repo, sha)` computed by stats `version`, with its compute time.
     pub(crate) fn get_repo_stats(&self, repo: &str, sha: &str, version: u32) -> Result<Option<(String, i64)>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT data, computed_at FROM repo_stats WHERE repo = ?1 AND sha = ?2 AND version = ?3",
-                params![repo, sha, version],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
+        self.query_opt(
+            "SELECT data, computed_at FROM repo_stats WHERE repo = ?1 AND sha = ?2 AND version = ?3",
+            params![repo, sha, version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     /// Store stats JSON for `(repo, sha)`, keeping only the `keep` most recently computed commits per repo.
@@ -253,151 +282,95 @@ impl AnvilStore {
     }
 
     #[must_use]
-    pub fn now_ts() -> i64 {
+    pub(crate) fn now_ts() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
     }
 
-    pub fn log_event(&self, repo: &str, kind: &str, actor: &str, data: &Value) -> Result<i64> {
-        let ts = Self::now_ts();
+    pub(crate) fn log_event(&self, repo: &str, kind: &str, actor: &str, data: &Value) -> Result<i64> {
         let raw = serde_json::to_string(data)?;
         self.conn.execute(
             "INSERT INTO events (ts, repo, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![ts, repo, kind, actor, raw],
+            params![Self::now_ts(), repo, kind, actor, raw],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn recent_events(&self, repo: Option<&str>, limit: usize) -> Result<Vec<ForgeEvent>> {
         let lim = i64::try_from(limit.min(500)).unwrap_or(100);
-        let mut out = Vec::new();
-        if let Some(r) = repo {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, ts, repo, kind, actor, data FROM events WHERE repo = ?1 ORDER BY seq DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![r, lim], row_to_event)?;
-            for row in rows {
-                out.push(row?);
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT seq, ts, repo, kind, actor, data FROM events ORDER BY seq DESC LIMIT ?1")?;
-            let rows = stmt.query_map(params![lim], row_to_event)?;
-            for row in rows {
-                out.push(row?);
-            }
-        }
-        Ok(out)
+        self.query_vec(
+            "SELECT seq, ts, repo, kind, actor, data FROM events WHERE (?1 IS NULL OR repo = ?1) ORDER BY seq DESC LIMIT ?2",
+            params![repo, lim],
+            row_to_event,
+        )
     }
 
     fn next_number(&self, repo: &str) -> Result<u64> {
-        let max_i: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(number), 0) FROM issues WHERE repo = ?1",
+        let max_n: i64 = self.conn.query_row(
+            "SELECT MAX(n) FROM (
+               SELECT COALESCE(MAX(number), 0) AS n FROM issues WHERE repo = ?1
+               UNION ALL
+               SELECT COALESCE(MAX(number), 0) AS n FROM prs WHERE repo = ?1
+             )",
             params![repo],
             |r| r.get(0),
         )?;
-        let max_p: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(number), 0) FROM prs WHERE repo = ?1",
-            params![repo],
-            |r| r.get(0),
-        )?;
-        Ok(u64::try_from(max_i.max(max_p) + 1).unwrap_or(1))
-    }
-
-    pub fn repo_counts(&self, repo: &str) -> Result<(u64, u64)> {
-        let open_issues: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM issues WHERE repo = ?1 AND LOWER(state) = 'open'",
-            params![repo],
-            |r| r.get(0),
-        )?;
-        let open_prs: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM prs WHERE repo = ?1 AND LOWER(state) = 'open'",
-            params![repo],
-            |r| r.get(0),
-        )?;
-        Ok((
-            u64::try_from(open_issues).unwrap_or(0),
-            u64::try_from(open_prs).unwrap_or(0),
-        ))
+        Ok(u64::try_from(max_n + 1).unwrap_or(1))
     }
 
     /// Return `(open_issues, open_prs)` for every repo that has at least one open issue or PR,
     /// using a single grouped SQL query instead of N per-repo round-trips.
     pub(crate) fn all_repo_counts(&self) -> Result<HashMap<String, (u64, u64)>> {
-        let mut stmt = self.conn.prepare(
+        let rows = self.query_vec(
             "SELECT repo, SUM(open_issues), SUM(open_prs)
              FROM (
                  SELECT repo, COUNT(*) AS open_issues, 0 AS open_prs
-                 FROM issues
-                 WHERE LOWER(state) = 'open'
-                 GROUP BY repo
+                 FROM issues WHERE LOWER(state) = 'open' GROUP BY repo
                  UNION ALL
                  SELECT repo, 0 AS open_issues, COUNT(*) AS open_prs
-                 FROM prs
-                 WHERE LOWER(state) = 'open'
-                 GROUP BY repo
+                 FROM prs WHERE LOWER(state) = 'open' GROUP BY repo
              )
              GROUP BY repo",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                        u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    ),
+                ))
+            },
         )?;
-        let rows = stmt.query_map([], |r| {
-            let repo: String = r.get(0)?;
-            let open_issues: i64 = r.get(1)?;
-            let open_prs: i64 = r.get(2)?;
-            Ok((
-                repo,
-                (
-                    u64::try_from(open_issues).unwrap_or(0),
-                    u64::try_from(open_prs).unwrap_or(0),
-                ),
-            ))
-        })?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (repo, counts) = row?;
-            out.insert(repo, counts);
-        }
-        Ok(out)
+        Ok(rows.into_iter().collect())
     }
 
     pub fn list_issues(&self, repo: &str, open_only: bool) -> Result<Vec<Issue>> {
-        let sql = if open_only {
-            "SELECT repo, number, title, body, state, labels, created_at, updated_at, closed_at
-             FROM issues WHERE repo = ?1 AND LOWER(state) = 'open' ORDER BY number DESC"
-        } else {
-            "SELECT repo, number, title, body, state, labels, created_at, updated_at, closed_at
-             FROM issues WHERE repo = ?1 ORDER BY number DESC"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![repo], row_to_issue)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let sql = format!("{ISSUE_SELECT} WHERE repo = ?1 AND (?2 = 0 OR LOWER(state) = 'open') ORDER BY number DESC");
+        self.query_vec(&sql, params![repo, i64::from(open_only)], row_to_issue)
     }
 
     pub fn get_issue(&self, repo: &str, number: u64) -> Result<Issue> {
-        self.conn
-            .query_row(
-                "SELECT repo, number, title, body, state, labels, created_at, updated_at, closed_at
-                 FROM issues WHERE repo = ?1 AND number = ?2",
-                params![repo, i64::try_from(number)?],
-                row_to_issue,
-            )
-            .optional()?
+        let sql = format!("{ISSUE_SELECT} WHERE repo = ?1 AND number = ?2");
+        self.query_opt(&sql, params![repo, i64::try_from(number)?], row_to_issue)?
             .ok_or_else(|| anyhow!("issue {repo} #{number} not found"))
     }
 
     pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
         let number = self.next_number(repo)?;
         let now = Self::now_ts();
-        let labels_json = serde_json::to_string(labels)?;
         self.conn.execute(
             "INSERT INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
              VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?6, NULL)",
-            params![repo, i64::try_from(number)?, title, body, labels_json, now],
+            params![
+                repo,
+                i64::try_from(number)?,
+                title,
+                body,
+                serde_json::to_string(labels)?,
+                now
+            ],
         )?;
         self.get_issue(repo, number)
     }
@@ -413,24 +386,15 @@ impl AnvilStore {
     ) -> Result<Issue> {
         let cur = self.get_issue(repo, number)?;
         let now = Self::now_ts();
-        let new_title = title.unwrap_or(&cur.title);
-        let new_body = body.unwrap_or(&cur.body);
         let new_state = state.map(str::to_lowercase).unwrap_or(cur.state);
-        let new_labels = labels
-            .map(serde_json::to_string)
-            .transpose()?
-            .unwrap_or(serde_json::to_string(&cur.labels)?);
-        let closed_at = if new_state == "closed" {
-            cur.closed_at.or(Some(now))
-        } else {
-            None
-        };
+        let new_labels = serde_json::to_string(labels.unwrap_or(&cur.labels))?;
+        let closed_at = (new_state == "closed").then(|| cur.closed_at.unwrap_or(now));
         self.conn.execute(
             "UPDATE issues SET title = ?1, body = ?2, state = ?3, labels = ?4, updated_at = ?5, closed_at = ?6
              WHERE repo = ?7 AND number = ?8",
             params![
-                new_title,
-                new_body,
+                title.unwrap_or(&cur.title),
+                body.unwrap_or(&cur.body),
                 new_state,
                 new_labels,
                 now,
@@ -443,29 +407,25 @@ impl AnvilStore {
     }
 
     pub fn list_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
-        let mut stmt = self.conn.prepare(
+        self.query_vec(
             "SELECT id, repo, number, author, body, created_at, file_path, line, side
              FROM issue_comments WHERE repo = ?1 AND number = ?2 ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map(params![repo, i64::try_from(number)?], |r| {
-            let line: Option<i64> = r.get(7)?;
-            Ok(IssueComment {
-                id: r.get(0)?,
-                repo: r.get(1)?,
-                number: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                author: r.get(3)?,
-                body: r.get(4)?,
-                created_at: r.get(5)?,
-                file_path: r.get(6)?,
-                line: line.and_then(|l| u64::try_from(l).ok()),
-                side: r.get(8)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            params![repo, i64::try_from(number)?],
+            |r| {
+                let line: Option<i64> = r.get(7)?;
+                Ok(IssueComment {
+                    id: r.get(0)?,
+                    repo: r.get(1)?,
+                    number: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    author: r.get(3)?,
+                    body: r.get(4)?,
+                    created_at: r.get(5)?,
+                    file_path: r.get(6)?,
+                    line: line.and_then(|l| u64::try_from(l).ok()),
+                    side: r.get(8)?,
+                })
+            },
+        )
     }
 
     /// Add a general comment, or with `anchor` an inline comment on one diff line (`anchor` is validated by the
@@ -494,9 +454,8 @@ impl AnvilStore {
                 anchor.map(|a| a.side.as_str()),
             ],
         )?;
-        let id = self.conn.last_insert_rowid();
         Ok(IssueComment {
-            id,
+            id: self.conn.last_insert_rowid(),
             repo: repo.to_string(),
             number,
             author: author.to_string(),
@@ -509,44 +468,24 @@ impl AnvilStore {
     }
 
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
-        let sql = if open_only {
-            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft
-             FROM prs WHERE repo = ?1 AND LOWER(state) = 'open' ORDER BY number DESC"
-        } else {
-            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft
-             FROM prs WHERE repo = ?1 ORDER BY number DESC"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![repo], row_to_pr)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let sql = format!("{PR_SELECT} WHERE repo = ?1 AND (?2 = 0 OR LOWER(state) = 'open') ORDER BY number DESC");
+        self.query_vec(&sql, params![repo, i64::from(open_only)], row_to_pr)
     }
 
     /// Whether PR `number` exists in `repo`; `Err` only for database failures.
     pub fn pr_exists(&self, repo: &str, number: u64) -> Result<bool> {
         Ok(self
-            .conn
-            .query_row(
+            .query_opt(
                 "SELECT 1 FROM prs WHERE repo = ?1 AND number = ?2",
                 params![repo, i64::try_from(number)?],
                 |_| Ok(()),
-            )
-            .optional()?
+            )?
             .is_some())
     }
 
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
-        self.conn
-            .query_row(
-                "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft
-                 FROM prs WHERE repo = ?1 AND number = ?2",
-                params![repo, i64::try_from(number)?],
-                row_to_pr,
-            )
-            .optional()?
+        let sql = format!("{PR_SELECT} WHERE repo = ?1 AND number = ?2");
+        self.query_opt(&sql, params![repo, i64::try_from(number)?], row_to_pr)?
             .ok_or_else(|| anyhow!("PR {repo} #{number} not found"))
     }
 
@@ -615,15 +554,11 @@ impl AnvilStore {
     }
 
     /// Compare-and-swap an open PR's `head_sha` from `old_sha` to `new_sha`.
-    ///
-    /// Returns `true` only for the caller that actually moved the row, so concurrent readers
-    /// that notice the same branch move emit a single `pr.synchronize` event.
     pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, old_sha: &str, new_sha: &str) -> Result<bool> {
-        let now = Self::now_ts();
         let changed = self.conn.execute(
             "UPDATE prs SET head_sha = ?1, updated_at = ?2
              WHERE repo = ?3 AND number = ?4 AND head_sha = ?5 AND LOWER(state) = 'open'",
-            params![new_sha, now, repo, i64::try_from(number)?, old_sha],
+            params![new_sha, Self::now_ts(), repo, i64::try_from(number)?, old_sha],
         )?;
         Ok(changed > 0)
     }
@@ -653,53 +588,47 @@ impl AnvilStore {
     }
 
     pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
-        let mut stmt = self.conn.prepare(
+        self.query_vec(
             "SELECT repo, sha, name, state, summary, updated_at FROM checks WHERE repo = ?1 AND sha = ?2 ORDER BY name ASC",
-        )?;
-        let rows = stmt.query_map(params![repo, sha], |r| {
-            Ok(CheckRun {
-                repo: r.get(0)?,
-                sha: r.get(1)?,
-                name: r.get(2)?,
-                state: r.get(3)?,
-                summary: r.get(4)?,
-                updated_at: r.get(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            params![repo, sha],
+            |r| {
+                Ok(CheckRun {
+                    repo: r.get(0)?,
+                    sha: r.get(1)?,
+                    name: r.get(2)?,
+                    state: r.get(3)?,
+                    summary: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            },
+        )
     }
 
     pub fn set_check(&self, repo: &str, sha: &str, name: &str, state: &str, summary: &str) -> Result<CheckRun> {
         let now = Self::now_ts();
+        let state = state.to_lowercase();
         self.conn.execute(
-            "INSERT INTO checks (repo, sha, name, state, summary, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO checks (repo, sha, name, state, summary, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(repo, sha, name) DO UPDATE SET state = excluded.state, summary = excluded.summary, updated_at = excluded.updated_at",
-            params![repo, sha, name, state.to_lowercase(), summary, now],
+            params![repo, sha, name, state, summary, now],
         )?;
         Ok(CheckRun {
             repo: repo.to_string(),
             sha: sha.to_string(),
             name: name.to_string(),
-            state: state.to_lowercase(),
+            state,
             summary: summary.to_string(),
             updated_at: now,
         })
     }
 
     pub fn add_webhook(&self, url: &str, repo: Option<&str>, events: &[String], secret: &str) -> Result<WebhookSub> {
-        let evs = serde_json::to_string(events)?;
         self.conn.execute(
             "INSERT INTO webhooks (url, repo, events, secret, active) VALUES (?1, ?2, ?3, ?4, 1)",
-            params![url, repo, evs, secret],
+            params![url, repo, serde_json::to_string(events)?, secret],
         )?;
-        let id = self.conn.last_insert_rowid();
         Ok(WebhookSub {
-            id,
+            id: self.conn.last_insert_rowid(),
             url: url.to_string(),
             repo: repo.map(ToString::to_string),
             events: events.to_vec(),
@@ -708,101 +637,81 @@ impl AnvilStore {
     }
 
     pub fn list_webhooks(&self) -> Result<Vec<WebhookSub>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, url, repo, events, active FROM webhooks ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |r| {
-            let ev_raw: String = r.get(3)?;
-            let events: Vec<String> = serde_json::from_str(&ev_raw).unwrap_or_default();
-            Ok(WebhookSub {
-                id: r.get(0)?,
-                url: r.get(1)?,
-                repo: r.get(2)?,
-                events,
-                active: r.get::<_, i64>(4)? != 0,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.query_vec(
+            "SELECT id, url, repo, events, active FROM webhooks ORDER BY id ASC",
+            [],
+            |r| {
+                let ev_raw: String = r.get(3)?;
+                Ok(WebhookSub {
+                    id: r.get(0)?,
+                    url: r.get(1)?,
+                    repo: r.get(2)?,
+                    events: serde_json::from_str(&ev_raw).unwrap_or_default(),
+                    active: r.get::<_, i64>(4)? != 0,
+                })
+            },
+        )
     }
 
-    pub fn matching_webhooks(&self, repo: &str, event: &str) -> Result<Vec<(String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT url, secret, repo, events FROM webhooks WHERE active = 1")?;
-        let rows = stmt.query_map([], |r| {
-            let url: String = r.get(0)?;
-            let secret: String = r.get(1)?;
-            let sub_repo: Option<String> = r.get(2)?;
-            let ev_raw: String = r.get(3)?;
-            Ok((url, secret, sub_repo, ev_raw))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (url, secret, sub_repo, ev_raw) = row?;
-            if let Some(sr) = sub_repo {
-                if sr != repo {
-                    continue;
+    pub(crate) fn matching_webhooks(&self, repo: &str, event: &str) -> Result<Vec<(String, String)>> {
+        let rows = self.query_vec(
+            "SELECT url, secret, repo, events FROM webhooks WHERE active = 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, sub_repo, ev_raw)| {
+                sub_repo.as_deref().is_none_or(|sr| sr == repo) && {
+                    let events: Vec<String> = serde_json::from_str(ev_raw).unwrap_or_default();
+                    events.is_empty() || events.iter().any(|e| e == "*" || e == event)
                 }
-            }
-            let events: Vec<String> = serde_json::from_str(&ev_raw).unwrap_or_default();
-            if events.is_empty() || events.iter().any(|e| e == "*" || e == event) {
-                out.push((url, secret));
-            }
-        }
-        Ok(out)
+            })
+            .map(|(url, secret, _, _)| (url, secret))
+            .collect())
     }
 
     pub fn remove_webhook(&self, id: i64) -> Result<bool> {
-        let n = self.conn.execute("DELETE FROM webhooks WHERE id = ?1", params![id])?;
-        Ok(n > 0)
+        Ok(self.conn.execute("DELETE FROM webhooks WHERE id = ?1", params![id])? > 0)
     }
 
     pub fn create_agent_key(&self, name: &str) -> Result<String> {
-        let now = Self::now_ts();
         let raw_token = mint_token("anv_")?;
-        let hash = sha256_hex(&raw_token);
         self.conn.execute(
-            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at)
-             VALUES (?1, ?2, ?3, NULL)
+            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at) VALUES (?1, ?2, ?3, NULL)
              ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at, revoked_at = NULL",
-            params![name, hash, now],
+            params![name, sha256_hex(&raw_token), Self::now_ts()],
         )?;
         Ok(raw_token)
     }
 
     pub fn verify_agent_key(&self, token: &str) -> Result<Option<String>> {
-        let hash = sha256_hex(token);
-        let res = self
-            .conn
-            .query_row(
-                "SELECT name FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
-                params![hash],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(res)
+        self.query_opt(
+            "SELECT name FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
+            params![sha256_hex(token)],
+            |r| r.get(0),
+        )
     }
 
     pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, created_at, revoked_at FROM agent_keys ORDER BY name ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(AgentKeyInfo {
-                name: r.get(0)?,
-                created_at: r.get(1)?,
-                revoked_at: r.get(2)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.query_vec(
+            "SELECT name, created_at, revoked_at FROM agent_keys ORDER BY name ASC",
+            [],
+            |r| {
+                Ok(AgentKeyInfo {
+                    name: r.get(0)?,
+                    created_at: r.get(1)?,
+                    revoked_at: r.get(2)?,
+                })
+            },
+        )
     }
 
     pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
@@ -815,24 +724,21 @@ impl AnvilStore {
 
     /// Stored protection for `repo` and its owner token hash, or `None` when the repo runs on defaults.
     pub(crate) fn get_protection(&self, repo: &str) -> Result<Option<(BranchProtection, Option<String>)>> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT protected_branches, require_checks, owner_token_hash, reject_co_authored_by, updated_at
-                 FROM repo_protection WHERE repo = ?1",
-                params![repo],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((branches, checks, owner_token_hash, reject_co_authored_by, updated_at)) = row else {
+        let Some((branches, checks, owner_token_hash, reject, updated_at)) = self.query_opt(
+            "SELECT protected_branches, require_checks, owner_token_hash, reject_co_authored_by, updated_at
+             FROM repo_protection WHERE repo = ?1",
+            params![repo],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )?
+        else {
             return Ok(None);
         };
         let protection = BranchProtection {
@@ -840,7 +746,7 @@ impl AnvilStore {
             protected_branches: serde_json::from_str(&branches).context("corrupt protected_branches")?,
             require_checks: serde_json::from_str(&checks).context("corrupt require_checks")?,
             owner_token_set: owner_token_hash.is_some(),
-            reject_co_authored_by: reject_co_authored_by != 0,
+            reject_co_authored_by: reject != 0,
             updated_at: Some(updated_at),
         };
         Ok(Some((protection, owner_token_hash)))
@@ -1277,28 +1183,9 @@ fn retry_while_busy<T>(
     }
 }
 
-/// Additive migration: older databases get the nullable inline-comment anchor columns; existing rows stay general
-/// comments (all three `NULL`).
-fn migrate_comment_anchors(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
-    migrate_columns(
-        tx,
-        "issue_comments",
-        &[("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")],
-    )
-}
-
 /// Additive migration: older databases get `draft` on `prs` defaulting to ready (`0`).
 fn migrate_prs(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     migrate_columns(tx, "prs", &[("draft", "INTEGER NOT NULL DEFAULT 0")])
-}
-
-/// Additive migration: older databases get `reject_co_authored_by` on `repo_protection` defaulting to off (`0`).
-fn migrate_repo_protection(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
-    migrate_columns(
-        tx,
-        "repo_protection",
-        &[("reject_co_authored_by", "INTEGER NOT NULL DEFAULT 0")],
-    )
 }
 
 /// Add any missing `columns` to `table` inside the caller's `BEGIN IMMEDIATE` transaction so concurrent openers
@@ -1344,14 +1231,13 @@ fn map_v1_fleet(fleet: &str) -> &str {
 
 fn row_to_issue(r: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
     let labels_raw: String = r.get(5)?;
-    let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
     Ok(Issue {
         repo: r.get(0)?,
         number: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
         title: r.get(2)?,
         body: r.get(3)?,
         state: r.get(4)?,
-        labels,
+        labels: serde_json::from_str(&labels_raw).unwrap_or_default(),
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
         closed_at: r.get(8)?,
@@ -1360,7 +1246,6 @@ fn row_to_issue(r: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
 
 fn row_to_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PullRequest> {
     let labels_raw: String = r.get(9)?;
-    let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
     let issue_opt: Option<i64> = r.get(2)?;
     Ok(PullRequest {
         repo: r.get(0)?,
@@ -1373,7 +1258,7 @@ fn row_to_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PullRequest> {
         head_sha: r.get(7)?,
         state: r.get(8)?,
         draft: r.get::<_, i64>(14)? != 0,
-        labels,
+        labels: serde_json::from_str(&labels_raw).unwrap_or_default(),
         merge_sha: r.get(10)?,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
@@ -1383,14 +1268,13 @@ fn row_to_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PullRequest> {
 
 fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ForgeEvent> {
     let data_raw: String = r.get(5)?;
-    let data: Value = serde_json::from_str(&data_raw).unwrap_or(Value::Null);
     Ok(ForgeEvent {
         seq: r.get(0)?,
         ts: r.get(1)?,
         repo: r.get(2)?,
         kind: r.get(3)?,
         actor: r.get(4)?,
-        data,
+        data: serde_json::from_str(&data_raw).unwrap_or(Value::Null),
     })
 }
 
@@ -1464,6 +1348,27 @@ mod tests {
             .get_protection("legacy")?
             .ok_or_else(|| anyhow!("expected updated legacy row"))?;
         assert!(updated.reject_co_authored_by);
+        Ok(())
+    }
+
+    #[test]
+    fn imports_drover_v1_and_maps_fleet_and_state() -> Result<()> {
+        let v1 = make_v1_db(
+            "maps-fleet-state",
+            "INSERT INTO issues VALUES ('drover', 1, 'old', 'b', 'OPEN', '[]', 10, 10, NULL), ('anvil', 2, 'cur', '', 'CLOSED', '[\"bug\"]', 11, 12, 12);
+             INSERT INTO issue_comments VALUES (7, 'drover', 1, 'alice', 'hi', 15);
+             INSERT INTO prs VALUES ('drover', 3, 1, 'feat', 'main', 'pr', '', 'abc', 'MERGED', '[]', 'def', 20, 21, 21);",
+        )?;
+
+        let mut store = AnvilStore::open_memory()?;
+        let summary = store.import_from_drover_v1(&v1.0)?;
+
+        assert_eq!((summary.issues, summary.comments, summary.prs), (2, 1, 1));
+        let issue = store.get_issue("drover-archive", 1)?;
+        assert_eq!((issue.title.as_str(), issue.state.as_str()), ("old", "open"));
+        assert_eq!(store.get_issue("anvil", 2)?.state, "closed");
+        assert_eq!(store.list_comments("drover-archive", 1)?.len(), 1);
+        assert_eq!(store.get_pr("drover-archive", 3)?.state, "merged");
         Ok(())
     }
 
