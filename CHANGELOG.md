@@ -27,6 +27,11 @@ All notable changes to this project are documented here. The format follows
   identity (`ANVIL_COMMIT_NAME`/`ANVIL_COMMIT_EMAIL` override it) instead of `anvil <anvil@local>` (#20).
 - anvil is now dual-licensed `MIT OR Apache-2.0`, and the crates name their repository (#17).
 
+### Removed
+
+- The one-shot `anvil import-drover` CLI subcommand and its Drover v1 SQLite importer (`import_from_drover_v1`,
+  `ImportSummary`) (#57).
+
 ## [0.1.0]
 
 The first version: a headless local git forge in one binary.

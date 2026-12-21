@@ -61,7 +61,6 @@ dependencies = [
  "anyhow",
  "clap",
  "farrier-service",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",

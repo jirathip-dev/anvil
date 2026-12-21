@@ -163,11 +163,3 @@ anvil self-update [--channel main|staging] [--tag TAG] [--dry-run] [--force] [--
   is the release's, unless `--force`.
 - `--ui-dir` also installs the newest `anvil-ui-dist.tar.gz` from `jirathip-dev/anvil-ui` into that directory
   (`index.html` at the tarball's root or under one leading `dist/`).
-
-## Import
-
-```sh
-anvil import-drover <v1-state.db>
-```
-
-Imports issues, comments and PRs from a drover v1 SQLite state file and prints a summary.

@@ -54,10 +54,6 @@ enum Cmd {
     Webhook(WebhookCmd),
     #[command(subcommand)]
     Key(KeyCmd),
-    /// Import issues, comments, and PRs from a Drover v1 SQLite state.db
-    ImportDrover {
-        v1_db: PathBuf,
-    },
     Serve {
         #[arg(long, default_value = "127.0.0.1:7781")]
         bind: String,
@@ -489,7 +485,6 @@ fn run_ops(svc: &AnvilService, cmd: Cmd) -> Result<()> {
             println!("revoked={}", svc.revoke_agent_key(&name)?);
             Ok(())
         }
-        Cmd::ImportDrover { v1_db } => print_json(&svc.import_from_drover_v1(&v1_db)?),
         Cmd::Mcp => anvil_server::mcp::serve_stdio(svc),
         Cmd::Repos(_) | Cmd::Issues(_) | Cmd::Prs(_) | Cmd::Serve { .. } | Cmd::SelfUpdate(_) | Cmd::Timer(_) => Ok(()),
     }

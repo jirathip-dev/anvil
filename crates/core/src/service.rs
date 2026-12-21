@@ -2,14 +2,14 @@ use crate::browse::{BrowseError, BrowseResult};
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, ImportSummary, Issue, IssueComment, LineAnchor,
-    PullRequest, RepoInfo, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, Issue, IssueComment, LineAnchor, PullRequest,
+    RepoInfo, WebhookSub,
 };
 use crate::stats::{self, ChecksSummary, RepoStats, StatsReport, STATS_VERSION};
 use crate::{browse, db, diff_lines, protect, webhook};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, LazyLock, Mutex};
@@ -86,21 +86,18 @@ impl std::fmt::Display for DraftMergeError {
 
 impl std::error::Error for DraftMergeError {}
 
-/// Returned by [`AnvilService::update_pr`], [`AnvilService::merge_pr`], or
-/// [`AnvilService::import_from_drover_v1`] when a PR's lock cannot be acquired within the
-/// contention timeout or is already held by an enclosing merge hook.
+/// Returned by [`AnvilService::update_pr`] or [`AnvilService::merge_pr`] when a PR's lock cannot
+/// be acquired within the contention timeout or is already held by an enclosing merge hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrLockBusyError {
-    target: Option<(String, u64)>,
+    repo: String,
+    number: u64,
     detail: String,
 }
 
 impl std::fmt::Display for PrLockBusyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.target {
-            Some((repo, number)) => write!(f, "PR {repo} #{number} is busy: {}", self.detail),
-            None => write!(f, "PR import lock is busy: {}", self.detail),
-        }
+        write!(f, "PR {} #{} is busy: {}", self.repo, self.number, self.detail)
     }
 }
 
@@ -112,10 +109,6 @@ const DEFAULT_PR_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Internal env var propagated to Git hooks during `merge_pr` carrying active PR lock file paths
 /// so a synchronous hook attempting to mutate the same PR fails fast instead of waiting for timeout.
 const ACTIVE_PR_LOCK_ENV: &str = "ANVIL_ACTIVE_PR_LOCK";
-
-/// Gate lock file inside `<canonical_db>.pr-locks/` coordinating bulk imports with per-PR locks.
-/// The leading `.` guarantees it never collides with a valid repository name.
-const IMPORT_GATE_LOCK_FILE: &str = ".import.lock";
 
 /// Initial and maximum polling backoff when waiting on a contended file lock.
 const FILE_LOCK_INIT_BACKOFF: Duration = Duration::from_millis(2);
@@ -153,8 +146,7 @@ impl AnvilService {
         })
     }
 
-    /// Override the maximum time [`Self::update_pr`], [`Self::merge_pr`], and
-    /// [`Self::import_from_drover_v1`] wait for a contended PR lock.
+    /// Override the maximum time [`Self::update_pr`] and [`Self::merge_pr`] wait for a contended PR lock.
     #[must_use]
     pub fn with_pr_lock_timeout(mut self, timeout: Duration) -> Self {
         self.pr_lock_timeout = timeout;
@@ -877,28 +869,6 @@ impl AnvilService {
     pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
         self.with_store(|s| s.revoke_agent_key(name))
     }
-
-    pub fn import_from_drover_v1(&self, v1_db: &Path) -> Result<ImportSummary> {
-        let data = db::V1ImportData::load(v1_db)?;
-        let candidates = data.lockable_pr_keys();
-        let deadline = lock_deadline(self.pr_lock_timeout);
-        let mut to_probe = self.with_store(|s| s.open_pr_keys_in(&candidates))?;
-        loop {
-            let gate = self.pr_locks.lock_import_gate(self.pr_lock_timeout, deadline)?;
-            if let Some((repo, number)) = self.pr_locks.find_busy_pr(&to_probe)? {
-                drop(gate);
-                self.pr_locks
-                    .wait_pr_unlocked(&repo, number, self.pr_lock_timeout, deadline)?;
-                continue;
-            }
-            match self.with_store(|s| s.apply_drover_v1_import(&data, &to_probe))? {
-                db::V1ImportOutcome::Imported(summary) => return Ok(summary),
-                db::V1ImportOutcome::NeedPrLocks(missing) => {
-                    to_probe.extend(missing);
-                }
-            }
-        }
-    }
 }
 
 /// `repo`'s stored protection and owner token hash, or the defaults when nothing is stored.
@@ -935,22 +905,17 @@ fn validate_pr_mergeable(pr: &PullRequest, allow_main: bool) -> Result<()> {
 
 fn pr_lock_timeout_err(repo: &str, number: u64, timeout: Duration) -> anyhow::Error {
     anyhow::Error::new(PrLockBusyError {
-        target: Some((repo.to_string(), number)),
+        repo: repo.to_string(),
+        number,
         detail: format!("timed out after {}ms waiting for PR lock", timeout.as_millis()),
     })
 }
 
 fn pr_lock_enclosing_err(repo: &str, number: u64) -> anyhow::Error {
     anyhow::Error::new(PrLockBusyError {
-        target: Some((repo.to_string(), number)),
+        repo: repo.to_string(),
+        number,
         detail: "lock is already held by an enclosing merge".to_string(),
-    })
-}
-
-fn import_gate_timeout_err(timeout: Duration) -> anyhow::Error {
-    anyhow::Error::new(PrLockBusyError {
-        target: None,
-        detail: format!("timed out after {}ms waiting for import lock", timeout.as_millis()),
     })
 }
 
@@ -967,45 +932,14 @@ fn child_active_pr_lock_env(lock_path: &Path) -> Option<OsString> {
     std::env::join_paths(paths).ok()
 }
 
-#[derive(Default)]
-struct MemoryLockState {
-    held_prs: HashSet<(u64, String, u64)>,
-    import_gates: HashSet<u64>,
-}
-
 /// Per-PR in-process lock table used by private and shared in-memory [`AnvilService`] instances.
 #[derive(Default)]
 struct MemoryPrLocks {
-    state: Mutex<MemoryLockState>,
+    held: Mutex<HashSet<(u64, String, u64)>>,
     notify: Condvar,
 }
 
 impl MemoryPrLocks {
-    fn wait_while(
-        &self,
-        deadline: Instant,
-        mut blocked: impl FnMut(&MemoryLockState) -> bool,
-        timeout_err: impl FnOnce() -> anyhow::Error,
-    ) -> Result<std::sync::MutexGuard<'_, MemoryLockState>> {
-        let mut state = self.state.lock().map_err(|_| anyhow!("PR lock poisoned"))?;
-        while blocked(&state) {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(timeout_err());
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (guard, wait_res) = self
-                .notify
-                .wait_timeout(state, remaining)
-                .map_err(|_| anyhow!("PR lock poisoned"))?;
-            state = guard;
-            if wait_res.timed_out() && blocked(&state) {
-                return Err(timeout_err());
-            }
-        }
-        Ok(state)
-    }
-
     fn lock_until(
         &self,
         db_id: u64,
@@ -1015,48 +949,24 @@ impl MemoryPrLocks {
         deadline: Instant,
     ) -> Result<MemoryLockGuard<'_>> {
         let key = (db_id, repo.to_string(), number);
-        let mut state = self.wait_while(
-            deadline,
-            |s| s.held_prs.contains(&key) || s.import_gates.contains(&db_id),
-            || pr_lock_timeout_err(repo, number, timeout),
-        )?;
-        state.held_prs.insert(key.clone());
+        let mut held = self.held.lock().map_err(|_| anyhow!("PR lock poisoned"))?;
+        while held.contains(&key) {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(pr_lock_timeout_err(repo, number, timeout));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, wait_res) = self
+                .notify
+                .wait_timeout(held, remaining)
+                .map_err(|_| anyhow!("PR lock poisoned"))?;
+            held = guard;
+            if wait_res.timed_out() && held.contains(&key) {
+                return Err(pr_lock_timeout_err(repo, number, timeout));
+            }
+        }
+        held.insert(key.clone());
         Ok(MemoryLockGuard { locks: self, key })
-    }
-
-    fn lock_import_gate(&self, db_id: u64, timeout: Duration, deadline: Instant) -> Result<MemoryImportGateGuard<'_>> {
-        let mut state = self.wait_while(
-            deadline,
-            |s| s.import_gates.contains(&db_id),
-            || import_gate_timeout_err(timeout),
-        )?;
-        state.import_gates.insert(db_id);
-        Ok(MemoryImportGateGuard { locks: self, db_id })
-    }
-
-    fn find_busy_pr(&self, db_id: u64, prs: &BTreeSet<(String, u64)>) -> Result<Option<(String, u64)>> {
-        let state = self.state.lock().map_err(|_| anyhow!("PR lock poisoned"))?;
-        Ok(prs
-            .iter()
-            .find(|(repo, number)| state.held_prs.contains(&(db_id, repo.clone(), *number)))
-            .cloned())
-    }
-
-    fn wait_pr_unlocked(
-        &self,
-        db_id: u64,
-        repo: &str,
-        number: u64,
-        timeout: Duration,
-        deadline: Instant,
-    ) -> Result<()> {
-        let key = (db_id, repo.to_string(), number);
-        let _state = self.wait_while(
-            deadline,
-            |s| s.held_prs.contains(&key),
-            || pr_lock_timeout_err(repo, number, timeout),
-        )?;
-        Ok(())
     }
 }
 
@@ -1067,22 +977,8 @@ struct MemoryLockGuard<'a> {
 
 impl Drop for MemoryLockGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.locks.state.lock() {
-            state.held_prs.remove(&self.key);
-            self.locks.notify.notify_all();
-        }
-    }
-}
-
-struct MemoryImportGateGuard<'a> {
-    locks: &'a MemoryPrLocks,
-    db_id: u64,
-}
-
-impl Drop for MemoryImportGateGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.locks.state.lock() {
-            state.import_gates.remove(&self.db_id);
+        if let Ok(mut held) = self.locks.held.lock() {
+            held.remove(&self.key);
             self.locks.notify.notify_all();
         }
     }
@@ -1096,8 +992,7 @@ static SHARED_MEMORY_LOCKS: LazyLock<MemoryPrLocks> = LazyLock::new(MemoryPrLock
 /// Backing store for per-PR locks, keyed to SQLite's resolved database file rather than `forge_dir`
 /// or the caller's raw path spelling.
 enum PrLockBackend {
-    /// Cross-process lock files under `<canonical_db>.pr-locks/`: per-PR `<repo>/<number>.lock`
-    /// plus a single `.import.lock` gate coordinating bulk imports with bounded file descriptors.
+    /// Cross-process lock files under `<canonical_db>.pr-locks/<repo>/<number>.lock`.
     File(PathBuf),
     /// Per-service in-process locks for private [`AnvilService::open_memory`] stores.
     Memory(MemoryPrLocks),
@@ -1120,11 +1015,6 @@ impl PrLockGuard<'_> {
     }
 }
 
-enum ImportGateGuard<'a> {
-    File { _file: std::fs::File },
-    Memory { _guard: MemoryImportGateGuard<'a> },
-}
-
 fn pr_lock_dir(db_path: &Path) -> PathBuf {
     let canonical = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
     let mut dir = canonical.into_os_string();
@@ -1142,40 +1032,29 @@ fn create_lock_file(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("opening lock {}", path.display()))
 }
 
-fn open_existing_lock_file(path: &Path) -> Result<Option<std::fs::File>> {
-    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("opening lock {}", path.display())),
-    }
-}
-
 fn poll_file_lock(
     file: &std::fs::File,
-    exclusive: bool,
     lock_path: &Path,
+    repo: &str,
+    number: u64,
+    timeout: Duration,
     deadline: Instant,
-    mut on_would_block: impl FnMut() -> Result<()>,
-    timeout_err: impl FnOnce() -> anyhow::Error,
 ) -> Result<()> {
     let mut backoff = FILE_LOCK_INIT_BACKOFF;
     loop {
-        let attempt = if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        };
-        match attempt {
+        match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(std::fs::TryLockError::Error(err)) => {
                 return Err(err).with_context(|| format!("acquiring lock {}", lock_path.display()));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                on_would_block()?;
+                if is_enclosing_pr_lock(lock_path) {
+                    return Err(pr_lock_enclosing_err(repo, number));
+                }
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(timeout_err());
+                    return Err(pr_lock_timeout_err(repo, number, timeout));
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(backoff.min(remaining));
@@ -1196,96 +1075,11 @@ fn acquire_file_pr_lock(
     std::fs::create_dir_all(&repo_dir).with_context(|| format!("creating PR lock dir {}", repo_dir.display()))?;
     let lock_path = repo_dir.join(format!("{number}.lock"));
     let file = create_lock_file(&lock_path)?;
-    poll_file_lock(
-        &file,
-        true,
-        &lock_path,
-        deadline,
-        || {
-            if is_enclosing_pr_lock(&lock_path) {
-                Err(pr_lock_enclosing_err(repo, number))
-            } else {
-                Ok(())
-            }
-        },
-        || pr_lock_timeout_err(repo, number, timeout),
-    )?;
-    let guard = PrLockGuard::File {
+    poll_file_lock(&file, &lock_path, repo, number, timeout, deadline)?;
+    Ok(PrLockGuard::File {
         _file: file,
         path: lock_path,
-    };
-    // Fence on the shared import gate so a PR operation that acquired its lock after an import's
-    // probe waits for that import's transaction to commit before reading PR state.
-    let gate_path = lock_dir.join(IMPORT_GATE_LOCK_FILE);
-    if let Some(gate_file) = open_existing_lock_file(&gate_path)? {
-        poll_file_lock(
-            &gate_file,
-            false,
-            &gate_path,
-            deadline,
-            || Ok(()),
-            || pr_lock_timeout_err(repo, number, timeout),
-        )?;
-    }
-    Ok(guard)
-}
-
-fn acquire_file_import_gate(lock_dir: &Path, timeout: Duration, deadline: Instant) -> Result<ImportGateGuard<'static>> {
-    std::fs::create_dir_all(lock_dir).with_context(|| format!("creating PR lock dir {}", lock_dir.display()))?;
-    let gate_path = lock_dir.join(IMPORT_GATE_LOCK_FILE);
-    let file = create_lock_file(&gate_path)?;
-    poll_file_lock(
-        &file,
-        true,
-        &gate_path,
-        deadline,
-        || Ok(()),
-        || import_gate_timeout_err(timeout),
-    )?;
-    Ok(ImportGateGuard::File { _file: file })
-}
-
-fn probe_file_pr_lock(lock_dir: &Path, repo: &str, number: u64) -> Result<bool> {
-    let lock_path = lock_dir.join(repo).join(format!("{number}.lock"));
-    let Some(file) = open_existing_lock_file(&lock_path)? else {
-        return Ok(false);
-    };
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(false),
-            Err(std::fs::TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(std::fs::TryLockError::Error(err)) => {
-                return Err(err).with_context(|| format!("probing PR lock {}", lock_path.display()));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if is_enclosing_pr_lock(&lock_path) {
-                    return Err(pr_lock_enclosing_err(repo, number));
-                }
-                return Ok(true);
-            }
-        }
-    }
-}
-
-fn wait_file_pr_unlocked(lock_dir: &Path, repo: &str, number: u64, timeout: Duration, deadline: Instant) -> Result<()> {
-    let lock_path = lock_dir.join(repo).join(format!("{number}.lock"));
-    let Some(file) = open_existing_lock_file(&lock_path)? else {
-        return Ok(());
-    };
-    poll_file_lock(
-        &file,
-        true,
-        &lock_path,
-        deadline,
-        || {
-            if is_enclosing_pr_lock(&lock_path) {
-                Err(pr_lock_enclosing_err(repo, number))
-            } else {
-                Ok(())
-            }
-        },
-        || pr_lock_timeout_err(repo, number, timeout),
-    )
+    })
 }
 
 impl PrLockBackend {
@@ -1297,7 +1091,7 @@ impl PrLockBackend {
     }
 
     fn lock(&self, repo: &str, number: u64, timeout: Duration) -> Result<PrLockGuard<'_>> {
-        self.lock_until(repo, number, timeout, lock_deadline(timeout))
+        self.lock_until(repo, number, timeout, Instant::now() + timeout)
     }
 
     fn lock_until(&self, repo: &str, number: u64, timeout: Duration, deadline: Instant) -> Result<PrLockGuard<'_>> {
@@ -1311,91 +1105,5 @@ impl PrLockBackend {
             }),
             Self::File(lock_dir) => acquire_file_pr_lock(lock_dir, repo, number, timeout, deadline),
         }
-    }
-
-    fn lock_import_gate(&self, timeout: Duration, deadline: Instant) -> Result<ImportGateGuard<'_>> {
-        match self {
-            Self::Memory(locks) => Ok(ImportGateGuard::Memory {
-                _guard: locks.lock_import_gate(0, timeout, deadline)?,
-            }),
-            Self::SharedMemory(db_id) => Ok(ImportGateGuard::Memory {
-                _guard: SHARED_MEMORY_LOCKS.lock_import_gate(*db_id, timeout, deadline)?,
-            }),
-            Self::File(lock_dir) => acquire_file_import_gate(lock_dir, timeout, deadline),
-        }
-    }
-
-    fn find_busy_pr(&self, prs: &BTreeSet<(String, u64)>) -> Result<Option<(String, u64)>> {
-        for (repo, _) in prs {
-            git::validate_repo_name(repo)?;
-        }
-        match self {
-            Self::Memory(locks) => locks.find_busy_pr(0, prs),
-            Self::SharedMemory(db_id) => SHARED_MEMORY_LOCKS.find_busy_pr(*db_id, prs),
-            Self::File(lock_dir) => {
-                for (repo, number) in prs {
-                    if probe_file_pr_lock(lock_dir, repo, *number)? {
-                        return Ok(Some((repo.clone(), *number)));
-                    }
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    fn wait_pr_unlocked(&self, repo: &str, number: u64, timeout: Duration, deadline: Instant) -> Result<()> {
-        git::validate_repo_name(repo)?;
-        match self {
-            Self::Memory(locks) => locks.wait_pr_unlocked(0, repo, number, timeout, deadline),
-            Self::SharedMemory(db_id) => SHARED_MEMORY_LOCKS.wait_pr_unlocked(*db_id, repo, number, timeout, deadline),
-            Self::File(lock_dir) => wait_file_pr_unlocked(lock_dir, repo, number, timeout, deadline),
-        }
-    }
-}
-
-fn lock_deadline(timeout: Duration) -> Instant {
-    Instant::now() + timeout
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_import_gate_serializes_pr_locks(backend: &PrLockBackend, label: &str) -> Result<()> {
-        let short = Duration::from_millis(40);
-        let gate = backend.lock_import_gate(short, lock_deadline(short))?;
-        let busy = backend
-            .lock("demo", 1, short)
-            .err()
-            .ok_or_else(|| anyhow!("PR lock unexpectedly bypassed active {label} import gate"))?;
-        assert!(busy.is::<PrLockBusyError>(), "expected PrLockBusyError, got: {busy:#}");
-
-        drop(gate);
-        let pr_lock = backend.lock("demo", 1, short)?;
-        let gate2 = backend.lock_import_gate(short, lock_deadline(short))?;
-        assert_eq!(
-            backend.find_busy_pr(&BTreeSet::from([("demo".to_string(), 1), ("demo".to_string(), 2)]))?,
-            Some(("demo".to_string(), 1))
-        );
-        assert_eq!(backend.find_busy_pr(&BTreeSet::from([("demo".to_string(), 2)]))?, None);
-        drop(gate2);
-        drop(pr_lock);
-        Ok(())
-    }
-
-    #[test]
-    fn import_gate_blocks_new_file_pr_lock_until_released() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("anvil-gate-file-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        let backend = PrLockBackend::File(dir.clone());
-        let outcome = assert_import_gate_serializes_pr_locks(&backend, "file");
-        drop(std::fs::remove_dir_all(&dir));
-        outcome
-    }
-
-    #[test]
-    fn import_gate_blocks_new_memory_pr_lock_until_released() -> Result<()> {
-        let backend = PrLockBackend::Memory(MemoryPrLocks::default());
-        assert_import_gate_serializes_pr_locks(&backend, "memory")
     }
 }

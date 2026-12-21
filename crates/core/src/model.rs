@@ -108,13 +108,6 @@ pub struct AgentKeyInfo {
     pub revoked_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportSummary {
-    pub issues: usize,
-    pub comments: usize,
-    pub prs: usize,
-}
-
 /// Per-repo branch protection: enforced on push by the bare repo's `pre-receive` hook and on `merge_pr`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchProtection {
