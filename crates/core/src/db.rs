@@ -7,6 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -231,6 +232,44 @@ impl AnvilStore {
             u64::try_from(open_issues).unwrap_or(0),
             u64::try_from(open_prs).unwrap_or(0),
         ))
+    }
+
+    /// Return `(open_issues, open_prs)` for every repo that has at least one open issue or PR,
+    /// using a single grouped SQL query instead of N per-repo round-trips.
+    pub(crate) fn all_repo_counts(&self) -> Result<HashMap<String, (u64, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT repo, SUM(open_issues), SUM(open_prs)
+             FROM (
+                 SELECT repo, COUNT(*) AS open_issues, 0 AS open_prs
+                 FROM issues
+                 WHERE LOWER(state) = 'open'
+                 GROUP BY repo
+                 UNION ALL
+                 SELECT repo, 0 AS open_issues, COUNT(*) AS open_prs
+                 FROM prs
+                 WHERE LOWER(state) = 'open'
+                 GROUP BY repo
+             )
+             GROUP BY repo",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let repo: String = r.get(0)?;
+            let open_issues: i64 = r.get(1)?;
+            let open_prs: i64 = r.get(2)?;
+            Ok((
+                repo,
+                (
+                    u64::try_from(open_issues).unwrap_or(0),
+                    u64::try_from(open_prs).unwrap_or(0),
+                ),
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (repo, counts) = row?;
+            out.insert(repo, counts);
+        }
+        Ok(out)
     }
 
     pub fn list_issues(&self, repo: &str, open_only: bool) -> Result<Vec<Issue>> {

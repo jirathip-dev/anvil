@@ -176,12 +176,7 @@ pub struct StatsReport {
 /// Resolve `git_ref` (the repo's default branch when `None` or empty) to `(ref, commit sha)`.
 pub(crate) fn resolve(forge_dir: &Path, repo: &str, git_ref: Option<&str>) -> BrowseResult<(String, String)> {
     let repo = Repo::open(forge_dir, repo)?;
-    let git_ref = git_ref
-        .map(|r| r.trim_matches('/'))
-        .filter(|r| !r.is_empty())
-        .map_or_else(|| repo.default_branch(), str::to_string);
-    let commit = repo.resolve_commit(&git_ref)?;
-    Ok((git_ref, commit))
+    repo.resolve_ref_or_default(git_ref.map(|r| r.trim_matches('/')))
 }
 
 /// Compute stats for the full commit id `commit` of `repo`.

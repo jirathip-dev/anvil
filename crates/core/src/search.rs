@@ -105,10 +105,7 @@ pub fn search_repo(
     validate_query(query)?;
     let limit = clamp_limit(limit);
     let repo = Repo::open(forge_dir, repo)?;
-    let git_ref = git_ref
-        .filter(|r| !r.is_empty())
-        .map_or_else(|| repo.default_branch(), ToString::to_string);
-    let commit = repo.resolve_commit(&git_ref)?;
+    let (git_ref, commit) = repo.resolve_ref_or_default(git_ref)?;
     let (files, files_more) = search_files(&repo, &commit, query, limit)?;
     let (matches, matches_more) = search_lines(&repo, &commit, query, limit)?;
     Ok(RepoSearch {
@@ -143,8 +140,8 @@ pub fn search_all(forge_dir: &Path, query: &str, limit: Option<usize>) -> Browse
         if files_more && matches_more {
             break;
         }
-        let opened =
-            Repo::open(forge_dir, &bare.name).and_then(|r| r.resolve_commit(&bare.default_branch).map(|c| (r, c)));
+        let opened = Repo::open(forge_dir, &bare.name)
+            .and_then(|r| r.resolve_full_ref_commit(&bare.default_ref).map(|c| (r, c)));
         let (repo, commit) = match opened {
             Ok(found) => found,
             // Empty repos have no default branch commit yet: nothing to search.
@@ -619,6 +616,232 @@ mod tests {
         assert_eq!(read_field(&mut r, b'\n', 3)?, Some("é".as_bytes().to_vec()));
         assert_eq!(read_field(&mut r, b'\n', 100)?, Some(b"next".to_vec()));
         assert_eq!(read_field(&mut r, b'\n', 100)?, None);
+        Ok(())
+    }
+
+    fn rev_parse(bare: &Path, rev: &str) -> Result<String> {
+        let out = Command::new("git")
+            .args(["--git-dir", &bare.to_string_lossy(), "rev-parse", rev])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git rev-parse {rev} failed");
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    fn seed_ambiguous_tag_repo(root: &Path) -> Result<(PathBuf, PathBuf)> {
+        let forge = root.join("forge");
+        let work = root.join("work");
+        std::fs::create_dir_all(&forge)?;
+        std::fs::create_dir_all(&work)?;
+
+        let bare = forge.join("tagged.git");
+        git(&forge, &["init", "-q", "--bare", "-b", "release", "tagged.git"])?;
+        git(&work, &["init", "-q", "-b", "release"])?;
+        git(&work, &["config", "user.name", "t"])?;
+        git(&work, &["config", "user.email", "t@local"])?;
+
+        // Commit A: tagged as `refs/tags/release`.
+        std::fs::write(work.join("tag_only.txt"), "divergent_marker from tag\n")?;
+        git(&work, &["add", "."])?;
+        git(&work, &["commit", "-q", "-m", "tag commit"])?;
+        git(&work, &["tag", "release"])?;
+
+        // Commit B: divergent commit on `refs/heads/release` replacing the tag commit's file.
+        std::fs::remove_file(work.join("tag_only.txt"))?;
+        std::fs::write(work.join("branch_only.txt"), "divergent_marker from branch\n")?;
+        git(&work, &["add", "-A"])?;
+        git(&work, &["commit", "-q", "-m", "branch commit"])?;
+        git(&work, &["push", "-q", &bare.to_string_lossy(), "refs/heads/release"])?;
+        git(&work, &["push", "-q", &bare.to_string_lossy(), "refs/tags/release"])?;
+        Ok((forge, bare))
+    }
+
+    #[test]
+    fn global_search_resolves_default_branch_when_tag_shares_name() -> Result<()> {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("anvil-search-ambig-tag-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
+
+        // Confirm Git resolves the ambiguous short name `release` to the tag, not the branch.
+        let tag_sha = rev_parse(&bare, "refs/tags/release")?;
+        let bare_sha = rev_parse(&bare, "release")?;
+        let branch_sha = rev_parse(&bare, "refs/heads/release")?;
+        assert_eq!(bare_sha, tag_sha);
+        assert_ne!(branch_sha, tag_sha);
+
+        let g = search_all(&forge, "divergent_marker", None)?;
+        assert_eq!(g.repos_searched, 1);
+        assert_eq!(g.repos_failed, Vec::<RepoFailure>::new());
+        let got: Vec<(&str, &str)> = g.matches.iter().map(|m| (m.path.as_str(), m.text.as_str())).collect();
+        assert_eq!(got, vec![("branch_only.txt", "divergent_marker from branch")]);
+
+        let tag_probe = search_all(&forge, "tag_only", None)?;
+        assert!(tag_probe.files.is_empty() && tag_probe.matches.is_empty());
+
+        let branch_probe = search_all(&forge, "branch_only", None)?;
+        let files: Vec<(&str, &str)> = branch_probe
+            .files
+            .iter()
+            .map(|f| (f.repo.as_str(), f.path.as_str()))
+            .collect();
+        assert_eq!(files, vec![("tagged", "branch_only.txt")]);
+
+        // Single-repo search with no explicit ref returns Git's unambiguous `heads/release`, and
+        // explicitly passing that advertised default resolves to the exact same branch commit.
+        let single = search_repo(&forge, "tagged", "divergent_marker", None, None)?;
+        assert_eq!(single.git_ref, "heads/release");
+        assert_eq!(single.commit, branch_sha);
+        assert_eq!(single.matches.first().map(|m| m.path.as_str()), Some("branch_only.txt"));
+
+        let round_trip = search_repo(&forge, "tagged", "divergent_marker", Some(&single.git_ref), None)?;
+        assert_eq!(round_trip.commit, single.commit);
+        assert_eq!(round_trip.matches, single.matches);
+
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn global_search_preserves_tag_head_namespace_over_divergent_branch() -> Result<()> {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("anvil-search-head-tag-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
+        git(&bare, &["symbolic-ref", "HEAD", "refs/tags/release"])?;
+
+        let head_sha = rev_parse(&bare, "HEAD")?;
+        let tag_sha = rev_parse(&bare, "refs/tags/release")?;
+        let branch_sha = rev_parse(&bare, "refs/heads/release")?;
+        assert_eq!(head_sha, tag_sha);
+        assert_ne!(head_sha, branch_sha);
+
+        let g = search_all(&forge, "divergent_marker", None)?;
+        assert_eq!(g.repos_searched, 1);
+        assert_eq!(g.repos_failed, Vec::<RepoFailure>::new());
+        let got: Vec<(&str, &str)> = g.matches.iter().map(|m| (m.path.as_str(), m.text.as_str())).collect();
+        assert_eq!(got, vec![("tag_only.txt", "divergent_marker from tag")]);
+
+        let tag_probe = search_all(&forge, "tag_only", None)?;
+        assert_eq!(tag_probe.files.first().map(|f| f.path.as_str()), Some("tag_only.txt"));
+        let branch_probe = search_all(&forge, "branch_only", None)?;
+        assert!(branch_probe.files.is_empty() && branch_probe.matches.is_empty());
+
+        let single = search_repo(&forge, "tagged", "divergent_marker", None, None)?;
+        assert_eq!(single.git_ref, "tags/release");
+        assert_eq!(single.commit, tag_sha);
+        assert_eq!(single.matches.first().map(|m| m.path.as_str()), Some("tag_only.txt"));
+
+        let round_trip = search_repo(&forge, "tagged", "divergent_marker", Some(&single.git_ref), None)?;
+        assert_eq!(round_trip.commit, single.commit);
+        assert_eq!(round_trip.matches, single.matches);
+
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn global_search_preserves_custom_head_ref_namespace() -> Result<()> {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("anvil-search-head-custom-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
+        let tag_sha = rev_parse(&bare, "refs/tags/release")?;
+        let branch_sha = rev_parse(&bare, "refs/heads/release")?;
+        git(&bare, &["update-ref", "refs/custom/release", &tag_sha])?;
+        git(&bare, &["symbolic-ref", "HEAD", "refs/custom/release"])?;
+
+        let g = search_all(&forge, "divergent_marker", None)?;
+        assert_eq!(g.repos_searched, 1);
+        assert_eq!(g.repos_failed, Vec::<RepoFailure>::new());
+        let got: Vec<(&str, &str)> = g.matches.iter().map(|m| (m.path.as_str(), m.text.as_str())).collect();
+        assert_eq!(got, vec![("tag_only.txt", "divergent_marker from tag")]);
+
+        let single = search_repo(&forge, "tagged", "divergent_marker", None, None)?;
+        assert_eq!(single.git_ref, "custom/release");
+        assert_eq!(single.commit, tag_sha);
+        let round_trip = search_repo(&forge, "tagged", "divergent_marker", Some(&single.git_ref), None)?;
+        assert_eq!(round_trip.commit, tag_sha);
+
+        // Adding a colliding branch `refs/heads/custom/release` forces the full refname.
+        git(&bare, &["update-ref", "refs/heads/custom/release", &branch_sha])?;
+        let disambig = search_repo(&forge, "tagged", "divergent_marker", None, None)?;
+        assert_eq!(disambig.git_ref, "refs/custom/release");
+        assert_eq!(disambig.commit, tag_sha);
+        let round_trip = search_repo(&forge, "tagged", "divergent_marker", Some(&disambig.git_ref), None)?;
+        assert_eq!(round_trip.commit, tag_sha);
+
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn unborn_default_ref_never_falls_back_to_nested_refs_heads_branch() -> Result<()> {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("anvil-search-unborn-nested-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
+        let branch_sha = rev_parse(&bare, "refs/heads/release")?;
+
+        // Point HEAD at an unborn ref `refs/heads/missing` while an unrelated branch
+        // `refs/heads/refs/heads/missing` exists. Git rejects `HEAD`, and `rev-parse
+        // refs/heads/missing` would fall back to `refs/heads/refs/heads/missing`.
+        git(&bare, &["update-ref", "refs/heads/refs/heads/missing", &branch_sha])?;
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/missing"])?;
+        assert!(rev_parse(&bare, "HEAD").is_err(), "git must reject unborn HEAD");
+        assert_eq!(
+            rev_parse(&bare, "refs/heads/missing")?,
+            branch_sha,
+            "confirm git rev-parse falls back on missing full refname"
+        );
+
+        let g = search_all(&forge, "divergent_marker", None)?;
+        assert_eq!(g.repos_searched, 0);
+        assert_eq!(g.repos_failed, Vec::<RepoFailure>::new());
+        assert!(g.files.is_empty() && g.matches.is_empty());
+
+        assert!(matches!(
+            search_repo(&forge, "tagged", "divergent_marker", None, None),
+            Err(BrowseError::NotFound(_))
+        ));
+
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn sha_shaped_default_branch_round_trips_in_search_repo() -> Result<()> {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("anvil-search-sha-branch-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
+        let tag_sha = rev_parse(&bare, "refs/tags/release")?;
+        let branch_sha = rev_parse(&bare, "refs/heads/release")?;
+        assert_ne!(tag_sha, branch_sha);
+
+        // Name a branch after the 40-char hex SHA `tag_sha`, pointing at `branch_sha`.
+        let sha_ref = format!("refs/heads/{tag_sha}");
+        git(&bare, &["update-ref", &sha_ref, &branch_sha])?;
+        git(&bare, &["symbolic-ref", "HEAD", &sha_ref])?;
+
+        let default_search = search_repo(&forge, "tagged", "divergent_marker", None, None)?;
+        assert_eq!(default_search.git_ref, format!("heads/{tag_sha}"));
+        assert_eq!(default_search.commit, branch_sha);
+        assert_eq!(
+            default_search.matches.first().map(|m| m.path.as_str()),
+            Some("branch_only.txt")
+        );
+
+        let round_trip = search_repo(
+            &forge,
+            "tagged",
+            "divergent_marker",
+            Some(&default_search.git_ref),
+            None,
+        )?;
+        assert_eq!(round_trip.commit, branch_sha);
+        assert_eq!(round_trip.matches, default_search.matches);
+
+        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }
