@@ -1,4 +1,7 @@
-use anvil_core::AnvilService;
+use anvil_core::model::{
+    BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
+};
+use anvil_core::{AnvilService, DraftMergeError, PrLockBusyError};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -15,22 +18,22 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
 #[derive(Clone)]
-pub struct AppState {
-    pub service: Arc<AnvilService>,
-    pub events_tx: broadcast::Sender<()>,
+pub(crate) struct AppState {
+    pub(crate) service: Arc<AnvilService>,
+    pub(crate) events_tx: broadcast::Sender<()>,
 }
 
 impl AppState {
-    pub fn notify(&self) {
+    pub(crate) fn notify(&self) {
         drop(self.events_tx.send(()));
     }
 }
 
-pub struct ApiError(pub StatusCode, pub String);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
 
 impl ApiError {
     #[must_use]
-    pub fn internal(err: impl std::fmt::Display) -> Self {
+    pub(crate) fn internal(err: impl std::fmt::Display) -> Self {
         Self(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
     }
     #[must_use]
@@ -38,8 +41,12 @@ impl ApiError {
         Self(StatusCode::NOT_FOUND, err.to_string())
     }
     #[must_use]
-    pub fn bad_request(err: impl std::fmt::Display) -> Self {
+    pub(crate) fn bad_request(err: impl std::fmt::Display) -> Self {
         Self(StatusCode::BAD_REQUEST, err.to_string())
+    }
+    #[must_use]
+    fn conflict(err: impl std::fmt::Display) -> Self {
+        Self(StatusCode::CONFLICT, err.to_string())
     }
 }
 
@@ -49,50 +56,115 @@ impl IntoResponse for ApiError {
     }
 }
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/api/v1/health", get(health))
-        .route("/api/v1/repos", get(repos_list).post(repo_create))
-        .route(
-            "/api/v1/repos/{repo}/protection",
-            get(protection_get).patch(protection_update),
-        )
-        .route("/api/v1/repos/{repo}/issues", get(issues_list).post(issue_create))
-        .route(
-            "/api/v1/repos/{repo}/issues/{number}",
-            get(issue_get).patch(issue_update),
-        )
-        .route(
-            "/api/v1/repos/{repo}/issues/{number}/comments",
-            get(comments_list).post(comment_create),
-        )
-        .route("/api/v1/repos/{repo}/prs", get(prs_list).post(pr_create))
-        .route("/api/v1/repos/{repo}/prs/{number}", get(pr_get).patch(pr_update))
-        .route("/api/v1/repos/{repo}/prs/{number}/diff", get(pr_diff))
-        .route(
-            "/api/v1/repos/{repo}/prs/{number}/comments",
-            get(pr_comments_list).post(pr_comment_create),
-        )
-        .route("/api/v1/repos/{repo}/prs/{number}/merge", post(pr_merge))
-        .route("/api/v1/repos/{repo}/checks/{sha}", get(checks_list).post(check_set))
-        .route("/api/v1/repos/{repo}/mirror", post(mirror_push))
-        .route("/api/v1/webhooks", get(webhooks_list).post(webhook_add))
-        .route("/api/v1/webhooks/{id}", delete(webhook_remove))
-        .route("/api/v1/events", get(events_list))
-        .route("/api/v1/stream", get(stream))
+type ApiJson<T> = Result<Json<T>, ApiError>;
+
+pub(crate) fn router() -> Router<AppState> {
+    let repo_routes = Router::new()
+        .route("/protection", get(protection_get).patch(protection_update))
+        .route("/issues", get(issues_list).post(issue_create))
+        .route("/issues/{number}", get(issue_get).patch(issue_update))
+        .route("/issues/{number}/comments", get(comments_list).post(comment_create))
+        .route("/prs", get(prs_list).post(pr_create))
+        .route("/prs/{number}", get(pr_get).patch(pr_update))
+        .route("/prs/{number}/diff", get(pr_diff))
+        .route("/prs/{number}/comments", get(pr_comments_list).post(pr_comment_create))
+        .route("/prs/{number}/merge", post(pr_merge))
+        .route("/checks/{sha}", get(checks_list).post(check_set))
+        .route("/mirror", post(mirror_push));
+
+    Router::new().nest(
+        "/api/v1",
+        Router::new()
+            .route("/health", get(health))
+            .route("/repos", get(repos_list).post(repo_create))
+            .nest("/repos/{repo}", repo_routes)
+            .route("/webhooks", get(webhooks_list).post(webhook_add))
+            .route("/webhooks/{id}", delete(webhook_remove))
+            .route("/events", get(events_list))
+            .route("/stream", get(stream)),
+    )
+}
+
+fn ok_json<T>(res: anyhow::Result<T>) -> ApiJson<T> {
+    res.map(Json).map_err(ApiError::bad_request)
+}
+
+fn ok_internal<T>(res: anyhow::Result<T>) -> ApiJson<T> {
+    res.map(Json).map_err(ApiError::internal)
+}
+
+fn notify_json<T>(st: &AppState, res: anyhow::Result<T>) -> ApiJson<T> {
+    let out = res.map_err(ApiError::bad_request)?;
+    st.notify();
+    Ok(Json(out))
+}
+
+async fn blocking<T, F>(st: &AppState, f: F) -> Result<T, ApiError>
+where
+    F: FnOnce(Arc<AnvilService>) -> Result<T, ApiError> + Send + 'static,
+    T: Send + 'static,
+{
+    let svc = Arc::clone(&st.service);
+    tokio::task::spawn_blocking(move || f(svc))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn blocking_notify<T, F>(st: &AppState, f: F) -> ApiJson<T>
+where
+    F: FnOnce(Arc<AnvilService>) -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let out = blocking(st, move |svc| {
+        f(svc).map_err(|err| {
+            if err.is::<DraftMergeError>() || err.is::<PrLockBusyError>() {
+                ApiError::conflict(err)
+            } else {
+                ApiError::bad_request(err)
+            }
+        })
+    })
+    .await?;
+    st.notify();
+    Ok(Json(out))
+}
+
+fn require_repo(st: &AppState, repo: &str) -> Result<(), ApiError> {
+    st.service
+        .repo_exists(repo)
+        .then_some(())
+        .ok_or_else(|| ApiError::not_found(format!("repo `{repo}` not found")))
+}
+
+fn require_pr(st: &AppState, repo: &str, number: u64) -> Result<(), ApiError> {
+    require_repo(st, repo)?;
+    st.service
+        .pr_exists(repo, number)
+        .map_err(ApiError::internal)?
+        .then_some(())
+        .ok_or_else(|| ApiError::not_found(format!("PR {repo} #{number} not found")))
+}
+
+fn default_main() -> String {
+    "main".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn actor_or_http(actor: Option<String>) -> String {
+    actor.unwrap_or_else(|| "http".into())
 }
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "anvil" }))
 }
 
-async fn repos_list(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let svc = Arc::clone(&st.service);
-    let repos = tokio::task::spawn_blocking(move || svc.list_repos())
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)?;
-    Ok(Json(serde_json::to_value(repos).map_err(ApiError::internal)?))
+async fn repos_list(State(st): State<AppState>) -> ApiJson<Vec<RepoInfo>> {
+    Ok(Json(
+        blocking(&st, |svc| svc.list_repos().map_err(ApiError::internal)).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -103,44 +175,14 @@ struct RepoCreateBody {
     actor: Option<String>,
 }
 
-fn default_main() -> String {
-    "main".into()
+async fn repo_create(State(st): State<AppState>, Json(b): Json<RepoCreateBody>) -> ApiJson<RepoInfo> {
+    let actor = actor_or_http(b.actor);
+    blocking_notify(&st, move |svc| svc.create_repo(&b.name, &b.default_branch, &actor)).await
 }
 
-async fn repo_create(State(st): State<AppState>, Json(body): Json<RepoCreateBody>) -> Result<Json<Value>, ApiError> {
-    let svc = Arc::clone(&st.service);
-    let actor = body.actor.unwrap_or_else(|| "http".into());
-    let repo = tokio::task::spawn_blocking(move || svc.create_repo(&body.name, &body.default_branch, &actor))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(repo).map_err(ApiError::internal)?))
-}
-
-/// 404 unless `repo` is an existing bare repo.
-fn require_repo(st: &AppState, repo: &str) -> Result<(), ApiError> {
-    if st.service.repo_exists(repo) {
-        Ok(())
-    } else {
-        Err(ApiError::not_found(format!("repo `{repo}` not found")))
-    }
-}
-
-/// 404 unless PR `number` exists in `repo`; a lookup failure is a 500, never a 400.
-fn require_pr(st: &AppState, repo: &str, number: u64) -> Result<(), ApiError> {
-    require_repo(st, repo)?;
-    if st.service.pr_exists(repo, number).map_err(ApiError::internal)? {
-        Ok(())
-    } else {
-        Err(ApiError::not_found(format!("PR {repo} #{number} not found")))
-    }
-}
-
-async fn protection_get(State(st): State<AppState>, Path(repo): Path<String>) -> Result<Json<Value>, ApiError> {
+async fn protection_get(State(st): State<AppState>, Path(repo): Path<String>) -> ApiJson<BranchProtection> {
     require_repo(&st, &repo)?;
-    let item = st.service.get_protection(&repo).map_err(ApiError::internal)?;
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+    ok_internal(st.service.get_protection(&repo))
 }
 
 #[derive(Deserialize)]
@@ -154,30 +196,28 @@ struct ProtectionBody {
 async fn protection_update(
     State(st): State<AppState>,
     Path(repo): Path<String>,
-    Json(body): Json<ProtectionBody>,
-) -> Result<Json<Value>, ApiError> {
+    Json(b): Json<ProtectionBody>,
+) -> ApiJson<BranchProtection> {
     require_repo(&st, &repo)?;
     AnvilService::validate_protection(
-        body.protected_branches.as_deref().unwrap_or_default(),
-        body.require_checks.as_deref().unwrap_or_default(),
+        b.protected_branches.as_deref().unwrap_or_default(),
+        b.require_checks.as_deref().unwrap_or_default(),
     )
     .map_err(ApiError::bad_request)?;
-    let svc = Arc::clone(&st.service);
-    let actor = body.actor.unwrap_or_else(|| "http".into());
-    let item = tokio::task::spawn_blocking(move || {
+    let actor = actor_or_http(b.actor);
+    let out = blocking(&st, move |svc| {
         svc.set_protection(
             &repo,
-            body.protected_branches.as_deref(),
-            body.require_checks.as_deref(),
-            body.reject_co_authored_by,
+            b.protected_branches.as_deref(),
+            b.require_checks.as_deref(),
+            b.reject_co_authored_by,
             &actor,
         )
+        .map_err(ApiError::internal)
     })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::internal)?;
+    .await?;
     st.notify();
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -189,20 +229,12 @@ async fn issues_list(
     State(st): State<AppState>,
     Path(repo): Path<String>,
     Query(q): Query<OpenFilter>,
-) -> Result<Json<Value>, ApiError> {
-    let items = st
-        .service
-        .list_issues(&repo, q.open.unwrap_or(true))
-        .map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
+) -> ApiJson<Vec<Issue>> {
+    ok_json(st.service.list_issues(&repo, q.open.unwrap_or(true)))
 }
 
-async fn issue_get(
-    State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-) -> Result<Json<Value>, ApiError> {
-    let item = st.service.get_issue(&repo, number).map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+async fn issue_get(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)>) -> ApiJson<Issue> {
+    ok_json(st.service.get_issue(&repo, n))
 }
 
 #[derive(Deserialize)]
@@ -218,15 +250,10 @@ struct IssueCreateBody {
 async fn issue_create(
     State(st): State<AppState>,
     Path(repo): Path<String>,
-    Json(body): Json<IssueCreateBody>,
-) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let item = st
-        .service
-        .create_issue(&repo, &body.title, &body.body, &body.labels, actor)
-        .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+    Json(b): Json<IssueCreateBody>,
+) -> ApiJson<Issue> {
+    let actor = b.actor.as_deref().unwrap_or("http");
+    notify_json(&st, st.service.create_issue(&repo, &b.title, &b.body, &b.labels, actor))
 }
 
 #[derive(Deserialize)]
@@ -240,32 +267,26 @@ struct IssueUpdateBody {
 
 async fn issue_update(
     State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-    Json(body): Json<IssueUpdateBody>,
-) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let item = st
-        .service
-        .update_issue(
+    Path((repo, n)): Path<(String, u64)>,
+    Json(b): Json<IssueUpdateBody>,
+) -> ApiJson<Issue> {
+    let actor = b.actor.as_deref().unwrap_or("http");
+    notify_json(
+        &st,
+        st.service.update_issue(
             &repo,
-            number,
-            body.title.as_deref(),
-            body.body.as_deref(),
-            body.state.as_deref(),
-            body.labels.as_deref(),
+            n,
+            b.title.as_deref(),
+            b.body.as_deref(),
+            b.state.as_deref(),
+            b.labels.as_deref(),
             actor,
-        )
-        .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+        ),
+    )
 }
 
-async fn comments_list(
-    State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-) -> Result<Json<Value>, ApiError> {
-    let items = st.service.list_comments(&repo, number).map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
+async fn comments_list(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)>) -> ApiJson<Vec<IssueComment>> {
+    ok_json(st.service.list_comments(&repo, n))
 }
 
 #[derive(Deserialize)]
@@ -276,25 +297,22 @@ struct CommentBody {
 
 async fn comment_create(
     State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-    Json(body): Json<CommentBody>,
-) -> Result<Json<Value>, ApiError> {
-    let author = body.author.as_deref().unwrap_or("http");
-    let item = st
-        .service
-        .add_comment(&repo, number, author, &body.body)
-        .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+    Path((repo, n)): Path<(String, u64)>,
+    Json(b): Json<CommentBody>,
+) -> ApiJson<IssueComment> {
+    notify_json(
+        &st,
+        st.service
+            .add_comment(&repo, n, b.author.as_deref().unwrap_or("http"), &b.body),
+    )
 }
 
 async fn pr_comments_list(
     State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-) -> Result<Json<Value>, ApiError> {
-    require_pr(&st, &repo, number)?;
-    let items = st.service.list_pr_comments(&repo, number).map_err(ApiError::internal)?;
-    Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
+    Path((repo, n)): Path<(String, u64)>,
+) -> ApiJson<Vec<IssueComment>> {
+    require_pr(&st, &repo, n)?;
+    ok_internal(st.service.list_pr_comments(&repo, n))
 }
 
 #[derive(Deserialize)]
@@ -309,39 +327,34 @@ struct PrCommentBody {
 
 async fn pr_comment_create(
     State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-    Json(body): Json<PrCommentBody>,
-) -> Result<Json<Value>, ApiError> {
-    require_pr(&st, &repo, number)?;
-    let anchor = AnvilService::line_anchor(body.file_path.as_deref(), body.line, body.side.as_deref())
-        .map_err(ApiError::bad_request)?;
-    let author = body.author.as_deref().unwrap_or("http");
-    let item = st
-        .service
-        .add_pr_comment(&repo, number, author, &body.body, anchor.as_ref())
-        .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+    Path((repo, n)): Path<(String, u64)>,
+    Json(b): Json<PrCommentBody>,
+) -> ApiJson<IssueComment> {
+    require_pr(&st, &repo, n)?;
+    let anchor =
+        AnvilService::line_anchor(b.file_path.as_deref(), b.line, b.side.as_deref()).map_err(ApiError::bad_request)?;
+    notify_json(
+        &st,
+        st.service.add_pr_comment(
+            &repo,
+            n,
+            b.author.as_deref().unwrap_or("http"),
+            &b.body,
+            anchor.as_ref(),
+        ),
+    )
 }
 
 async fn prs_list(
     State(st): State<AppState>,
     Path(repo): Path<String>,
     Query(q): Query<OpenFilter>,
-) -> Result<Json<Value>, ApiError> {
-    let items = st
-        .service
-        .list_prs(&repo, q.open.unwrap_or(true))
-        .map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
+) -> ApiJson<Vec<PullRequest>> {
+    ok_json(st.service.list_prs(&repo, q.open.unwrap_or(true)))
 }
 
-async fn pr_get(
-    State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-) -> Result<Json<Value>, ApiError> {
-    let item = st.service.get_pr(&repo, number).map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(item).map_err(ApiError::internal)?))
+async fn pr_get(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)>) -> ApiJson<PullRequest> {
+    ok_json(st.service.get_pr(&repo, n))
 }
 
 #[derive(Deserialize)]
@@ -352,69 +365,56 @@ struct PrCreateBody {
     title: String,
     #[serde(default)]
     body: String,
+    #[serde(default)]
+    draft: bool,
     actor: Option<String>,
 }
 
 async fn pr_create(
     State(st): State<AppState>,
     Path(repo): Path<String>,
-    Json(body): Json<PrCreateBody>,
-) -> Result<Json<Value>, ApiError> {
-    let svc = Arc::clone(&st.service);
-    let actor = body.actor.unwrap_or_else(|| "http".into());
-    let pr = tokio::task::spawn_blocking(move || {
+    Json(b): Json<PrCreateBody>,
+) -> ApiJson<PullRequest> {
+    let actor = actor_or_http(b.actor);
+    blocking_notify(&st, move |svc| {
         svc.create_pr(
             &repo,
-            body.issue,
-            &body.head_branch,
-            &body.base_branch,
-            &body.title,
-            &body.body,
+            b.issue,
+            &b.head_branch,
+            &b.base_branch,
+            &b.title,
+            &b.body,
+            b.draft,
             &actor,
         )
     })
     .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(pr).map_err(ApiError::internal)?))
 }
 
 #[derive(Deserialize)]
 struct PrUpdateBody {
     title: Option<String>,
     body: Option<String>,
+    draft: Option<bool>,
     actor: Option<String>,
 }
 
 async fn pr_update(
     State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-    Json(body): Json<PrUpdateBody>,
-) -> Result<Json<Value>, ApiError> {
-    AnvilService::validate_pr_update(body.title.as_deref(), body.body.as_deref()).map_err(ApiError::bad_request)?;
-    require_pr(&st, &repo, number)?;
-    let svc = Arc::clone(&st.service);
-    let actor = body.actor.unwrap_or_else(|| "http".into());
-    let pr = tokio::task::spawn_blocking(move || {
-        svc.update_pr(&repo, number, body.title.as_deref(), body.body.as_deref(), &actor)
+    Path((repo, n)): Path<(String, u64)>,
+    Json(b): Json<PrUpdateBody>,
+) -> ApiJson<PullRequest> {
+    AnvilService::validate_pr_update(b.title.as_deref(), b.body.as_deref(), b.draft).map_err(ApiError::bad_request)?;
+    require_pr(&st, &repo, n)?;
+    let actor = actor_or_http(b.actor);
+    blocking_notify(&st, move |svc| {
+        svc.update_pr(&repo, n, b.title.as_deref(), b.body.as_deref(), b.draft, &actor)
     })
     .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(pr).map_err(ApiError::internal)?))
 }
 
-async fn pr_diff(
-    State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
-) -> Result<Json<Value>, ApiError> {
-    let svc = Arc::clone(&st.service);
-    let diff = tokio::task::spawn_blocking(move || svc.pr_diff(&repo, number))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::bad_request)?;
+async fn pr_diff(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)>) -> ApiJson<Value> {
+    let diff = blocking(&st, move |svc| svc.pr_diff(&repo, n).map_err(ApiError::bad_request)).await?;
     Ok(Json(json!({ "diff": diff })))
 }
 
@@ -427,26 +427,16 @@ struct PrMergeBody {
 
 async fn pr_merge(
     State(st): State<AppState>,
-    Path((repo, number)): Path<(String, u64)>,
+    Path((repo, n)): Path<(String, u64)>,
     body: Option<Json<PrMergeBody>>,
-) -> Result<Json<Value>, ApiError> {
+) -> ApiJson<PullRequest> {
     let b = body.map_or_default(|j| j.0);
-    let actor = b.actor.unwrap_or_else(|| "http".into());
-    let svc = Arc::clone(&st.service);
-    let pr = tokio::task::spawn_blocking(move || svc.merge_pr(&repo, number, b.allow_main, &actor))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(pr).map_err(ApiError::internal)?))
+    let actor = actor_or_http(b.actor);
+    blocking_notify(&st, move |svc| svc.merge_pr(&repo, n, b.allow_main, &actor)).await
 }
 
-async fn checks_list(
-    State(st): State<AppState>,
-    Path((repo, sha)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
-    let items = st.service.list_checks(&repo, &sha).map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
+async fn checks_list(State(st): State<AppState>, Path((repo, sha)): Path<(String, String)>) -> ApiJson<Vec<CheckRun>> {
+    ok_json(st.service.list_checks(&repo, &sha))
 }
 
 #[derive(Deserialize)]
@@ -461,15 +451,13 @@ struct CheckSetBody {
 async fn check_set(
     State(st): State<AppState>,
     Path((repo, sha)): Path<(String, String)>,
-    Json(body): Json<CheckSetBody>,
-) -> Result<Json<Value>, ApiError> {
-    let actor = body.actor.as_deref().unwrap_or("http");
-    let run = st
-        .service
-        .set_check(&repo, &sha, &body.name, &body.state, &body.summary, actor)
-        .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(serde_json::to_value(run).map_err(ApiError::internal)?))
+    Json(b): Json<CheckSetBody>,
+) -> ApiJson<CheckRun> {
+    let actor = b.actor.as_deref().unwrap_or("http");
+    notify_json(
+        &st,
+        st.service.set_check(&repo, &sha, &b.name, &b.state, &b.summary, actor),
+    )
 }
 
 #[derive(Deserialize)]
@@ -482,30 +470,20 @@ struct MirrorBody {
     actor: Option<String>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 async fn mirror_push(
     State(st): State<AppState>,
     Path(repo): Path<String>,
-    Json(body): Json<MirrorBody>,
-) -> Result<Json<Value>, ApiError> {
-    let svc = Arc::clone(&st.service);
-    let actor = body.actor.unwrap_or_else(|| "http".into());
-    let sha = tokio::task::spawn_blocking(move || {
-        svc.mirror_push(&repo, &body.remote_url, &body.branch, body.leak_check, &actor)
+    Json(b): Json<MirrorBody>,
+) -> ApiJson<Value> {
+    let actor = actor_or_http(b.actor);
+    blocking_notify(&st, move |svc| {
+        Ok(json!({ "sha": svc.mirror_push(&repo, &b.remote_url, &b.branch, b.leak_check, &actor)? }))
     })
     .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::bad_request)?;
-    st.notify();
-    Ok(Json(json!({ "sha": sha })))
 }
 
-async fn webhooks_list(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let items = st.service.list_webhooks().map_err(ApiError::internal)?;
-    Ok(Json(serde_json::to_value(items).map_err(ApiError::internal)?))
+async fn webhooks_list(State(st): State<AppState>) -> ApiJson<Vec<WebhookSub>> {
+    ok_internal(st.service.list_webhooks())
 }
 
 #[derive(Deserialize)]
@@ -518,17 +496,14 @@ struct WebhookBody {
     secret: String,
 }
 
-async fn webhook_add(State(st): State<AppState>, Json(body): Json<WebhookBody>) -> Result<Json<Value>, ApiError> {
-    let sub = st
-        .service
-        .add_webhook(&body.url, body.repo.as_deref(), &body.events, &body.secret)
-        .map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(sub).map_err(ApiError::internal)?))
+async fn webhook_add(State(st): State<AppState>, Json(b): Json<WebhookBody>) -> ApiJson<WebhookSub> {
+    ok_json(st.service.add_webhook(&b.url, b.repo.as_deref(), &b.events, &b.secret))
 }
 
-async fn webhook_remove(State(st): State<AppState>, Path(id): Path<i64>) -> Result<Json<Value>, ApiError> {
-    let removed = st.service.remove_webhook(id).map_err(ApiError::internal)?;
-    Ok(Json(json!({ "removed": removed })))
+async fn webhook_remove(State(st): State<AppState>, Path(id): Path<i64>) -> ApiJson<Value> {
+    Ok(Json(
+        json!({ "removed": st.service.remove_webhook(id).map_err(ApiError::internal)? }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -537,12 +512,8 @@ struct EventsQuery {
     limit: Option<usize>,
 }
 
-async fn events_list(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
-    let evs = st
-        .service
-        .recent_events(q.repo.as_deref(), q.limit.unwrap_or(60))
-        .map_err(ApiError::internal)?;
-    Ok(Json(serde_json::to_value(evs).map_err(ApiError::internal)?))
+async fn events_list(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> ApiJson<Vec<ForgeEvent>> {
+    ok_internal(st.service.recent_events(q.repo.as_deref(), q.limit.unwrap_or(60)))
 }
 
 async fn stream(State(st): State<AppState>) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {

@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Draft pull requests: `draft` column on `prs` (migrated automatically), `"draft"` in all PR responses and in
+  `POST`/`PATCH` `/api/v1/repos/{repo}/prs`, `anvil_pr_create`/`anvil_pr_update` MCP tools, `anvil pr create --draft`
+  and `anvil pr edit --draft|--ready`, and `409 Conflict` merge refusal while a PR is draft (#48).
 - Per-repo `reject_co_authored_by` protection setting (`anvil repos protect --reject-co-authored-by`,
   `PATCH /api/v1/repos/{repo}/protection`) rejecting pushes and PR merges containing AI `Co-Authored-By:` trailers
   (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini), plus a startup warning in `anvil serve` when
@@ -23,6 +26,11 @@ All notable changes to this project are documented here. The format follows
   trailers stripped, keeps `--no-ff` merges for `staging`/`main` promotions, and commits as the host's git
   identity (`ANVIL_COMMIT_NAME`/`ANVIL_COMMIT_EMAIL` override it) instead of `anvil <anvil@local>` (#20).
 - anvil is now dual-licensed `MIT OR Apache-2.0`, and the crates name their repository (#17).
+
+### Removed
+
+- The one-shot `anvil import-drover` CLI subcommand and its Drover v1 SQLite importer (`import_from_drover_v1`,
+  `ImportSummary`) (#57).
 
 ## [0.1.0]
 

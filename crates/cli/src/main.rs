@@ -4,6 +4,7 @@
     reason = "CLI binary prints user-facing output to stdout/stderr"
 )]
 
+use anvil_core::model::PullRequest;
 use anvil_core::{default_db_path, default_forge_dir, AnvilService};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -35,19 +36,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    Repos {
-        #[command(subcommand)]
-        sub: ReposCmd,
-    },
-    Issues {
-        #[command(subcommand)]
-        sub: IssuesCmd,
-    },
-    #[command(visible_alias = "pr")]
-    Prs {
-        #[command(subcommand)]
-        sub: PrsCmd,
-    },
+    #[command(subcommand)]
+    Repos(ReposCmd),
+    #[command(subcommand)]
+    Issues(IssuesCmd),
+    #[command(subcommand, visible_alias = "pr")]
+    Prs(PrsCmd),
     Mirror {
         repo: String,
         remote_url: String,
@@ -56,18 +50,10 @@ enum Cmd {
         #[arg(long)]
         no_leak_check: bool,
     },
-    Webhook {
-        #[command(subcommand)]
-        sub: WebhookCmd,
-    },
-    Key {
-        #[command(subcommand)]
-        sub: KeyCmd,
-    },
-    /// Import issues, comments, and PRs from a Drover v1 SQLite state.db
-    ImportDrover {
-        v1_db: PathBuf,
-    },
+    #[command(subcommand)]
+    Webhook(WebhookCmd),
+    #[command(subcommand)]
+    Key(KeyCmd),
     Serve {
         #[arg(long, default_value = "127.0.0.1:7781")]
         bind: String,
@@ -81,10 +67,8 @@ enum Cmd {
     /// Install the newest GitHub Release build (checked against SHA256SUMS) and restart `dev.anvil.serve`
     SelfUpdate(SelfUpdateArgs),
     /// Manage the `dev.anvil.serve` launchd/systemd job
-    Timer {
-        #[command(subcommand)]
-        sub: TimerCmd,
-    },
+    #[command(subcommand)]
+    Timer(TimerCmd),
 }
 
 #[derive(clap::Args)]
@@ -235,18 +219,27 @@ enum PrsCmd {
         /// Linked issue; defaults to a `Fixes #N` / `Closes #N` reference in the body
         #[arg(long)]
         issue: Option<u64>,
+        /// Open the pull request as a draft
+        #[arg(long)]
+        draft: bool,
     },
-    /// Edit a pull request's title and/or body
+    /// Edit a pull request's title, body, and/or draft status
     Edit {
         repo: String,
         number: u64,
-        #[arg(long, required_unless_present_any = ["body", "body_file"])]
+        #[arg(long, required_unless_present_any = ["body", "body_file", "draft", "ready"])]
         title: Option<String>,
         #[arg(long, conflicts_with = "body_file")]
         body: Option<String>,
         /// Read the new body from a file (`-` for stdin)
         #[arg(long, value_name = "PATH")]
         body_file: Option<PathBuf>,
+        /// Mark the pull request as a draft
+        #[arg(long, conflicts_with = "ready")]
+        draft: bool,
+        /// Mark the pull request as ready for review
+        #[arg(long, conflicts_with = "draft")]
+        ready: bool,
     },
     Diff {
         repo: String,
@@ -289,6 +282,17 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
     Ok(())
 }
 
+fn print_list<T: serde::Serialize>(json: bool, items: &[T], fmt: impl Fn(&T)) -> Result<()> {
+    if json {
+        print_json(&items)?;
+    } else {
+        for item in items {
+            fmt(item);
+        }
+    }
+    Ok(())
+}
+
 /// The contents of `path`, or of stdin when `path` is `-`.
 fn read_body_file(path: &std::path::Path) -> Result<String> {
     if path.as_os_str() == "-" {
@@ -299,164 +303,158 @@ fn read_body_file(path: &std::path::Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading --body-file {}", path.display()))
 }
 
+fn pr_lock_timeout_from_env() -> Result<Option<std::time::Duration>> {
+    match std::env::var("ANVIL_PR_LOCK_TIMEOUT_MS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let ms: u64 = raw
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid ANVIL_PR_LOCK_TIMEOUT_MS `{raw}`"))?;
+            Ok(Some(std::time::Duration::from_millis(ms)))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cmd = match cli.cmd {
         Cmd::SelfUpdate(args) => return self_update(args),
-        Cmd::Timer { sub } => return timer_cmd(&sub, cli.forge_dir, cli.db, cli.json),
+        Cmd::Timer(sub) => return timer_cmd(&sub, cli.forge_dir, cli.db, cli.json),
         cmd => cmd,
     };
     let forge_dir = cli.forge_dir.unwrap_or_else(default_forge_dir);
     let db_path = cli.db.unwrap_or_else(default_db_path);
-    let svc = Arc::new(AnvilService::open(forge_dir, &db_path)?);
+    let mut svc = AnvilService::open(forge_dir, &db_path)?;
+    if let Some(timeout) = pr_lock_timeout_from_env()? {
+        svc = svc.with_pr_lock_timeout(timeout);
+    }
+    let svc = Arc::new(svc);
 
     match cmd {
-        Cmd::Repos { sub } => match sub {
-            ReposCmd::Ls => {
-                let repos = svc.list_repos()?;
-                if cli.json {
-                    print_json(&repos)?;
-                } else {
-                    for r in repos {
-                        println!(
-                            "{:<28} default={:<8} open_issues={:<4} open_prs={}",
-                            r.name, r.default_branch, r.open_issues, r.open_prs
-                        );
-                    }
-                }
+        Cmd::Repos(sub) => run_repos(&svc, sub, cli.json),
+        Cmd::Issues(sub) => run_issues(&svc, sub, cli.json),
+        Cmd::Prs(sub) => run_prs(&svc, sub, cli.json),
+        Cmd::Serve { bind, ui_dir } => run_serve(svc, &bind, ui_dir).await,
+        other => run_ops(&svc, other),
+    }
+}
+
+fn run_repos(svc: &AnvilService, sub: ReposCmd, json: bool) -> Result<()> {
+    match sub {
+        ReposCmd::Ls => print_list(json, &svc.list_repos()?, |r| {
+            println!(
+                "{:<28} default={:<8} open_issues={:<4} open_prs={}",
+                r.name, r.default_branch, r.open_issues, r.open_prs
+            );
+        }),
+        ReposCmd::Create { name, default_branch } => print_json(&svc.create_repo(&name, &default_branch, "cli")?),
+        ReposCmd::Protect {
+            repo,
+            branches,
+            no_protected_branches,
+            require_checks,
+            no_required_checks,
+            reject_co_authored_by,
+            no_reject_co_authored_by,
+            rotate_owner_token,
+            all,
+        } => {
+            if all {
+                return backfill_protection(svc);
             }
-            ReposCmd::Create { name, default_branch } => {
-                let r = svc.create_repo(&name, &default_branch, "cli")?;
-                print_json(&r)?;
+            let repo = repo.ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
+            let checks = (no_required_checks || !require_checks.is_empty()).then_some(require_checks);
+            let branches = (no_protected_branches || !branches.is_empty()).then_some(branches);
+            let reject_co = reject_co_authored_by
+                .then_some(true)
+                .or(no_reject_co_authored_by.then_some(false));
+            let p = svc.set_protection(&repo, branches.as_deref(), checks.as_deref(), reject_co, "cli")?;
+            if rotate_owner_token {
+                let token = svc.rotate_owner_token(&repo, "cli")?;
+                eprintln!(
+                    "owner token for {repo} (shown once): push with `git push -o anvil-owner-token=<token> ...` or {}=<token>",
+                    anvil_core::protect::OWNER_TOKEN_ENV
+                );
+                println!("{token}");
+                Ok(())
+            } else {
+                print_json(&p)
             }
-            ReposCmd::Protect {
-                repo,
-                branches,
-                no_protected_branches,
-                require_checks,
-                no_required_checks,
-                reject_co_authored_by,
-                no_reject_co_authored_by,
-                rotate_owner_token,
-                all,
-            } => {
-                if all {
-                    return backfill_protection(&svc);
-                }
-                let repo = repo.ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
-                let checks = (no_required_checks || !require_checks.is_empty()).then_some(require_checks);
-                let branches = (no_protected_branches || !branches.is_empty()).then_some(branches);
-                let reject_co_authored = if reject_co_authored_by {
-                    Some(true)
-                } else if no_reject_co_authored_by {
-                    Some(false)
-                } else {
-                    None
-                };
-                let p = svc.set_protection(&repo, branches.as_deref(), checks.as_deref(), reject_co_authored, "cli")?;
-                if rotate_owner_token {
-                    let token = svc.rotate_owner_token(&repo, "cli")?;
-                    eprintln!(
-                        "owner token for {repo} (shown once): push with `git push -o anvil-owner-token=<token> ...` \
-                         or {}=<token>",
-                        anvil_core::protect::OWNER_TOKEN_ENV
-                    );
-                    println!("{token}");
-                } else {
-                    print_json(&p)?;
-                }
-            }
-        },
-        Cmd::Issues { sub } => match sub {
-            IssuesCmd::Ls { repo, all } => {
-                let items = svc.list_issues(&repo, !all)?;
-                if cli.json {
-                    print_json(&items)?;
-                } else {
-                    for i in items {
-                        println!("#{} [{}] {}", i.number, i.state, i.title);
-                    }
-                }
-            }
-            IssuesCmd::Get { repo, number } => {
-                let issue = svc.get_issue(&repo, number)?;
-                let comments = svc.list_comments(&repo, number)?;
-                print_json(&serde_json::json!({ "issue": issue, "comments": comments }))?;
-            }
-            IssuesCmd::New {
-                repo,
-                title,
-                body,
-                labels,
-            } => {
-                let i = svc.create_issue(&repo, &title, &body, &labels, "cli")?;
-                print_json(&i)?;
-            }
-            IssuesCmd::Close { repo, number } => {
-                let i = svc.update_issue(&repo, number, None, None, Some("closed"), None, "cli")?;
-                print_json(&i)?;
-            }
-            IssuesCmd::Comment { repo, number, body } => {
-                let c = svc.add_comment(&repo, number, "cli", &body)?;
-                print_json(&c)?;
-            }
-        },
-        Cmd::Prs { sub } => match sub {
-            PrsCmd::Ls { repo, all } => {
-                let items = svc.list_prs(&repo, !all)?;
-                if cli.json {
-                    print_json(&items)?;
-                } else {
-                    for p in items {
-                        println!(
-                            "PR #{} [{}] {} -> {} {}",
-                            p.number, p.state, p.head_branch, p.base_branch, p.title
-                        );
-                    }
-                }
-            }
-            PrsCmd::Create {
-                repo,
-                repo_flag,
-                head,
-                base,
-                title,
-                body,
-                issue,
-            } => {
-                let repo = repo
-                    .or(repo_flag)
-                    .ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
-                let p = svc.create_pr(&repo, issue, &head, &base, &title, &body, "cli")?;
-                print_json(&p)?;
-            }
-            PrsCmd::Edit {
-                repo,
-                number,
-                title,
-                body,
-                body_file,
-            } => {
-                let body = match body_file {
-                    Some(path) => Some(read_body_file(&path)?),
-                    None => body,
-                };
-                let p = svc.update_pr(&repo, number, title.as_deref(), body.as_deref(), "cli")?;
-                print_json(&p)?;
-            }
-            PrsCmd::Diff { repo, number } => {
-                println!("{}", svc.pr_diff(&repo, number)?);
-            }
-            PrsCmd::Merge {
-                repo,
-                number,
-                allow_main,
-            } => {
-                let p = svc.merge_pr(&repo, number, allow_main, "cli")?;
-                print_json(&p)?;
-            }
-        },
+        }
+    }
+}
+
+fn run_issues(svc: &AnvilService, sub: IssuesCmd, json: bool) -> Result<()> {
+    match sub {
+        IssuesCmd::Ls { repo, all } => print_list(json, &svc.list_issues(&repo, !all)?, |i| {
+            println!("#{} [{}] {}", i.number, i.state, i.title);
+        }),
+        IssuesCmd::Get { repo, number } => print_json(&serde_json::json!({
+            "issue": svc.get_issue(&repo, number)?,
+            "comments": svc.list_comments(&repo, number)?
+        })),
+        IssuesCmd::New {
+            repo,
+            title,
+            body,
+            labels,
+        } => print_json(&svc.create_issue(&repo, &title, &body, &labels, "cli")?),
+        IssuesCmd::Close { repo, number } => {
+            print_json(&svc.update_issue(&repo, number, None, None, Some("closed"), None, "cli")?)
+        }
+        IssuesCmd::Comment { repo, number, body } => print_json(&svc.add_comment(&repo, number, "cli", &body)?),
+    }
+}
+
+fn run_prs(svc: &AnvilService, sub: PrsCmd, json: bool) -> Result<()> {
+    match sub {
+        PrsCmd::Ls { repo, all } => print_list(json, &svc.list_prs(&repo, !all)?, |p| {
+            println!("{}", format_pr_line(p));
+        }),
+        PrsCmd::Create {
+            repo,
+            repo_flag,
+            head,
+            base,
+            title,
+            body,
+            issue,
+            draft,
+        } => {
+            let repo = repo
+                .or(repo_flag)
+                .ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
+            print_json(&svc.create_pr(&repo, issue, &head, &base, &title, &body, draft, "cli")?)
+        }
+        PrsCmd::Edit {
+            repo,
+            number,
+            title,
+            body,
+            body_file,
+            draft,
+            ready,
+        } => {
+            let body = body_file.as_deref().map(read_body_file).transpose()?.or(body);
+            let draft = resolve_edit_draft(draft, ready);
+            print_json(&svc.update_pr(&repo, number, title.as_deref(), body.as_deref(), draft, "cli")?)
+        }
+        PrsCmd::Diff { repo, number } => {
+            println!("{}", svc.pr_diff(&repo, number)?);
+            Ok(())
+        }
+        PrsCmd::Merge {
+            repo,
+            number,
+            allow_main,
+        } => print_json(&svc.merge_pr(&repo, number, allow_main, "cli")?),
+    }
+}
+
+fn run_ops(svc: &AnvilService, cmd: Cmd) -> Result<()> {
+    match cmd {
         Cmd::Mirror {
             repo,
             remote_url,
@@ -465,48 +463,45 @@ async fn main() -> Result<()> {
         } => {
             let sha = svc.mirror_push(&repo, &remote_url, &branch, !no_leak_check, "cli")?;
             println!("mirrored {repo}:{branch} -> {remote_url} ({sha})");
+            Ok(())
         }
-        Cmd::Webhook { sub } => match sub {
-            WebhookCmd::Ls => print_json(&svc.list_webhooks()?)?,
-            WebhookCmd::Add {
-                url,
-                repo,
-                events,
-                secret,
-            } => {
-                let w = svc.add_webhook(&url, repo.as_deref(), &events, &secret)?;
-                print_json(&w)?;
-            }
-            WebhookCmd::Rm { id } => println!("removed={}", svc.remove_webhook(id)?),
-        },
-        Cmd::Key { sub } => match sub {
-            KeyCmd::Create { name } => println!("{}", svc.create_agent_key(&name)?),
-            KeyCmd::Ls => print_json(&svc.list_agent_keys()?)?,
-            KeyCmd::Revoke { name } => println!("revoked={}", svc.revoke_agent_key(&name)?),
-        },
-        Cmd::ImportDrover { v1_db } => {
-            let summary = svc.import_from_drover_v1(&v1_db)?;
-            print_json(&summary)?;
+        Cmd::Webhook(WebhookCmd::Ls) => print_json(&svc.list_webhooks()?),
+        Cmd::Webhook(WebhookCmd::Add {
+            url,
+            repo,
+            events,
+            secret,
+        }) => print_json(&svc.add_webhook(&url, repo.as_deref(), &events, &secret)?),
+        Cmd::Webhook(WebhookCmd::Rm { id }) => {
+            println!("removed={}", svc.remove_webhook(id)?);
+            Ok(())
         }
-        Cmd::Serve { bind, ui_dir } => {
-            for report in svc.reconcile_protection()? {
-                if let Some(err) = report.error {
-                    eprintln!("anvil: protection hook not installed on {}: {err}", report.repo);
-                }
-            }
-            let ui_dir = ui_dir.or_else(|| {
-                std::env::var_os("ANVIL_UI_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            });
-            anvil_server::serve(svc, &bind, ui_dir).await?;
+        Cmd::Key(KeyCmd::Create { name }) => {
+            println!("{}", svc.create_agent_key(&name)?);
+            Ok(())
         }
-        Cmd::Mcp => {
-            anvil_server::mcp::serve_stdio(&svc)?;
+        Cmd::Key(KeyCmd::Ls) => print_json(&svc.list_agent_keys()?),
+        Cmd::Key(KeyCmd::Revoke { name }) => {
+            println!("revoked={}", svc.revoke_agent_key(&name)?);
+            Ok(())
         }
-        Cmd::SelfUpdate(_) | Cmd::Timer { .. } => {}
+        Cmd::Mcp => anvil_server::mcp::serve_stdio(svc),
+        Cmd::Repos(_) | Cmd::Issues(_) | Cmd::Prs(_) | Cmd::Serve { .. } | Cmd::SelfUpdate(_) | Cmd::Timer(_) => Ok(()),
     }
-    Ok(())
+}
+
+async fn run_serve(svc: Arc<AnvilService>, bind: &str, ui_dir: Option<PathBuf>) -> Result<()> {
+    for report in svc.reconcile_protection()? {
+        if let Some(err) = report.error {
+            eprintln!("anvil: protection hook not installed on {}: {err}", report.repo);
+        }
+    }
+    let ui_dir = ui_dir.or_else(|| {
+        std::env::var_os("ANVIL_UI_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    anvil_server::serve(svc, bind, ui_dir).await
 }
 
 fn self_update(args: SelfUpdateArgs) -> Result<()> {
@@ -581,26 +576,38 @@ fn backfill_protection(svc: &AnvilService) -> Result<()> {
     Ok(())
 }
 
+/// Format one line of `anvil pr ls` text output, marking draft PRs.
+fn format_pr_line(p: &PullRequest) -> String {
+    let draft = if p.draft { " draft" } else { "" };
+    format!(
+        "PR #{} [{}{}] {} -> {} {}",
+        p.number, p.state, draft, p.head_branch, p.base_branch, p.title
+    )
+}
+
+/// Translate mutually exclusive `--draft` / `--ready` CLI flags into an optional `draft` update.
+fn resolve_edit_draft(draft: bool, ready: bool) -> Option<bool> {
+    draft.then_some(true).or_else(|| ready.then_some(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    type CreateArgs = (Option<String>, Option<String>, Option<u64>, String);
+    type CreateArgs = (Option<String>, Option<String>, Option<u64>, String, bool);
 
     fn parse_create(args: &[&str]) -> Result<CreateArgs> {
         let cli = Cli::try_parse_from(args)?;
         match cli.cmd {
-            Cmd::Prs {
-                sub:
-                    PrsCmd::Create {
-                        repo,
-                        repo_flag,
-                        issue,
-                        body,
-                        ..
-                    },
-            } => Ok((repo, repo_flag, issue, body)),
+            Cmd::Prs(PrsCmd::Create {
+                repo,
+                repo_flag,
+                issue,
+                body,
+                draft,
+                ..
+            }) => Ok((repo, repo_flag, issue, body, draft)),
             _ => anyhow::bail!("expected prs create"),
         }
     }
@@ -615,14 +622,14 @@ mod tests {
         let base = [
             "anvil", "prs", "create", "anvil", "--head", "feat", "--base", "staging", "--title", "T",
         ];
-        let (repo, flag, issue, body) = parse_create(&base)?;
+        let (repo, flag, issue, body, draft) = parse_create(&base)?;
         assert_eq!(repo.as_deref(), Some("anvil"));
-        assert_eq!((flag, issue, body.as_str()), (None, None, ""));
+        assert_eq!((flag, issue, body.as_str(), draft), (None, None, "", false));
         Ok(())
     }
 
     #[test]
-    fn pr_alias_with_repo_flag_issue_and_body() -> Result<()> {
+    fn pr_alias_with_repo_flag_issue_body_and_draft() -> Result<()> {
         let args = [
             "anvil",
             "pr",
@@ -639,24 +646,28 @@ mod tests {
             "Fixes #1",
             "--issue",
             "1",
+            "--draft",
         ];
-        let (repo, flag, issue, body) = parse_create(&args)?;
+        let (repo, flag, issue, body, draft) = parse_create(&args)?;
         assert_eq!(
-            (repo, flag.as_deref(), issue, body.as_str()),
-            (None, Some("anvil"), Some(1), "Fixes #1")
+            (repo, flag.as_deref(), issue, body.as_str(), draft),
+            (None, Some("anvil"), Some(1), "Fixes #1", true)
         );
         Ok(())
     }
 
-    type EditArgs = (Option<String>, Option<String>, Option<PathBuf>);
+    type EditArgs = (Option<String>, Option<String>, Option<PathBuf>, bool, bool);
 
     fn parse_edit(args: &[&str]) -> Result<EditArgs> {
         match Cli::try_parse_from(args)?.cmd {
-            Cmd::Prs {
-                sub: PrsCmd::Edit {
-                    title, body, body_file, ..
-                },
-            } => Ok((title, body, body_file)),
+            Cmd::Prs(PrsCmd::Edit {
+                title,
+                body,
+                body_file,
+                draft,
+                ready,
+                ..
+            }) => Ok((title, body, body_file, draft, ready)),
             _ => anyhow::bail!("expected prs edit"),
         }
     }
@@ -665,15 +676,60 @@ mod tests {
     fn prs_edit_needs_a_field_and_one_body_source() -> Result<()> {
         let base = ["anvil", "pr", "edit", "anvil", "7"];
         let with = |extra: &[&'static str]| [&base[..], extra].concat();
-        assert_eq!(parse_edit(&with(&["--body", "B"]))?, (None, Some("B".into()), None));
-        assert_eq!(parse_edit(&with(&["--title", "T"]))?, (Some("T".into()), None, None));
+        assert_eq!(
+            parse_edit(&with(&["--body", "B"]))?,
+            (None, Some("B".into()), None, false, false)
+        );
+        assert_eq!(
+            parse_edit(&with(&["--title", "T"]))?,
+            (Some("T".into()), None, None, false, false)
+        );
         assert_eq!(
             parse_edit(&with(&["--title", "T", "--body-file", "-"]))?,
-            (Some("T".into()), None, Some(PathBuf::from("-")))
+            (Some("T".into()), None, Some(PathBuf::from("-")), false, false)
+        );
+        assert_eq!(parse_edit(&with(&["--draft"]))?, (None, None, None, true, false));
+        assert_eq!(parse_edit(&with(&["--ready"]))?, (None, None, None, false, true));
+        assert_eq!(
+            parse_edit(&with(&["--title", "T", "--draft"]))?,
+            (Some("T".into()), None, None, true, false)
+        );
+        assert_eq!(
+            parse_edit(&with(&["--body", "B", "--ready"]))?,
+            (None, Some("B".into()), None, false, true)
         );
         assert!(parse_edit(&base).is_err(), "an edit with nothing to change is refused");
         assert!(parse_edit(&with(&["--body", "B", "--body-file", "f"])).is_err());
+        assert!(parse_edit(&with(&["--draft", "--ready"])).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn pr_list_line_marks_draft_and_edit_draft_flags_resolve() {
+        let mut pr = PullRequest {
+            repo: "anvil".into(),
+            number: 7,
+            issue: None,
+            head_branch: "feat/draft".into(),
+            base_branch: "staging".into(),
+            title: "WIP".into(),
+            body: String::new(),
+            head_sha: "abc123".into(),
+            state: "open".into(),
+            draft: false,
+            labels: Vec::new(),
+            merge_sha: None,
+            created_at: 0,
+            updated_at: 0,
+            merged_at: None,
+        };
+        assert_eq!(format_pr_line(&pr), "PR #7 [open] feat/draft -> staging WIP");
+        pr.draft = true;
+        assert_eq!(format_pr_line(&pr), "PR #7 [open draft] feat/draft -> staging WIP");
+
+        assert_eq!(resolve_edit_draft(false, false), None);
+        assert_eq!(resolve_edit_draft(true, false), Some(true));
+        assert_eq!(resolve_edit_draft(false, true), Some(false));
     }
 
     #[test]
@@ -700,16 +756,13 @@ mod tests {
             "--require-check",
             "gatekeeper",
         ])?;
-        let Cmd::Repos {
-            sub:
-                ReposCmd::Protect {
-                    repo,
-                    branches,
-                    require_checks,
-                    all,
-                    ..
-                },
-        } = cli.cmd
+        let Cmd::Repos(ReposCmd::Protect {
+            repo,
+            branches,
+            require_checks,
+            all,
+            ..
+        }) = cli.cmd
         else {
             anyhow::bail!("expected repos protect");
         };
@@ -724,45 +777,39 @@ mod tests {
         let clear = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--no-protected-branches"])?;
         assert!(matches!(
             clear.cmd,
-            Cmd::Repos {
-                sub: ReposCmd::Protect {
-                    no_protected_branches: true,
-                    ..
-                }
-            }
+            Cmd::Repos(ReposCmd::Protect {
+                no_protected_branches: true,
+                ..
+            })
         ));
-        let both = [
+        assert!(Cli::try_parse_from([
             "anvil",
             "repos",
             "protect",
             "anvil",
             "--no-protected-branches",
             "--branch",
-            "x",
-        ];
-        assert!(Cli::try_parse_from(both).is_err());
+            "x"
+        ])
+        .is_err());
 
         let reject = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--reject-co-authored-by"])?;
         assert!(matches!(
             reject.cmd,
-            Cmd::Repos {
-                sub: ReposCmd::Protect {
-                    reject_co_authored_by: true,
-                    no_reject_co_authored_by: false,
-                    ..
-                }
-            }
+            Cmd::Repos(ReposCmd::Protect {
+                reject_co_authored_by: true,
+                no_reject_co_authored_by: false,
+                ..
+            })
         ));
         let allow = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--no-reject-co-authored-by"])?;
         assert!(matches!(
             allow.cmd,
-            Cmd::Repos {
-                sub: ReposCmd::Protect {
-                    reject_co_authored_by: false,
-                    no_reject_co_authored_by: true,
-                    ..
-                }
-            }
+            Cmd::Repos(ReposCmd::Protect {
+                reject_co_authored_by: false,
+                no_reject_co_authored_by: true,
+                ..
+            })
         ));
         assert!(Cli::try_parse_from([
             "anvil",
@@ -770,7 +817,7 @@ mod tests {
             "protect",
             "anvil",
             "--reject-co-authored-by",
-            "--no-reject-co-authored-by",
+            "--no-reject-co-authored-by"
         ])
         .is_err());
         assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all", "--reject-co-authored-by"]).is_err());
@@ -790,10 +837,7 @@ mod tests {
         assert_eq!(a.ui_dir, Some(PathBuf::from("/srv/ui")));
         assert!(!a.force && !a.dry_run && !a.no_restart);
         let cli = Cli::try_parse_from(["anvil", "--db", "/x.db", "timer", "install", "--force"])?;
-        let Cmd::Timer {
-            sub: TimerCmd::Install { bind, force },
-        } = cli.cmd
-        else {
+        let Cmd::Timer(TimerCmd::Install { bind, force }) = cli.cmd else {
             anyhow::bail!("expected timer install");
         };
         assert_eq!(

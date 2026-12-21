@@ -63,6 +63,8 @@ pub struct PullRequest {
     pub body: String,
     pub head_sha: String,
     pub state: String,
+    #[serde(default)]
+    pub draft: bool,
     pub labels: Vec<String>,
     pub merge_sha: Option<String>,
     pub created_at: i64,
@@ -104,13 +106,6 @@ pub struct AgentKeyInfo {
     pub name: String,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportSummary {
-    pub issues: usize,
-    pub comments: usize,
-    pub prs: usize,
 }
 
 /// Per-repo branch protection: enforced on push by the bare repo's `pre-receive` hook and on `merge_pr`.

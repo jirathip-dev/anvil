@@ -27,11 +27,15 @@ pub fn bare_path(forge_dir: &Path, repo: &str) -> Result<PathBuf> {
 }
 
 fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String> {
-    run_git_env(args, dir, &[])
+    run_git_env::<&str, &str>(args, dir, &[])
 }
 
-fn run_git_env(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Result<String> {
-    let stdout = run_git_bytes(args, dir, env)?;
+fn run_git_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+    args: &[&str],
+    dir: Option<&Path>,
+    env: &[(K, V)],
+) -> Result<String> {
+    let stdout = run_git_bytes_env(args, dir, env)?;
     Ok(String::from_utf8_lossy(&stdout).to_string())
 }
 
@@ -2091,13 +2095,17 @@ pub fn merge_branch(
     base_branch: &str,
     message: &str,
     identity: &CommitIdentity,
+    extra_push_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<String> {
+    static MERGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let bare = bare_path(forge_dir, repo)?;
     if !bare.exists() {
         bail!("bare repo `{repo}` does not exist");
     }
+    let seq = MERGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
-        "anvil-merge-{repo}-{}",
+        "anvil-merge-{repo}-{}-{}-{seq}",
+        std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
@@ -2128,7 +2136,7 @@ pub fn merge_branch(
                 .with_context(|| format!("squashing `{head_branch}` into `{base_branch}`"))?,
         }
         let sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        push_internal(&tmp, base_branch)?;
+        push_internal(&tmp, base_branch, extra_push_env)?;
         Ok(sha)
     })();
     cleanup();
@@ -2150,12 +2158,11 @@ fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) 
 }
 
 /// Push `branch` from clone `dir` with `ANVIL_INTERNAL_MERGE=1`, which the protection hook accepts.
-fn push_internal(dir: &Path, branch: &str) -> Result<()> {
-    let _ = run_git_env(
-        &["push", "origin", branch],
-        Some(dir),
-        &[(crate::protect::INTERNAL_MERGE_ENV, "1")],
-    )?;
+fn push_internal(dir: &Path, branch: &str, extra_env: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
+    let mut env = Vec::with_capacity(extra_env.len() + 1);
+    env.push((crate::protect::INTERNAL_MERGE_ENV, std::ffi::OsStr::new("1")));
+    env.extend_from_slice(extra_env);
+    let _ = run_git_env(&["push", "origin", branch], Some(dir), &env)?;
     Ok(())
 }
 
@@ -2261,6 +2268,14 @@ std::thread_local! {
 }
 
 fn run_git_bytes(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Result<Vec<u8>> {
+    run_git_bytes_env(args, dir, env)
+}
+
+fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+    args: &[&str],
+    dir: Option<&Path>,
+    env: &[(K, V)],
+) -> Result<Vec<u8>> {
     #[cfg(test)]
     TEST_GIT_CALLS.with(|calls| {
         if let Some(log) = calls.borrow_mut().as_mut() {
@@ -2271,7 +2286,25 @@ fn run_git_bytes(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Res
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    cmd.envs(env.iter().copied());
+    #[cfg(test)]
+    {
+        // Isolate tests from host git config and OS GECOS fallback so tests that forget an explicit
+        // identity fail on macOS/dev machines instead of only on clean Linux CI runners.
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        cmd.env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+            .env("GIT_CONFIG_VALUE_0", "true");
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let out = cmd
         .args(args)
         .output()
@@ -3375,23 +3408,7 @@ mod tests {
             return Ok(());
         }
         let tree = run_git(&["--git-dir", &bare_s, "hash-object", "-t", "tree", "/dev/null"], None)?;
-        let c1 = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@local",
-                "commit-tree",
-                tree.trim(),
-                "-m",
-                "initial",
-            ],
-            None,
-        )?
-        .trim()
-        .to_string();
+        let c1 = commit_tree_in_bare(&bare_s, tree.trim(), None, "initial")?;
         assert_eq!(c1.len(), 64);
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/main", &c1], None)?;
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/packed", &c1], None)?;
@@ -3974,6 +3991,24 @@ mod tests {
         Ok(())
     }
 
+    fn commit_tree_in_bare(bare_s: &str, tree: &str, parent: Option<&str>, message: &str) -> Result<String> {
+        let mut args = vec![
+            "--git-dir",
+            bare_s,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@local",
+            "commit-tree",
+            tree,
+        ];
+        if let Some(p) = parent {
+            args.extend(["-p", p]);
+        }
+        args.extend(["-m", message]);
+        Ok(run_git(&args, None)?.trim().to_string())
+    }
+
     fn seed_sha256_repo_with_config(
         bare: &Path,
         transform: impl FnOnce(Vec<u8>) -> Vec<u8>,
@@ -3989,24 +4024,8 @@ mod tests {
         let tree = String::from_utf8(run_git_bytes(&["--git-dir", &bare_s, "mktree"], None, &[])?)?
             .trim()
             .to_string();
-        let staging_sha = run_git(&["--git-dir", &bare_s, "commit-tree", &tree, "-m", "init"], None)?
-            .trim()
-            .to_string();
-        let topic_sha = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "commit-tree",
-                &tree,
-                "-p",
-                &staging_sha,
-                "-m",
-                "topic",
-            ],
-            None,
-        )?
-        .trim()
-        .to_string();
+        let staging_sha = commit_tree_in_bare(&bare_s, &tree, None, "init")?;
+        let topic_sha = commit_tree_in_bare(&bare_s, &tree, Some(&staging_sha), "topic")?;
         let _ = run_git(
             &["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &staging_sha],
             None,
@@ -4722,6 +4741,24 @@ mod tests {
             "shorten_ref_in_bare must not spawn show-ref for existing refs: {shorten_calls:?}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_git_subprocesses_do_not_inherit_host_identity() -> Result<()> {
+        let root = unique_temp("no-host-identity");
+        let bare = root.join("demo.git");
+        let bare_s = bare.to_string_lossy().into_owned();
+        let _ = run_git(&["init", "--bare", "-q", "-b", "staging", &bare_s], None)?;
+        let tree = String::from_utf8(run_git_bytes(&["--git-dir", &bare_s, "mktree"], None, &[])?)?
+            .trim()
+            .to_string();
+        let err = run_git(&["--git-dir", &bare_s, "commit-tree", &tree, "-m", "no-ident"], None);
+        drop(std::fs::remove_dir_all(&root));
+        assert!(
+            err.is_err(),
+            "commit-tree without explicit identity must fail in tests instead of inheriting host config or GECOS"
+        );
         Ok(())
     }
 }
