@@ -1,6 +1,5 @@
 crates/cli/src/main.rs: fn main: over 60 lines
 crates/core/src/db.rs: fn import_from_drover_v1: over 60 lines
-crates/core/src/db.rs: fn init: over 60 lines
 crates/server/src/git_http.rs: fn git_smart_http: over 60 lines
 crates/server/src/mcp.rs: fn call_tool: over 60 lines
 crates/server/src/mcp.rs: fn tool_definitions: over 60 lines

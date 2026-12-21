@@ -9,7 +9,107 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(2);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS issues (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  state TEXT NOT NULL,
+  labels TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  closed_at INTEGER,
+  PRIMARY KEY (repo, number)
+);
+
+CREATE TABLE IF NOT EXISTS issue_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  author TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comments_issue ON issue_comments(repo, number);
+
+CREATE TABLE IF NOT EXISTS prs (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  issue INTEGER,
+  head_branch TEXT NOT NULL,
+  base_branch TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  state TEXT NOT NULL,
+  labels TEXT NOT NULL DEFAULT '[]',
+  merge_sha TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  merged_at INTEGER,
+  PRIMARY KEY (repo, number)
+);
+CREATE INDEX IF NOT EXISTS idx_prs_branch ON prs(repo, head_branch);
+
+CREATE TABLE IF NOT EXISTS checks (
+  repo TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  name TEXT NOT NULL,
+  state TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (repo, sha, name)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  repo TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  url TEXT NOT NULL,
+  repo TEXT,
+  events TEXT NOT NULL DEFAULT '[]',
+  secret TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS agent_keys (
+  name TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS repo_protection (
+  repo TEXT PRIMARY KEY,
+  protected_branches TEXT NOT NULL,
+  require_checks TEXT NOT NULL DEFAULT '[]',
+  owner_token_hash TEXT,
+  reject_co_authored_by INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_stats (
+  repo TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  computed_at INTEGER NOT NULL,
+  PRIMARY KEY (repo, sha)
+);";
 
 pub struct AnvilStore {
     conn: Connection,
@@ -30,108 +130,24 @@ impl AnvilStore {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;
+        Self::init_with_timeout(conn, BUSY_TIMEOUT)
+    }
 
-             CREATE TABLE IF NOT EXISTS issues (
-               repo TEXT NOT NULL,
-               number INTEGER NOT NULL,
-               title TEXT NOT NULL,
-               body TEXT NOT NULL,
-               state TEXT NOT NULL,
-               labels TEXT NOT NULL DEFAULT '[]',
-               created_at INTEGER NOT NULL,
-               updated_at INTEGER NOT NULL,
-               closed_at INTEGER,
-               PRIMARY KEY (repo, number)
-             );
+    fn init_with_timeout(mut conn: Connection, busy_timeout: Duration) -> Result<Self> {
+        conn.busy_timeout(busy_timeout)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
-             CREATE TABLE IF NOT EXISTS issue_comments (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               repo TEXT NOT NULL,
-               number INTEGER NOT NULL,
-               author TEXT NOT NULL,
-               body TEXT NOT NULL,
-               created_at INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_comments_issue ON issue_comments(repo, number);
+        let deadline = lock_deadline(busy_timeout);
+        retry_while_busy(&mut conn, deadline, |c| c.execute_batch("PRAGMA journal_mode = WAL;"))?;
+        retry_while_busy(&mut conn, deadline, |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA_SQL)?;
+            migrate_comment_anchors(&tx)?;
+            migrate_repo_protection(&tx)?;
+            tx.commit()
+        })?;
 
-             CREATE TABLE IF NOT EXISTS prs (
-               repo TEXT NOT NULL,
-               number INTEGER NOT NULL,
-               issue INTEGER,
-               head_branch TEXT NOT NULL,
-               base_branch TEXT NOT NULL,
-               title TEXT NOT NULL,
-               body TEXT NOT NULL,
-               head_sha TEXT NOT NULL,
-               state TEXT NOT NULL,
-               labels TEXT NOT NULL DEFAULT '[]',
-               merge_sha TEXT,
-               created_at INTEGER NOT NULL,
-               updated_at INTEGER NOT NULL,
-               merged_at INTEGER,
-               PRIMARY KEY (repo, number)
-             );
-             CREATE INDEX IF NOT EXISTS idx_prs_branch ON prs(repo, head_branch);
-
-             CREATE TABLE IF NOT EXISTS checks (
-               repo TEXT NOT NULL,
-               sha TEXT NOT NULL,
-               name TEXT NOT NULL,
-               state TEXT NOT NULL,
-               summary TEXT NOT NULL DEFAULT '',
-               updated_at INTEGER NOT NULL,
-               PRIMARY KEY (repo, sha, name)
-             );
-
-             CREATE TABLE IF NOT EXISTS events (
-               seq INTEGER PRIMARY KEY AUTOINCREMENT,
-               ts INTEGER NOT NULL,
-               repo TEXT NOT NULL,
-               kind TEXT NOT NULL,
-               actor TEXT NOT NULL,
-               data TEXT NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS webhooks (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               url TEXT NOT NULL,
-               repo TEXT,
-               events TEXT NOT NULL DEFAULT '[]',
-               secret TEXT NOT NULL DEFAULT '',
-               active INTEGER NOT NULL DEFAULT 1
-             );
-
-             CREATE TABLE IF NOT EXISTS agent_keys (
-               name TEXT PRIMARY KEY,
-               token_hash TEXT NOT NULL UNIQUE,
-               created_at INTEGER NOT NULL,
-               revoked_at INTEGER
-             );
-
-             CREATE TABLE IF NOT EXISTS repo_protection (
-               repo TEXT PRIMARY KEY,
-               protected_branches TEXT NOT NULL,
-               require_checks TEXT NOT NULL DEFAULT '[]',
-               owner_token_hash TEXT,
-               reject_co_authored_by INTEGER NOT NULL DEFAULT 0,
-               updated_at INTEGER NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS repo_stats (
-               repo TEXT NOT NULL,
-               sha TEXT NOT NULL,
-               version INTEGER NOT NULL,
-               data TEXT NOT NULL,
-               computed_at INTEGER NOT NULL,
-               PRIMARY KEY (repo, sha)
-             );",
-        )?;
-        migrate_comment_anchors(&conn)?;
-        migrate_repo_protection(&conn)?;
+        conn.busy_timeout(busy_timeout)?;
         Ok(Self { conn })
     }
 
@@ -904,29 +920,90 @@ impl AnvilStore {
     }
 }
 
+fn is_sqlite_lock_contention(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(sqlite_err, _)
+            if matches!(
+                sqlite_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn retry_jitter(attempt: u32) -> Duration {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    std::thread::current().id().hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    Duration::from_millis(hasher.finish() % 5)
+}
+
+fn lock_deadline(budget: Duration) -> Instant {
+    Instant::now() + budget
+}
+
+/// Run a SQLite startup step, retrying transient lock-contention errors (`SQLITE_BUSY` / `SQLITE_LOCKED`) with
+/// bounded backoff until `deadline`.
+///
+/// SQLite bypasses `busy_timeout` on some lock-upgrade deadlocks (notably concurrent `PRAGMA journal_mode = WAL`
+/// transitions on a rollback-journal database) and snapshot conflicts, returning `SQLITE_BUSY` immediately. Bounded
+/// retrying absorbs that transient contention while surfacing genuine errors immediately and lock timeouts once
+/// `deadline` elapses.
+fn retry_while_busy<T>(
+    conn: &mut Connection,
+    deadline: Instant,
+    mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let mut backoff = INITIAL_RETRY_BACKOFF;
+    let mut attempt = 0_u32;
+    loop {
+        let remaining_before = deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(remaining_before)?;
+        match op(conn) {
+            Ok(val) => return Ok(val),
+            Err(err) if is_sqlite_lock_contention(&err) => {
+                if !conn.is_autocommit() {
+                    drop(conn.execute_batch("ROLLBACK;"));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                let delay = (backoff + retry_jitter(attempt)).min(remaining);
+                std::thread::sleep(delay);
+                backoff = backoff.saturating_mul(2).min(MAX_RETRY_BACKOFF);
+                attempt = attempt.saturating_add(1);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Additive migration: older databases get the nullable inline-comment anchor columns; existing rows stay general
 /// comments (all three `NULL`).
-fn migrate_comment_anchors(conn: &Connection) -> Result<()> {
+fn migrate_comment_anchors(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     migrate_columns(
-        conn,
+        tx,
         "issue_comments",
         &[("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")],
     )
 }
 
 /// Additive migration: older databases get `reject_co_authored_by` on `repo_protection` defaulting to off (`0`).
-fn migrate_repo_protection(conn: &Connection) -> Result<()> {
+fn migrate_repo_protection(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     migrate_columns(
-        conn,
+        tx,
         "repo_protection",
         &[("reject_co_authored_by", "INTEGER NOT NULL DEFAULT 0")],
     )
 }
 
-/// Add any missing `columns` to `table` in one `BEGIN IMMEDIATE` transaction so concurrent openers wait on
-/// `busy_timeout` instead of racing on duplicate-column errors.
-fn migrate_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+/// Add any missing `columns` to `table` inside the caller's `BEGIN IMMEDIATE` transaction so concurrent openers
+/// serialize and never race on duplicate-column errors.
+fn migrate_columns(tx: &rusqlite::Transaction<'_>, table: &str, columns: &[(&str, &str)]) -> rusqlite::Result<()> {
     let cols = {
         let mut stmt = tx.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
         let cols = stmt
@@ -939,7 +1016,6 @@ fn migrate_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> 
             tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"))?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1047,6 +1123,190 @@ mod tests {
             .get_protection("legacy")?
             .ok_or_else(|| anyhow!("expected updated legacy row"))?;
         assert!(updated.reject_co_authored_by);
+        Ok(())
+    }
+
+    fn temp_db_dir(tag: &str) -> Result<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("anvil-db-{tag}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn create_old_rollback_db(path: &Path) -> Result<()> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "CREATE TABLE issue_comments (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               repo TEXT NOT NULL,
+               number INTEGER NOT NULL,
+               author TEXT NOT NULL,
+               body TEXT NOT NULL,
+               created_at INTEGER NOT NULL
+             );
+             INSERT INTO issue_comments (repo, number, author, body, created_at)
+             VALUES ('demo', 1, 'old', 'hi', 5);
+             CREATE TABLE repo_protection (
+               repo TEXT PRIMARY KEY,
+               protected_branches TEXT NOT NULL,
+               require_checks TEXT NOT NULL DEFAULT '[]',
+               owner_token_hash TEXT,
+               updated_at INTEGER NOT NULL
+             );
+             INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
+             VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_open_of_old_db_enables_wal_and_applies_schema_migration_once() -> Result<()> {
+        let base = temp_db_dir("concurrent-wal-once")?;
+        let single_db = base.join("single.db");
+        let race_db = base.join("race.db");
+        create_old_rollback_db(&single_db)?;
+        create_old_rollback_db(&race_db)?;
+
+        drop(AnvilStore::open(&single_db)?);
+        let expected_schema_version: i64 =
+            Connection::open(&single_db)?.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (db, barrier) = (race_db.clone(), std::sync::Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    AnvilStore::open(&db).map(drop).map_err(|e| format!("{e:#}"))
+                })
+            })
+            .collect();
+        for handle in handles {
+            let result = handle.join().map_err(|_| anyhow!("open thread panicked"))?;
+            assert_eq!(result, Ok(()), "concurrent open should succeed");
+        }
+
+        let check = Connection::open(&race_db)?;
+        let journal_mode: String = check.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        let actual_schema_version: i64 = check.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+        assert_eq!(
+            actual_schema_version, expected_schema_version,
+            "schema migration should be applied once across concurrent openers"
+        );
+
+        let store = AnvilStore::open(&race_db)?;
+        let comments = store.list_comments("demo", 1)?;
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments.first().map(|c| c.body.as_str()), Some("hi"));
+        let (prot, _) = store
+            .get_protection("legacy")?
+            .ok_or_else(|| anyhow!("expected legacy protection row"))?;
+        assert!(!prot.reject_co_authored_by);
+
+        drop(store);
+        drop(check);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_while_busy_recovers_from_transient_exclusive_lock() -> Result<()> {
+        let base = temp_db_dir("transient-lock")?;
+        let db = base.join("anvil.db");
+        create_old_rollback_db(&db)?;
+
+        let locker = Connection::open(&db)?;
+        locker.execute_batch("BEGIN EXCLUSIVE;")?;
+
+        let mut conn = Connection::open(&db)?;
+        let mut attempts = 0_u32;
+        retry_while_busy(&mut conn, lock_deadline(BUSY_TIMEOUT), |c| {
+            attempts += 1;
+            if attempts == 1 {
+                // Force immediate SQLITE_BUSY on attempt 1, simulating a lock-upgrade deadlock where SQLite bypasses
+                // `busy_timeout`.
+                c.busy_timeout(Duration::ZERO)?;
+            }
+            let res = c.execute_batch("PRAGMA journal_mode = WAL;");
+            if res.is_err() && attempts == 1 {
+                locker.execute_batch("COMMIT;")?;
+            }
+            res
+        })?;
+
+        assert_eq!(attempts, 2, "expected one retry after lock release");
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+        drop(conn);
+        drop(locker);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn open_fails_after_bounded_wait_when_lock_stays_held() -> Result<()> {
+        let base = temp_db_dir("held-lock")?;
+        let db = base.join("anvil.db");
+        create_old_rollback_db(&db)?;
+
+        let locker = Connection::open(&db)?;
+        locker.execute_batch("BEGIN EXCLUSIVE;")?;
+
+        let conn = Connection::open(&db)?;
+        let Err(err) = AnvilStore::init_with_timeout(conn, Duration::from_millis(20)) else {
+            return Err(anyhow!("expected DatabaseBusy while exclusive lock is held"));
+        };
+
+        let sqlite_err = err
+            .downcast_ref::<rusqlite::Error>()
+            .ok_or_else(|| anyhow!("expected rusqlite::Error, got {err:#}"))?;
+        assert!(
+            is_sqlite_lock_contention(sqlite_err),
+            "expected SQLite lock contention error, got {sqlite_err:?}"
+        );
+
+        locker.execute_batch("ROLLBACK;")?;
+        drop(locker);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn open_surfaces_non_lock_errors_without_retrying() -> Result<()> {
+        let base = temp_db_dir("corrupt-db")?;
+        let db = base.join("corrupt.db");
+        std::fs::write(&db, b"not a sqlite database")?;
+
+        let conn = Connection::open(&db)?;
+        let Err(err) = AnvilStore::init_with_timeout(conn, BUSY_TIMEOUT) else {
+            return Err(anyhow!("expected corrupt database error"));
+        };
+        let sqlite_err = err
+            .downcast_ref::<rusqlite::Error>()
+            .ok_or_else(|| anyhow!("expected rusqlite::Error, got {err:#}"))?;
+        assert!(
+            matches!(
+                sqlite_err,
+                rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::NotADatabase
+            ),
+            "expected NotADatabase, got {sqlite_err:?}"
+        );
+
+        let mut direct_conn = Connection::open(&db)?;
+        let mut attempts = 0_u32;
+        let Err(direct_err) = retry_while_busy(&mut direct_conn, lock_deadline(BUSY_TIMEOUT), |c| {
+            attempts += 1;
+            c.execute_batch("PRAGMA journal_mode = WAL;")
+        }) else {
+            return Err(anyhow!("expected NotADatabase from retry_while_busy"));
+        };
+        assert_eq!(attempts, 1, "genuine non-lock errors must not be retried");
+        assert!(!is_sqlite_lock_contention(&direct_err));
+
+        drop(direct_conn);
+        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 }
