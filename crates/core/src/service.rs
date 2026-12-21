@@ -126,27 +126,21 @@ impl AnvilService {
 
     pub fn list_repos(&self) -> Result<Vec<RepoInfo>> {
         let bare = git::list_bare_repos(&self.forge_dir)?;
-        self.with_store(|s| {
-            let mut out = Vec::with_capacity(bare.len());
-            for b in bare {
-                let git::BareRepo {
-                    name,
-                    path,
-                    default_branch,
-                    branches,
-                } = b;
-                let (open_issues, open_prs) = s.repo_counts(&name)?;
-                out.push(RepoInfo {
-                    name,
-                    path: path.display().to_string(),
-                    default_branch,
-                    branches,
+        let counts = self.with_store(|s| s.all_repo_counts())?;
+        Ok(bare
+            .into_iter()
+            .map(|b| {
+                let (open_issues, open_prs) = counts.get(&b.name).copied().unwrap_or((0, 0));
+                RepoInfo {
+                    name: b.name,
+                    path: b.path.display().to_string(),
+                    default_branch: b.default_branch,
+                    branches: b.branches,
                     open_issues,
                     open_prs,
-                });
-            }
-            Ok(out)
-        })
+                }
+            })
+            .collect())
     }
 
     pub fn create_repo(&self, name: &str, default_branch: &str, actor: &str) -> Result<RepoInfo> {
@@ -315,22 +309,15 @@ impl AnvilService {
         Ok(comment)
     }
 
-    /// Make an open PR's `head_sha` follow its head branch in the bare repo.
+    /// Apply a known live branch tip `live_sha` to an open `pr`.
     ///
-    /// Pushes can land via Smart HTTP or straight into the bare repo on disk, so the branch ref is
-    /// the source of truth. When the tip moved, persist it and emit `pr.synchronize` so consumers
-    /// re-run checks and review at the new head. A missing branch keeps the stored SHA.
-    fn refresh_open_pr_head(&self, pr: &mut PullRequest, actor: &str) -> Result<()> {
-        if !pr.state.eq_ignore_ascii_case("open") {
-            return Ok(());
+    /// Only writes to SQLite and emits `pr.synchronize` when `live_sha` differs from `pr.head_sha`.
+    /// Returns `true` when `pr.head_sha` changed.
+    fn apply_live_pr_head(&self, pr: &mut PullRequest, live_sha: &str, actor: &str) -> Result<bool> {
+        if !pr.state.eq_ignore_ascii_case("open") || live_sha.is_empty() || live_sha == pr.head_sha {
+            return Ok(false);
         }
-        let Ok(live_sha) = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch) else {
-            return Ok(());
-        };
-        if live_sha.is_empty() || live_sha == pr.head_sha {
-            return Ok(());
-        }
-        let before = std::mem::replace(&mut pr.head_sha, live_sha);
+        let before = std::mem::replace(&mut pr.head_sha, live_sha.to_string());
         let moved = self.with_store(|s| s.update_pr_head_sha(&pr.repo, pr.number, &before, &pr.head_sha))?;
         if moved {
             self.emit(
@@ -346,14 +333,43 @@ impl AnvilService {
                 }),
             );
         }
+        Ok(true)
+    }
+
+    /// Make an open PR's `head_sha` follow its head branch in the bare repo.
+    ///
+    /// Pushes can land via Smart HTTP or straight into the bare repo on disk, so the branch ref is
+    /// the source of truth. When the tip moved, persist it and emit `pr.synchronize` so consumers
+    /// re-run checks and review at the new head. A missing branch keeps the stored SHA.
+    fn refresh_open_pr_head(&self, pr: &mut PullRequest, actor: &str) -> Result<()> {
+        if !pr.state.eq_ignore_ascii_case("open") {
+            return Ok(());
+        }
+        let Ok(live_sha) = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch) else {
+            return Ok(());
+        };
+        let _ = self.apply_live_pr_head(pr, &live_sha, actor)?;
         Ok(())
     }
 
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
         git::validate_repo_name(repo)?;
         let mut prs = self.with_store(|s| s.list_prs(repo, open_only))?;
-        for pr in &mut prs {
-            self.refresh_open_pr_head(pr, "anvil")?;
+        let heads = if prs.iter().any(|pr| pr.state.eq_ignore_ascii_case("open")) {
+            let branches = prs
+                .iter()
+                .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+                .map(|pr| pr.head_branch.as_str());
+            git::resolve_branch_heads(&self.forge_dir, repo, branches).ok()
+        } else {
+            None
+        };
+        if let Some(heads) = heads {
+            for pr in &mut prs {
+                if let Some(live_sha) = heads.get(&pr.head_branch) {
+                    let _ = self.apply_live_pr_head(pr, live_sha, "anvil")?;
+                }
+            }
         }
         Ok(prs)
     }
@@ -363,12 +379,19 @@ impl AnvilService {
     pub fn sync_pr_heads(&self, repo: &str, actor: &str) -> Result<Vec<PullRequest>> {
         git::validate_repo_name(repo)?;
         let prs = self.with_store(|s| s.list_prs(repo, true))?;
+        if prs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(heads) = git::resolve_branch_heads(&self.forge_dir, repo, prs.iter().map(|pr| pr.head_branch.as_str()))
+        else {
+            return Ok(Vec::new());
+        };
         let mut moved = Vec::new();
         for mut pr in prs {
-            let before = pr.head_sha.clone();
-            self.refresh_open_pr_head(&mut pr, actor)?;
-            if pr.head_sha != before {
-                moved.push(pr);
+            if let Some(live_sha) = heads.get(&pr.head_branch) {
+                if self.apply_live_pr_head(&mut pr, live_sha, actor)? {
+                    moved.push(pr);
+                }
             }
         }
         Ok(moved)
