@@ -2286,6 +2286,22 @@ fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
+    #[cfg(test)]
+    {
+        // Isolate tests from host git config and OS GECOS fallback so tests that forget an explicit
+        // identity fail on macOS/dev machines instead of only on clean Linux CI runners.
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        cmd.env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+            .env("GIT_CONFIG_VALUE_0", "true");
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -4006,13 +4022,31 @@ mod tests {
         let tree = String::from_utf8(run_git_bytes(&["--git-dir", &bare_s, "mktree"], None, &[])?)?
             .trim()
             .to_string();
-        let staging_sha = run_git(&["--git-dir", &bare_s, "commit-tree", &tree, "-m", "init"], None)?
-            .trim()
-            .to_string();
+        let staging_sha = run_git(
+            &[
+                "--git-dir",
+                &bare_s,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@local",
+                "commit-tree",
+                &tree,
+                "-m",
+                "init",
+            ],
+            None,
+        )?
+        .trim()
+        .to_string();
         let topic_sha = run_git(
             &[
                 "--git-dir",
                 &bare_s,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@local",
                 "commit-tree",
                 &tree,
                 "-p",
@@ -4739,6 +4773,24 @@ mod tests {
             "shorten_ref_in_bare must not spawn show-ref for existing refs: {shorten_calls:?}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_git_subprocesses_do_not_inherit_host_identity() -> Result<()> {
+        let root = unique_temp("no-host-identity");
+        let bare = root.join("demo.git");
+        let bare_s = bare.to_string_lossy().into_owned();
+        let _ = run_git(&["init", "--bare", "-q", "-b", "staging", &bare_s], None)?;
+        let tree = String::from_utf8(run_git_bytes(&["--git-dir", &bare_s, "mktree"], None, &[])?)?
+            .trim()
+            .to_string();
+        let err = run_git(&["--git-dir", &bare_s, "commit-tree", &tree, "-m", "no-ident"], None);
+        drop(std::fs::remove_dir_all(&root));
+        assert!(
+            err.is_err(),
+            "commit-tree without explicit identity must fail in tests instead of inheriting host config or GECOS"
+        );
         Ok(())
     }
 }
