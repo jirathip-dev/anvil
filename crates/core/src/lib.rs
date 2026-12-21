@@ -5,6 +5,7 @@ pub mod db;
 mod diff_lines;
 pub mod git;
 pub mod model;
+mod promotion;
 pub mod protect;
 pub mod search;
 pub mod service;

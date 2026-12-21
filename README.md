@@ -95,3 +95,20 @@ Issues are welcome; pull requests are by invitation ([CONTRIBUTING.md](CONTRIBUT
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your
 option (`MIT OR Apache-2.0`).
+
+### Guarded staging snapshots
+
+Opt in only on a trusted local forge with protected main and staging. Reinstall the current
+pre-receive hook via `anvil repos protect` preserving all settings and requiring `drover/checks`.
+Keep filesystem access to the bare repo and CLI restricted to the trusted operator and service.
+Create `promotion.json` in the bare repo with the same policy used by Drover, for example
+`{"github":"org/demo","ci":["ci.yml"],"nightly":[]}` for CI with no substantive nightly.
+The file enables the guard immediately. Only main is supported. A guarded master is blocked.
+
+Use `drover promote demo --prepare HEAD_SHA` and open a PR from `promotion/HEAD_SHA` into main.
+Inspect the diff, runs and full SHAs. After explicit owner approval and passing checks, run
+`anvil pr merge demo NUMBER --allow-main --approve-head HEAD_SHA --approve-base MAIN_SHA`.
+Drover's local promotion-ready.json expires after ten minutes. Prepare again after expiry or a
+policy or main change. Moving staging forward is fine. The merge preserves both parents and
+must reproduce the tested tree. Generic API merges and token pushes cannot approve a release.
+No files need to be installed for existing unguarded repos.

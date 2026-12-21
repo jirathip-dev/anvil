@@ -2128,7 +2128,14 @@ pub fn merge_branch(
                 fetched.trim()
             );
         }
-        match MergeStrategy::for_head(head_branch) {
+        let snapshot = extra_push_env.iter().find(|(k, _)| *k == "ANVIL_PROMOTION_BASE");
+        let strategy = if let Some((_, base)) = snapshot {
+            verify_snapshot(&tmp, expected_head, base)?;
+            MergeStrategy::NoFf
+        } else {
+            MergeStrategy::for_head(head_branch)
+        };
+        match strategy {
             MergeStrategy::NoFf => {
                 let _ = run_git_env(&["merge", "--no-ff", "-m", message, expected_head], Some(&tmp), &ident)?;
             }
@@ -2136,11 +2143,32 @@ pub fn merge_branch(
                 .with_context(|| format!("squashing `{head_branch}` into `{base_branch}`"))?,
         }
         let sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
+        if snapshot.is_some() {
+            let tree = |rev: &str| run_git(&["rev-parse", &format!("{rev}^{{tree}}")], Some(&tmp));
+            anyhow::ensure!(tree("HEAD")? == tree(expected_head)?, "merge differs from tested tree");
+        }
         push_internal(&tmp, base_branch, extra_push_env)?;
         Ok(sha)
     })();
     cleanup();
     res
+}
+
+fn verify_snapshot(dir: &Path, head: &str, base: &std::ffi::OsStr) -> Result<()> {
+    let current = run_git(&["rev-parse", "HEAD"], Some(dir))?;
+    anyhow::ensure!(base == std::ffi::OsStr::new(current.trim()), "production base moved");
+    let pending = run_git(
+        &[
+            "rev-list",
+            "--first-parent",
+            "refs/remotes/origin/staging",
+            "--not",
+            "HEAD",
+        ],
+        Some(dir),
+    )?;
+    anyhow::ensure!(pending.lines().any(|sha| sha == head), "not a pending staging snapshot");
+    Ok(())
 }
 
 /// In clone `dir`, squash `head` onto the checked-out base as one commit with the [`squash_message`].

@@ -802,3 +802,49 @@ fn independent_in_memory_databases_do_not_share_pr_locks() -> Result<()> {
     drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
+
+#[test]
+fn approval_pins_both_commits_but_staging_can_advance() -> Result<()> {
+    let fx = fixture("guarded")?;
+    let svc = &fx.svc;
+    let feature = svc.create_pr("demo", None, "feat/1", "staging", "Feature", "", false, "test")?;
+    svc.merge_pr("demo", feature.number, false, "test")?;
+    let head = show(&fx, "%H", "origin/staging")?;
+    let base = show(&fx, "%H", "origin/main")?;
+    let branch = format!("promotion/{head}");
+    git(&fx.work, &["push", "origin", &format!("{head}:refs/heads/{branch}")])?;
+    let pr = svc.create_pr("demo", None, &branch, "main", "Release", "", false, "test")?;
+    let dir = fx.forge.join("demo.git");
+    let policy = serde_json::json!({"github":"org/demo","ci":["ci.yml"],"nightly":[]});
+    std::fs::write(dir.join("promotion.json"), policy.to_string())?;
+    let approve = || svc.merge_snapshot("demo", pr.number, &head, &base);
+    assert!(svc.merge_pr("demo", pr.number, true, "test").is_err());
+    assert!(approve().is_err());
+    let record = |time: u64, expected: &str| {
+        std::fs::write(
+            dir.join("promotion-ready.json"),
+            serde_json::json!({
+                "repo":"demo","head":head,"base":expected,"policy":policy,"validated_at":time,"runs":{"ci.yml":5}
+            })
+            .to_string(),
+        )
+    };
+    let now = show(&fx, "%ct", "origin/staging")?.parse::<u64>()?;
+    record(now, &base)?;
+    assert!(approve().is_err());
+    svc.set_check("demo", &head, "drover/checks", "pass", "ok", "test")?;
+    record(0, &base)?;
+    assert!(approve().is_err());
+    record(now, &head)?;
+    assert!(svc.merge_snapshot("demo", pr.number, &head, &head).is_err());
+    record(now, &base)?;
+    assert!(svc.merge_snapshot("demo", pr.number, &base, &base).is_err());
+    git(&fx.work, &["checkout", "-B", "staging", "origin/staging"])?;
+    commit(&fx.work, "later", "wait")?;
+    push_internal(&fx.work, "staging:staging")?;
+    assert!(push_internal(&fx.work, "staging:main").is_err());
+    approve()?;
+    assert_eq!(show(&fx, "%P", "origin/main")?, format!("{base} {head}"));
+    assert_eq!(show(&fx, "%T", "origin/main")?, show(&fx, "%T", &head)?);
+    Ok(())
+}

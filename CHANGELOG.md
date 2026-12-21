@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Guard opt-in main promotions with local approval of a tested staging snapshot and its production base (#79).
+
 - Draft pull requests: `draft` column on `prs` (migrated automatically), `"draft"` in all PR responses and in
   `POST`/`PATCH` `/api/v1/repos/{repo}/prs`, `anvil_pr_create`/`anvil_pr_update` MCP tools, `anvil pr create --draft`
   and `anvil pr edit --draft|--ready`, and `409 Conflict` merge refusal while a PR is draft (#48).

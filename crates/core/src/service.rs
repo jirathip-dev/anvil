@@ -536,12 +536,32 @@ impl AnvilService {
     }
 
     pub fn merge_pr(&self, repo: &str, number: u64, allow_main: bool, actor: &str) -> Result<PullRequest> {
+        self.merge_inner(repo, number, allow_main, actor, None)
+    }
+
+    /// Approve only the named snapshot against the named production commit on this host.
+    pub fn merge_snapshot(&self, repo: &str, number: u64, head: &str, base: &str) -> Result<PullRequest> {
+        self.merge_inner(repo, number, true, "cli", Some((head, base)))
+    }
+
+    fn merge_inner(
+        &self,
+        repo: &str,
+        number: u64,
+        allow_main: bool,
+        actor: &str,
+        approval: Option<(&str, &str)>,
+    ) -> Result<PullRequest> {
         let existing = self.with_repo_store(repo, |s| s.get_pr(repo, number))?;
         validate_pr_mergeable(&existing, allow_main)?;
         let (merge_sha, updated) = {
             let lock = self.lock_pr(&existing)?;
             let pr = self.get_pr(repo, number)?;
             validate_pr_mergeable(&pr, allow_main)?;
+            crate::promotion::authorize(&git::bare_path(&self.forge_dir, repo)?, &pr, approval)?;
+            if approval.is_some() {
+                self.verify_required_checks(&pr, &["drover/checks".into()])?;
+            }
             let protection = self.get_protection(&pr.repo)?;
             self.verify_required_checks(&pr, &protection.require_checks)?;
             let msg = merge_message(&pr);
@@ -549,9 +569,12 @@ impl AnvilService {
                 self.verify_no_ai_coauthors(&pr, &msg)?;
             }
             let active_lock = lock.path().and_then(child_active_pr_lock_env);
-            let extra_env: Vec<(&str, &OsStr)> = active_lock
+            let mut extra_env: Vec<(&str, &OsStr)> = active_lock
                 .as_deref()
                 .map_or_default(|val| vec![(ACTIVE_PR_LOCK_ENV, val)]);
+            if let Some((_, base)) = approval {
+                extra_env.push(("ANVIL_PROMOTION_BASE", OsStr::new(base)));
+            }
             let merge_sha = git::merge_branch(
                 &self.forge_dir,
                 repo,
