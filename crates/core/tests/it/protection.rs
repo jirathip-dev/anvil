@@ -202,7 +202,7 @@ fn merge_pr_requires_passing_checks_on_live_head_sha() -> Result<()> {
         .set_protection("demo", None, Some(&["gatekeeper".to_string()]), None, "test")?;
     let pr = fx
         .svc
-        .create_pr("demo", None, "feat/1", "staging", "feat", "", "test")?;
+        .create_pr("demo", None, "feat/1", "staging", "feat", "", false, "test")?;
 
     let err = fx.svc.merge_pr("demo", pr.number, false, "test");
     assert!(err.is_err_and(|e| e.to_string().contains("gatekeeper=missing")));
@@ -416,7 +416,7 @@ fn reject_co_authored_by_blocks_merge_pr_with_ai_trailers() -> Result<()> {
     push(&fx.work, &["origin", "feat/1"])?;
     let pr = fx
         .svc
-        .create_pr("demo", None, "feat/1", "staging", "Feature", "", "test")?;
+        .create_pr("demo", None, "feat/1", "staging", "Feature", "", false, "test")?;
     fx.svc.set_protection("demo", None, None, Some(true), "test")?;
 
     let err = fx.svc.merge_pr("demo", pr.number, false, "test");

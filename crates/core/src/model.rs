@@ -63,6 +63,8 @@ pub struct PullRequest {
     pub body: String,
     pub head_sha: String,
     pub state: String,
+    #[serde(default)]
+    pub draft: bool,
     pub labels: Vec<String>,
     pub merge_sha: Option<String>,
     pub created_at: i64,

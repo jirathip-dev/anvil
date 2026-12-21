@@ -27,11 +27,15 @@ pub fn bare_path(forge_dir: &Path, repo: &str) -> Result<PathBuf> {
 }
 
 fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String> {
-    run_git_env(args, dir, &[])
+    run_git_env::<&str, &str>(args, dir, &[])
 }
 
-fn run_git_env(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Result<String> {
-    let stdout = run_git_bytes(args, dir, env)?;
+fn run_git_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+    args: &[&str],
+    dir: Option<&Path>,
+    env: &[(K, V)],
+) -> Result<String> {
+    let stdout = run_git_bytes_env(args, dir, env)?;
     Ok(String::from_utf8_lossy(&stdout).to_string())
 }
 
@@ -2091,13 +2095,17 @@ pub fn merge_branch(
     base_branch: &str,
     message: &str,
     identity: &CommitIdentity,
+    extra_push_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<String> {
+    static MERGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let bare = bare_path(forge_dir, repo)?;
     if !bare.exists() {
         bail!("bare repo `{repo}` does not exist");
     }
+    let seq = MERGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
-        "anvil-merge-{repo}-{}",
+        "anvil-merge-{repo}-{}-{}-{seq}",
+        std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
@@ -2128,7 +2136,7 @@ pub fn merge_branch(
                 .with_context(|| format!("squashing `{head_branch}` into `{base_branch}`"))?,
         }
         let sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        push_internal(&tmp, base_branch)?;
+        push_internal(&tmp, base_branch, extra_push_env)?;
         Ok(sha)
     })();
     cleanup();
@@ -2150,12 +2158,11 @@ fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) 
 }
 
 /// Push `branch` from clone `dir` with `ANVIL_INTERNAL_MERGE=1`, which the protection hook accepts.
-fn push_internal(dir: &Path, branch: &str) -> Result<()> {
-    let _ = run_git_env(
-        &["push", "origin", branch],
-        Some(dir),
-        &[(crate::protect::INTERNAL_MERGE_ENV, "1")],
-    )?;
+fn push_internal(dir: &Path, branch: &str, extra_env: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
+    let mut env = Vec::with_capacity(extra_env.len() + 1);
+    env.push((crate::protect::INTERNAL_MERGE_ENV, std::ffi::OsStr::new("1")));
+    env.extend_from_slice(extra_env);
+    let _ = run_git_env(&["push", "origin", branch], Some(dir), &env)?;
     Ok(())
 }
 
@@ -2261,6 +2268,14 @@ std::thread_local! {
 }
 
 fn run_git_bytes(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Result<Vec<u8>> {
+    run_git_bytes_env(args, dir, env)
+}
+
+fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+    args: &[&str],
+    dir: Option<&Path>,
+    env: &[(K, V)],
+) -> Result<Vec<u8>> {
     #[cfg(test)]
     TEST_GIT_CALLS.with(|calls| {
         if let Some(log) = calls.borrow_mut().as_mut() {
@@ -2271,7 +2286,9 @@ fn run_git_bytes(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Res
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    cmd.envs(env.iter().copied());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let out = cmd
         .args(args)
         .output()

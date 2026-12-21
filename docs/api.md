@@ -70,19 +70,20 @@ Issues and pull requests share one number sequence per repo, so comments on a PR
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/repos/{repo}/prs` | `?open=true\|false` | pull requests |
-| `POST` | `/api/v1/repos/{repo}/prs` | `{"head_branch", "base_branch", "title", "body"?, "issue"?}` | the new PR |
+| `POST` | `/api/v1/repos/{repo}/prs` | `{"head_branch", "base_branch", "title", "body"?, "issue"?, "draft"?}` | the new PR |
 | `GET` | `/api/v1/repos/{repo}/prs/{n}` | | the PR |
-| `PATCH` | `/api/v1/repos/{repo}/prs/{n}` | `{"title"?, "body"?}` | the edited PR |
+| `PATCH` | `/api/v1/repos/{repo}/prs/{n}` | `{"title"?, "body"?, "draft"?}` | the edited PR |
 | `GET` | `/api/v1/repos/{repo}/prs/{n}/diff` | | the unified diff |
 | `POST` | `/api/v1/repos/{repo}/prs/{n}/merge` | `{"allow_main"?}` | the merged PR |
 | `GET` | `/api/v1/repos/{repo}/checks/{sha}` | | check runs for a commit |
 | `POST` | `/api/v1/repos/{repo}/checks/{sha}` | `{"name", "state", "summary"?}` | the check run |
 
 A check's `state` is stored lowercased and is by convention `pending`, `pass` or `fail`; only `pass` satisfies a
-required check. Posting the same `name` for the same commit again replaces it. A merge refuses a
-`main` or `master` base without `"allow_main": true`, and refuses while any required check is not `pass` on the
-PR's live head. A `PATCH` to a PR needs `title`, `body` or both (`400` otherwise, or if the PR is merged or closed; `404` for a missing PR).
-A PR's head is re-read from the branch whenever it is listed or fetched; when it moved, a
+required check. Posting the same `name` for the same commit again replaces it. A merge refuses a draft PR with
+`409 Conflict` (`"cannot merge a draft pull request"`), refuses a `main` or `master` base without
+`"allow_main": true`, and refuses while any required check is not `pass` on the PR's live head. A `PATCH` to a
+PR needs at least one of `title`, `body` or `draft` (`400` otherwise, or if the PR is merged or closed; `404`
+for a missing PR). A PR's head is re-read from the branch whenever it is listed or fetched; when it moved, a
 `pr.synchronize` event is logged.
 
 ```sh

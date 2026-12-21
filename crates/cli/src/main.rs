@@ -4,6 +4,7 @@
     reason = "CLI binary prints user-facing output to stdout/stderr"
 )]
 
+use anvil_core::model::PullRequest;
 use anvil_core::{default_db_path, default_forge_dir, AnvilService};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -235,18 +236,27 @@ enum PrsCmd {
         /// Linked issue; defaults to a `Fixes #N` / `Closes #N` reference in the body
         #[arg(long)]
         issue: Option<u64>,
+        /// Open the pull request as a draft
+        #[arg(long)]
+        draft: bool,
     },
-    /// Edit a pull request's title and/or body
+    /// Edit a pull request's title, body, and/or draft status
     Edit {
         repo: String,
         number: u64,
-        #[arg(long, required_unless_present_any = ["body", "body_file"])]
+        #[arg(long, required_unless_present_any = ["body", "body_file", "draft", "ready"])]
         title: Option<String>,
         #[arg(long, conflicts_with = "body_file")]
         body: Option<String>,
         /// Read the new body from a file (`-` for stdin)
         #[arg(long, value_name = "PATH")]
         body_file: Option<PathBuf>,
+        /// Mark the pull request as a draft
+        #[arg(long, conflicts_with = "ready")]
+        draft: bool,
+        /// Mark the pull request as ready for review
+        #[arg(long, conflicts_with = "draft")]
+        ready: bool,
     },
     Diff {
         repo: String,
@@ -299,6 +309,19 @@ fn read_body_file(path: &std::path::Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading --body-file {}", path.display()))
 }
 
+fn pr_lock_timeout_from_env() -> Result<Option<std::time::Duration>> {
+    match std::env::var("ANVIL_PR_LOCK_TIMEOUT_MS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let ms: u64 = raw
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid ANVIL_PR_LOCK_TIMEOUT_MS `{raw}`"))?;
+            Ok(Some(std::time::Duration::from_millis(ms)))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -309,7 +332,11 @@ async fn main() -> Result<()> {
     };
     let forge_dir = cli.forge_dir.unwrap_or_else(default_forge_dir);
     let db_path = cli.db.unwrap_or_else(default_db_path);
-    let svc = Arc::new(AnvilService::open(forge_dir, &db_path)?);
+    let mut svc = AnvilService::open(forge_dir, &db_path)?;
+    if let Some(timeout) = pr_lock_timeout_from_env()? {
+        svc = svc.with_pr_lock_timeout(timeout);
+    }
+    let svc = Arc::new(svc);
 
     match cmd {
         Cmd::Repos { sub } => match sub {
@@ -409,10 +436,7 @@ async fn main() -> Result<()> {
                     print_json(&items)?;
                 } else {
                     for p in items {
-                        println!(
-                            "PR #{} [{}] {} -> {} {}",
-                            p.number, p.state, p.head_branch, p.base_branch, p.title
-                        );
+                        println!("{}", format_pr_line(&p));
                     }
                 }
             }
@@ -424,11 +448,12 @@ async fn main() -> Result<()> {
                 title,
                 body,
                 issue,
+                draft,
             } => {
                 let repo = repo
                     .or(repo_flag)
                     .ok_or_else(|| anyhow::anyhow!("a repository is required"))?;
-                let p = svc.create_pr(&repo, issue, &head, &base, &title, &body, "cli")?;
+                let p = svc.create_pr(&repo, issue, &head, &base, &title, &body, draft, "cli")?;
                 print_json(&p)?;
             }
             PrsCmd::Edit {
@@ -437,12 +462,15 @@ async fn main() -> Result<()> {
                 title,
                 body,
                 body_file,
+                draft,
+                ready,
             } => {
                 let body = match body_file {
                     Some(path) => Some(read_body_file(&path)?),
                     None => body,
                 };
-                let p = svc.update_pr(&repo, number, title.as_deref(), body.as_deref(), "cli")?;
+                let draft = resolve_edit_draft(draft, ready);
+                let p = svc.update_pr(&repo, number, title.as_deref(), body.as_deref(), draft, "cli")?;
                 print_json(&p)?;
             }
             PrsCmd::Diff { repo, number } => {
@@ -581,12 +609,26 @@ fn backfill_protection(svc: &AnvilService) -> Result<()> {
     Ok(())
 }
 
+/// Format one line of `anvil pr ls` text output, marking draft PRs.
+fn format_pr_line(p: &PullRequest) -> String {
+    let draft = if p.draft { " draft" } else { "" };
+    format!(
+        "PR #{} [{}{}] {} -> {} {}",
+        p.number, p.state, draft, p.head_branch, p.base_branch, p.title
+    )
+}
+
+/// Translate mutually exclusive `--draft` / `--ready` CLI flags into an optional `draft` update.
+fn resolve_edit_draft(draft: bool, ready: bool) -> Option<bool> {
+    draft.then_some(true).or_else(|| ready.then_some(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    type CreateArgs = (Option<String>, Option<String>, Option<u64>, String);
+    type CreateArgs = (Option<String>, Option<String>, Option<u64>, String, bool);
 
     fn parse_create(args: &[&str]) -> Result<CreateArgs> {
         let cli = Cli::try_parse_from(args)?;
@@ -598,9 +640,10 @@ mod tests {
                         repo_flag,
                         issue,
                         body,
+                        draft,
                         ..
                     },
-            } => Ok((repo, repo_flag, issue, body)),
+            } => Ok((repo, repo_flag, issue, body, draft)),
             _ => anyhow::bail!("expected prs create"),
         }
     }
@@ -615,14 +658,14 @@ mod tests {
         let base = [
             "anvil", "prs", "create", "anvil", "--head", "feat", "--base", "staging", "--title", "T",
         ];
-        let (repo, flag, issue, body) = parse_create(&base)?;
+        let (repo, flag, issue, body, draft) = parse_create(&base)?;
         assert_eq!(repo.as_deref(), Some("anvil"));
-        assert_eq!((flag, issue, body.as_str()), (None, None, ""));
+        assert_eq!((flag, issue, body.as_str(), draft), (None, None, "", false));
         Ok(())
     }
 
     #[test]
-    fn pr_alias_with_repo_flag_issue_and_body() -> Result<()> {
+    fn pr_alias_with_repo_flag_issue_body_and_draft() -> Result<()> {
         let args = [
             "anvil",
             "pr",
@@ -639,24 +682,31 @@ mod tests {
             "Fixes #1",
             "--issue",
             "1",
+            "--draft",
         ];
-        let (repo, flag, issue, body) = parse_create(&args)?;
+        let (repo, flag, issue, body, draft) = parse_create(&args)?;
         assert_eq!(
-            (repo, flag.as_deref(), issue, body.as_str()),
-            (None, Some("anvil"), Some(1), "Fixes #1")
+            (repo, flag.as_deref(), issue, body.as_str(), draft),
+            (None, Some("anvil"), Some(1), "Fixes #1", true)
         );
         Ok(())
     }
 
-    type EditArgs = (Option<String>, Option<String>, Option<PathBuf>);
+    type EditArgs = (Option<String>, Option<String>, Option<PathBuf>, bool, bool);
 
     fn parse_edit(args: &[&str]) -> Result<EditArgs> {
         match Cli::try_parse_from(args)?.cmd {
             Cmd::Prs {
-                sub: PrsCmd::Edit {
-                    title, body, body_file, ..
-                },
-            } => Ok((title, body, body_file)),
+                sub:
+                    PrsCmd::Edit {
+                        title,
+                        body,
+                        body_file,
+                        draft,
+                        ready,
+                        ..
+                    },
+            } => Ok((title, body, body_file, draft, ready)),
             _ => anyhow::bail!("expected prs edit"),
         }
     }
@@ -665,15 +715,60 @@ mod tests {
     fn prs_edit_needs_a_field_and_one_body_source() -> Result<()> {
         let base = ["anvil", "pr", "edit", "anvil", "7"];
         let with = |extra: &[&'static str]| [&base[..], extra].concat();
-        assert_eq!(parse_edit(&with(&["--body", "B"]))?, (None, Some("B".into()), None));
-        assert_eq!(parse_edit(&with(&["--title", "T"]))?, (Some("T".into()), None, None));
+        assert_eq!(
+            parse_edit(&with(&["--body", "B"]))?,
+            (None, Some("B".into()), None, false, false)
+        );
+        assert_eq!(
+            parse_edit(&with(&["--title", "T"]))?,
+            (Some("T".into()), None, None, false, false)
+        );
         assert_eq!(
             parse_edit(&with(&["--title", "T", "--body-file", "-"]))?,
-            (Some("T".into()), None, Some(PathBuf::from("-")))
+            (Some("T".into()), None, Some(PathBuf::from("-")), false, false)
+        );
+        assert_eq!(parse_edit(&with(&["--draft"]))?, (None, None, None, true, false));
+        assert_eq!(parse_edit(&with(&["--ready"]))?, (None, None, None, false, true));
+        assert_eq!(
+            parse_edit(&with(&["--title", "T", "--draft"]))?,
+            (Some("T".into()), None, None, true, false)
+        );
+        assert_eq!(
+            parse_edit(&with(&["--body", "B", "--ready"]))?,
+            (None, Some("B".into()), None, false, true)
         );
         assert!(parse_edit(&base).is_err(), "an edit with nothing to change is refused");
         assert!(parse_edit(&with(&["--body", "B", "--body-file", "f"])).is_err());
+        assert!(parse_edit(&with(&["--draft", "--ready"])).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn pr_list_line_marks_draft_and_edit_draft_flags_resolve() {
+        let mut pr = PullRequest {
+            repo: "anvil".into(),
+            number: 7,
+            issue: None,
+            head_branch: "feat/draft".into(),
+            base_branch: "staging".into(),
+            title: "WIP".into(),
+            body: String::new(),
+            head_sha: "abc123".into(),
+            state: "open".into(),
+            draft: false,
+            labels: Vec::new(),
+            merge_sha: None,
+            created_at: 0,
+            updated_at: 0,
+            merged_at: None,
+        };
+        assert_eq!(format_pr_line(&pr), "PR #7 [open] feat/draft -> staging WIP");
+        pr.draft = true;
+        assert_eq!(format_pr_line(&pr), "PR #7 [open draft] feat/draft -> staging WIP");
+
+        assert_eq!(resolve_edit_draft(false, false), None);
+        assert_eq!(resolve_edit_draft(true, false), Some(true));
+        assert_eq!(resolve_edit_draft(false, true), Some(false));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use anvil_core::AnvilService;
+use anvil_core::{AnvilService, DraftMergeError, PrLockBusyError};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -21,7 +21,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn notify(&self) {
+    pub(crate) fn notify(&self) {
         drop(self.events_tx.send(()));
     }
 }
@@ -40,6 +40,10 @@ impl ApiError {
     #[must_use]
     pub fn bad_request(err: impl std::fmt::Display) -> Self {
         Self(StatusCode::BAD_REQUEST, err.to_string())
+    }
+    #[must_use]
+    fn conflict(err: impl std::fmt::Display) -> Self {
+        Self(StatusCode::CONFLICT, err.to_string())
     }
 }
 
@@ -352,6 +356,8 @@ struct PrCreateBody {
     title: String,
     #[serde(default)]
     body: String,
+    #[serde(default)]
+    draft: bool,
     actor: Option<String>,
 }
 
@@ -370,6 +376,7 @@ async fn pr_create(
             &body.base_branch,
             &body.title,
             &body.body,
+            body.draft,
             &actor,
         )
     })
@@ -384,6 +391,7 @@ async fn pr_create(
 struct PrUpdateBody {
     title: Option<String>,
     body: Option<String>,
+    draft: Option<bool>,
     actor: Option<String>,
 }
 
@@ -392,16 +400,30 @@ async fn pr_update(
     Path((repo, number)): Path<(String, u64)>,
     Json(body): Json<PrUpdateBody>,
 ) -> Result<Json<Value>, ApiError> {
-    AnvilService::validate_pr_update(body.title.as_deref(), body.body.as_deref()).map_err(ApiError::bad_request)?;
+    AnvilService::validate_pr_update(body.title.as_deref(), body.body.as_deref(), body.draft)
+        .map_err(ApiError::bad_request)?;
     require_pr(&st, &repo, number)?;
     let svc = Arc::clone(&st.service);
     let actor = body.actor.unwrap_or_else(|| "http".into());
     let pr = tokio::task::spawn_blocking(move || {
-        svc.update_pr(&repo, number, body.title.as_deref(), body.body.as_deref(), &actor)
+        svc.update_pr(
+            &repo,
+            number,
+            body.title.as_deref(),
+            body.body.as_deref(),
+            body.draft,
+            &actor,
+        )
     })
     .await
     .map_err(ApiError::internal)?
-    .map_err(ApiError::bad_request)?;
+    .map_err(|err| {
+        if err.is::<PrLockBusyError>() {
+            ApiError::conflict(err)
+        } else {
+            ApiError::bad_request(err)
+        }
+    })?;
     st.notify();
     Ok(Json(serde_json::to_value(pr).map_err(ApiError::internal)?))
 }
@@ -436,7 +458,13 @@ async fn pr_merge(
     let pr = tokio::task::spawn_blocking(move || svc.merge_pr(&repo, number, b.allow_main, &actor))
         .await
         .map_err(ApiError::internal)?
-        .map_err(ApiError::bad_request)?;
+        .map_err(|err| {
+            if err.is::<DraftMergeError>() || err.is::<PrLockBusyError>() {
+                ApiError::conflict(err)
+            } else {
+                ApiError::bad_request(err)
+            }
+        })?;
     st.notify();
     Ok(Json(serde_json::to_value(pr).map_err(ApiError::internal)?))
 }

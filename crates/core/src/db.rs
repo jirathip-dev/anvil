@@ -7,8 +7,10 @@ use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,6 +56,7 @@ CREATE TABLE IF NOT EXISTS prs (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   merged_at INTEGER,
+  draft INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (repo, number)
 );
 CREATE INDEX IF NOT EXISTS idx_prs_branch ON prs(repo, head_branch);
@@ -111,14 +114,19 @@ CREATE TABLE IF NOT EXISTS repo_stats (
   PRIMARY KEY (repo, sha)
 );";
 
+static NEXT_MEMORY_DB_ID: AtomicU64 = AtomicU64::new(1);
+static MEMORY_DB_ID_INIT: Mutex<()> = Mutex::new(());
+
 pub struct AnvilStore {
     conn: Connection,
 }
 
 impl AnvilStore {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if !path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let conn = Connection::open(path).with_context(|| format!("opening anvil db {}", path.display()))?;
         Self::init(conn)
@@ -127,6 +135,70 @@ impl AnvilStore {
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init(conn)
+    }
+
+    /// SQLite's resolved filesystem path for the `main` database, or `None` for in-memory or temporary databases.
+    pub(crate) fn resolved_db_path(&self) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.conn.path() {
+            return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let mut stmt = self.conn.prepare("PRAGMA database_list")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                if name == "main" {
+                    let path = row
+                        .get_ref(2)?
+                        .as_bytes_or_null()?
+                        .filter(|b| !b.is_empty())
+                        .map(|b| PathBuf::from(OsStr::from_bytes(b)));
+                    return Ok(path);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Process-local identity for a fileless (in-memory or temporary) SQLite database.
+    ///
+    /// Stored inside the database itself so connections that SQLite resolves to the same shared
+    /// in-memory store read the same ID (even across different URI spellings), while independent
+    /// shared or private in-memory databases each receive a distinct ID.
+    pub(crate) fn memory_db_id(&self) -> Result<u64> {
+        let _guard = MEMORY_DB_ID_INIT
+            .lock()
+            .map_err(|_| anyhow!("memory db id lock poisoned"))?;
+        if let Ok(Some(id)) = self
+            .conn
+            .query_row("SELECT id FROM anvil_memory_lock_id WHERE singleton = 1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+        {
+            return u64::try_from(id).map_err(|_| anyhow!("invalid memory db id {id}"));
+        }
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS anvil_memory_lock_id (
+               singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+               id INTEGER NOT NULL
+             );",
+        )?;
+        let candidate = i64::try_from(NEXT_MEMORY_DB_ID.fetch_add(1, Ordering::Relaxed))
+            .map_err(|_| anyhow!("memory db id overflow"))?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO anvil_memory_lock_id (singleton, id) VALUES (1, ?1)",
+            params![candidate],
+        )?;
+        let id: i64 = self
+            .conn
+            .query_row("SELECT id FROM anvil_memory_lock_id WHERE singleton = 1", [], |r| {
+                r.get(0)
+            })?;
+        u64::try_from(id).map_err(|_| anyhow!("invalid memory db id {id}"))
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -143,6 +215,7 @@ impl AnvilStore {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA_SQL)?;
             migrate_comment_anchors(&tx)?;
+            migrate_prs(&tx)?;
             migrate_repo_protection(&tx)?;
             tx.commit()
         })?;
@@ -437,10 +510,10 @@ impl AnvilStore {
 
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<PullRequest>> {
         let sql = if open_only {
-            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at
+            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft
              FROM prs WHERE repo = ?1 AND LOWER(state) = 'open' ORDER BY number DESC"
         } else {
-            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at
+            "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft
              FROM prs WHERE repo = ?1 ORDER BY number DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -468,7 +541,7 @@ impl AnvilStore {
     pub fn get_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         self.conn
             .query_row(
-                "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at
+                "SELECT repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft
                  FROM prs WHERE repo = ?1 AND number = ?2",
                 params![repo, i64::try_from(number)?],
                 row_to_pr,
@@ -490,12 +563,13 @@ impl AnvilStore {
         title: &str,
         body: &str,
         head_sha: &str,
+        draft: bool,
     ) -> Result<PullRequest> {
         let number = self.next_number(repo)?;
         let now = Self::now_ts();
         self.conn.execute(
-            "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', '[]', NULL, ?9, ?9, NULL)",
+            "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', '[]', NULL, ?9, ?9, NULL, ?10)",
             params![
                 repo,
                 i64::try_from(number)?,
@@ -505,21 +579,30 @@ impl AnvilStore {
                 title,
                 body,
                 head_sha,
-                now
+                now,
+                i64::from(draft)
             ],
         )?;
         self.get_pr(repo, number)
     }
 
-    /// Replace an open PR's `title` and/or `body`, leaving a `None` field as it was.
+    /// Replace an open PR's `title`, `body`, and/or `draft` status, leaving a `None` field as it was.
     ///
     /// The state check and the write are one conditional `UPDATE`, so a PR merged or closed
     /// concurrently can't be edited. Errors if the PR does not exist or is not open.
-    pub fn update_pr(&self, repo: &str, number: u64, title: Option<&str>, body: Option<&str>) -> Result<PullRequest> {
+    pub(crate) fn update_pr(
+        &self,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        draft: Option<bool>,
+    ) -> Result<PullRequest> {
+        let draft_int = draft.map(i64::from);
         let changed = self.conn.execute(
-            "UPDATE prs SET title = COALESCE(?1, title), body = COALESCE(?2, body), updated_at = ?3
-             WHERE repo = ?4 AND number = ?5 AND LOWER(state) = 'open'",
-            params![title, body, Self::now_ts(), repo, i64::try_from(number)?],
+            "UPDATE prs SET title = COALESCE(?1, title), body = COALESCE(?2, body), draft = COALESCE(?3, draft), updated_at = ?4
+             WHERE repo = ?5 AND number = ?6 AND LOWER(state) = 'open'",
+            params![title, body, draft_int, Self::now_ts(), repo, i64::try_from(number)?],
         )?;
         if changed == 0 {
             let cur = self.get_pr(repo, number)?;
@@ -545,13 +628,27 @@ impl AnvilStore {
         Ok(changed > 0)
     }
 
-    pub fn mark_pr_merged(&self, repo: &str, number: u64, merge_sha: &str) -> Result<PullRequest> {
+    /// Mark an open, non-draft PR as merged.
+    ///
+    /// The state and draft checks and the write are one conditional `UPDATE`, so a PR that is not
+    /// open or is marked draft can never be recorded as merged.
+    pub(crate) fn mark_pr_merged(&self, repo: &str, number: u64, merge_sha: &str) -> Result<PullRequest> {
         let now = Self::now_ts();
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE prs SET state = 'merged', merge_sha = ?1, merged_at = ?2, updated_at = ?2
-             WHERE repo = ?3 AND number = ?4",
+             WHERE repo = ?3 AND number = ?4 AND LOWER(state) = 'open' AND draft = 0",
             params![merge_sha, now, repo, i64::try_from(number)?],
         )?;
+        if changed == 0 {
+            let cur = self.get_pr(repo, number)?;
+            if !cur.state.eq_ignore_ascii_case("open") {
+                return Err(anyhow!("PR {repo} #{number} is not open (state={})", cur.state));
+            }
+            if cur.draft {
+                return Err(anyhow::Error::new(crate::service::DraftMergeError));
+            }
+            return Err(anyhow!("PR {repo} #{number} could not be marked merged"));
+        }
         self.get_pr(repo, number)
     }
 
@@ -776,148 +873,346 @@ impl AnvilStore {
         Ok(())
     }
 
-    /// Clean one-shot import of issues, comments, and PRs from a Drover v1 SQLite `state.db`.
-    /// Maps old `drover` fleet -> `drover-archive` and normalizes states to lowercase.
-    pub fn import_from_drover_v1(&mut self, v1_db: &Path) -> Result<ImportSummary> {
-        let src = Connection::open(v1_db).with_context(|| format!("opening v1 state db {}", v1_db.display()))?;
-        let tx = self.conn.transaction()?;
-        let mut issues_n = 0usize;
-        let mut comments_n = 0usize;
-        let mut prs_n = 0usize;
-
-        {
-            let mut stmt =
-                src.prepare("SELECT fleet, number, title, body, state, labels, created, updated, closed FROM issues")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (fleet, num, title, body, state, labels, created, updated, closed) = row?;
-                let repo = map_v1_fleet(&fleet);
-                tx.execute(
-                    "INSERT OR REPLACE INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        repo,
-                        num,
-                        title,
-                        body,
-                        state.to_lowercase(),
-                        labels,
-                        created,
-                        updated,
-                        closed
-                    ],
-                )?;
-                issues_n += 1;
+    /// Subset of `candidates` that currently exist in `prs` with `LOWER(state) = 'open'`.
+    pub(crate) fn open_pr_keys_in(&self, candidates: &BTreeSet<(String, u64)>) -> Result<BTreeSet<(String, u64)>> {
+        if candidates.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM prs WHERE repo = ?1 AND number = ?2 AND LOWER(state) = 'open'")?;
+        let mut open = BTreeSet::new();
+        for (repo, number) in candidates {
+            let num = i64::try_from(*number)?;
+            if stmt.query_row(params![repo, num], |_| Ok(())).optional()?.is_some() {
+                open.insert((repo.clone(), *number));
             }
         }
-
-        {
-            let mut stmt = src.prepare("SELECT id, fleet, number, author, body, at FROM issue_comments")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, fleet, num, author, body, at) = row?;
-                let repo = map_v1_fleet(&fleet);
-                tx.execute(
-                    "INSERT OR REPLACE INTO issue_comments (id, repo, number, author, body, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![id, repo, num, author, body, at],
-                )?;
-                comments_n += 1;
-            }
-        }
-
-        {
-            let mut stmt = src.prepare(
-                "SELECT fleet, number, issue, branch, base, title, body, head_sha, state, labels, merge_sha, created, updated, merged FROM prs",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, i64>(12)?,
-                    r.get::<_, Option<i64>>(13)?,
-                ))
-            })?;
-            for row in rows {
-                let (
-                    fleet,
-                    num,
-                    issue,
-                    branch,
-                    base,
-                    title,
-                    body,
-                    head_sha,
-                    state,
-                    labels,
-                    merge_sha,
-                    created,
-                    updated,
-                    merged,
-                ) = row?;
-                let repo = map_v1_fleet(&fleet);
-                tx.execute(
-                    "INSERT OR REPLACE INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                    params![
-                        repo,
-                        num,
-                        issue,
-                        branch,
-                        base,
-                        title,
-                        body,
-                        head_sha,
-                        state.to_lowercase(),
-                        labels,
-                        merge_sha,
-                        created,
-                        updated,
-                        merged
-                    ],
-                )?;
-                prs_n += 1;
-            }
-        }
-
-        tx.commit()?;
-        Ok(ImportSummary {
-            issues: issues_n,
-            comments: comments_n,
-            prs: prs_n,
-        })
+        Ok(open)
     }
+
+    /// Apply a pre-loaded Drover v1 snapshot inside one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Returns [`V1ImportOutcome::NeedPrLocks`] without writing anything if any PR in `data`
+    /// currently exists as `open` in Anvil without its lock in `held_locks`, so the caller can
+    /// acquire the missing per-PR locks and retry. Re-importing preserves existing Anvil-only
+    /// columns (such as PR `draft` status and inline comment anchors) and refuses to mark an
+    /// existing draft PR merged or overwrite an already-merged PR with conflicting state/SHA.
+    pub(crate) fn apply_drover_v1_import(
+        &mut self,
+        data: &V1ImportData,
+        held_locks: &BTreeSet<(String, u64)>,
+    ) -> Result<V1ImportOutcome> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let missing = unlocked_open_prs(&tx, &data.prs, held_locks)?;
+        if !missing.is_empty() {
+            return Ok(V1ImportOutcome::NeedPrLocks(missing));
+        }
+        let issues = apply_v1_issues(&tx, &data.issues)?;
+        let comments = apply_v1_comments(&tx, &data.comments)?;
+        let prs = apply_v1_prs(&tx, &data.prs)?;
+        tx.commit()?;
+        Ok(V1ImportOutcome::Imported(ImportSummary { issues, comments, prs }))
+    }
+}
+
+pub(crate) enum V1ImportOutcome {
+    Imported(ImportSummary),
+    NeedPrLocks(BTreeSet<(String, u64)>),
+}
+
+pub(crate) struct V1ImportData {
+    issues: Vec<V1IssueRow>,
+    comments: Vec<V1CommentRow>,
+    prs: Vec<V1PrRow>,
+}
+
+impl V1ImportData {
+    /// Load issues, comments, and PRs from a Drover v1 SQLite `state.db` in one read transaction.
+    pub(crate) fn load(v1_db: &Path) -> Result<Self> {
+        let mut src = Connection::open(v1_db).with_context(|| format!("opening v1 state db {}", v1_db.display()))?;
+        let tx = src.transaction()?;
+        let issues = read_v1_issues(&tx)?;
+        let comments = read_v1_comments(&tx)?;
+        let prs = read_v1_prs(&tx)?;
+        Ok(Self { issues, comments, prs })
+    }
+
+    /// Valid `(repo, number)` PR keys touched by this import, sorted in canonical lock order.
+    pub(crate) fn lockable_pr_keys(&self) -> BTreeSet<(String, u64)> {
+        self.prs.iter().filter_map(V1PrRow::lock_key).collect()
+    }
+}
+
+struct V1IssueRow {
+    fleet: String,
+    number: i64,
+    title: String,
+    body: String,
+    state: String,
+    labels: String,
+    created: i64,
+    updated: i64,
+    closed: Option<i64>,
+}
+
+struct V1CommentRow {
+    id: i64,
+    fleet: String,
+    number: i64,
+    author: String,
+    body: String,
+    at: i64,
+}
+
+struct V1PrRow {
+    fleet: String,
+    number: i64,
+    issue: Option<i64>,
+    branch: String,
+    base: String,
+    title: String,
+    body: String,
+    head_sha: String,
+    state: String,
+    labels: String,
+    merge_sha: Option<String>,
+    created: i64,
+    updated: i64,
+    merged: Option<i64>,
+}
+
+impl V1PrRow {
+    fn lock_key(&self) -> Option<(String, u64)> {
+        let repo = map_v1_fleet(&self.fleet);
+        crate::git::validate_repo_name(repo).ok()?;
+        let number = u64::try_from(self.number).ok()?;
+        Some((repo.to_string(), number))
+    }
+}
+
+fn read_v1_issues(src: &Connection) -> Result<Vec<V1IssueRow>> {
+    let mut stmt =
+        src.prepare("SELECT fleet, number, title, body, state, labels, created, updated, closed FROM issues")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(V1IssueRow {
+            fleet: r.get(0)?,
+            number: r.get(1)?,
+            title: r.get(2)?,
+            body: r.get(3)?,
+            state: r.get(4)?,
+            labels: r.get(5)?,
+            created: r.get(6)?,
+            updated: r.get(7)?,
+            closed: r.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn read_v1_comments(src: &Connection) -> Result<Vec<V1CommentRow>> {
+    let mut stmt = src.prepare("SELECT id, fleet, number, author, body, at FROM issue_comments")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(V1CommentRow {
+            id: r.get(0)?,
+            fleet: r.get(1)?,
+            number: r.get(2)?,
+            author: r.get(3)?,
+            body: r.get(4)?,
+            at: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn read_v1_prs(src: &Connection) -> Result<Vec<V1PrRow>> {
+    let mut stmt = src.prepare(
+        "SELECT fleet, number, issue, branch, base, title, body, head_sha, state, labels, merge_sha, created, updated, merged FROM prs",
+    )?;
+    let rows = stmt.query_map([], row_to_v1_pr)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn unlocked_open_prs(
+    tx: &rusqlite::Transaction<'_>,
+    prs: &[V1PrRow],
+    held_locks: &BTreeSet<(String, u64)>,
+) -> Result<BTreeSet<(String, u64)>> {
+    let mut stmt = tx.prepare("SELECT 1 FROM prs WHERE repo = ?1 AND number = ?2 AND LOWER(state) = 'open'")?;
+    let mut missing = BTreeSet::new();
+    for pr in prs {
+        let Some(key) = pr.lock_key() else {
+            continue;
+        };
+        if held_locks.contains(&key) || missing.contains(&key) {
+            continue;
+        }
+        if stmt
+            .query_row(params![&key.0, pr.number], |_| Ok(()))
+            .optional()?
+            .is_some()
+        {
+            missing.insert(key);
+        }
+    }
+    Ok(missing)
+}
+
+fn apply_v1_issues(tx: &rusqlite::Transaction<'_>, issues: &[V1IssueRow]) -> Result<usize> {
+    for issue in issues {
+        let repo = map_v1_fleet(&issue.fleet);
+        tx.execute(
+            "INSERT INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(repo, number) DO UPDATE SET
+               title = excluded.title,
+               body = excluded.body,
+               state = excluded.state,
+               labels = excluded.labels,
+               created_at = excluded.created_at,
+               updated_at = excluded.updated_at,
+               closed_at = excluded.closed_at",
+            params![
+                repo,
+                issue.number,
+                issue.title,
+                issue.body,
+                issue.state.to_lowercase(),
+                issue.labels,
+                issue.created,
+                issue.updated,
+                issue.closed
+            ],
+        )?;
+    }
+    Ok(issues.len())
+}
+
+fn apply_v1_comments(tx: &rusqlite::Transaction<'_>, comments: &[V1CommentRow]) -> Result<usize> {
+    for comment in comments {
+        let repo = map_v1_fleet(&comment.fleet);
+        tx.execute(
+            "INSERT INTO issue_comments (id, repo, number, author, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               repo = excluded.repo,
+               number = excluded.number,
+               author = excluded.author,
+               body = excluded.body,
+               created_at = excluded.created_at",
+            params![
+                comment.id,
+                repo,
+                comment.number,
+                comment.author,
+                comment.body,
+                comment.at
+            ],
+        )?;
+    }
+    Ok(comments.len())
+}
+
+fn row_to_v1_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<V1PrRow> {
+    Ok(V1PrRow {
+        fleet: r.get(0)?,
+        number: r.get(1)?,
+        issue: r.get(2)?,
+        branch: r.get(3)?,
+        base: r.get(4)?,
+        title: r.get(5)?,
+        body: r.get(6)?,
+        head_sha: r.get(7)?,
+        state: r.get(8)?,
+        labels: r.get(9)?,
+        merge_sha: r.get(10)?,
+        created: r.get(11)?,
+        updated: r.get(12)?,
+        merged: r.get(13)?,
+    })
+}
+
+fn existing_pr_guard(tx: &rusqlite::Transaction<'_>, repo: &str, pr: &V1PrRow, state_lower: &str) -> Result<()> {
+    let existing: Option<(String, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT state, draft, merge_sha FROM prs WHERE repo = ?1 AND number = ?2",
+            params![repo, pr.number],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((existing_state, existing_draft, existing_merge_sha)) = existing else {
+        return Ok(());
+    };
+    if state_lower == "merged" && existing_draft != 0 {
+        anyhow::bail!(
+            "cannot import merged PR {repo} #{}: existing PR is marked draft",
+            pr.number
+        );
+    }
+    if existing_state.eq_ignore_ascii_case("merged") {
+        if state_lower != "merged" {
+            anyhow::bail!(
+                "cannot overwrite merged PR {repo} #{} with state={state_lower}",
+                pr.number
+            );
+        }
+        if existing_merge_sha != pr.merge_sha {
+            anyhow::bail!(
+                "cannot overwrite merged PR {repo} #{} with a different merge_sha",
+                pr.number
+            );
+        }
+    }
+    Ok(())
+}
+
+fn upsert_v1_pr(tx: &rusqlite::Transaction<'_>, pr: &V1PrRow) -> Result<()> {
+    let repo = map_v1_fleet(&pr.fleet);
+    let state_lower = pr.state.to_lowercase();
+    existing_pr_guard(tx, repo, pr, &state_lower)?;
+    tx.execute(
+        "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(repo, number) DO UPDATE SET
+           issue = excluded.issue,
+           head_branch = excluded.head_branch,
+           base_branch = excluded.base_branch,
+           title = excluded.title,
+           body = excluded.body,
+           head_sha = excluded.head_sha,
+           state = excluded.state,
+           labels = excluded.labels,
+           merge_sha = excluded.merge_sha,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at,
+           merged_at = excluded.merged_at",
+        params![
+            repo,
+            pr.number,
+            pr.issue,
+            pr.branch,
+            pr.base,
+            pr.title,
+            pr.body,
+            pr.head_sha,
+            state_lower,
+            pr.labels,
+            pr.merge_sha,
+            pr.created,
+            pr.updated,
+            pr.merged
+        ],
+    )?;
+    Ok(())
+}
+
+fn apply_v1_prs(tx: &rusqlite::Transaction<'_>, prs: &[V1PrRow]) -> Result<usize> {
+    for pr in prs {
+        upsert_v1_pr(tx, pr)?;
+    }
+    Ok(prs.len())
 }
 
 fn is_sqlite_lock_contention(err: &rusqlite::Error) -> bool {
@@ -990,6 +1285,11 @@ fn migrate_comment_anchors(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<(
         "issue_comments",
         &[("file_path", "TEXT"), ("line", "INTEGER"), ("side", "TEXT")],
     )
+}
+
+/// Additive migration: older databases get `draft` on `prs` defaulting to ready (`0`).
+fn migrate_prs(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    migrate_columns(tx, "prs", &[("draft", "INTEGER NOT NULL DEFAULT 0")])
 }
 
 /// Additive migration: older databases get `reject_co_authored_by` on `repo_protection` defaulting to off (`0`).
@@ -1072,6 +1372,7 @@ fn row_to_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PullRequest> {
         body: r.get(6)?,
         head_sha: r.get(7)?,
         state: r.get(8)?,
+        draft: r.get::<_, i64>(14)? != 0,
         labels,
         merge_sha: r.get(10)?,
         created_at: r.get(11)?,
@@ -1096,6 +1397,46 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ForgeEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_legacy_prs_without_draft() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE prs (
+               repo TEXT NOT NULL,
+               number INTEGER NOT NULL,
+               issue INTEGER,
+               head_branch TEXT NOT NULL,
+               base_branch TEXT NOT NULL,
+               title TEXT NOT NULL,
+               body TEXT NOT NULL,
+               head_sha TEXT NOT NULL,
+               state TEXT NOT NULL,
+               labels TEXT NOT NULL DEFAULT '[]',
+               merge_sha TEXT,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               merged_at INTEGER,
+               PRIMARY KEY (repo, number)
+             );
+             INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at)
+             VALUES ('legacy', 1, NULL, 'feat/1', 'staging', 'Old PR', '', 'abc123', 'open', '[]', NULL, 1000, 1000, NULL);",
+        )?;
+        let mut store = AnvilStore::init(conn)?;
+        // Running the migration again is idempotent.
+        let tx = store
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        migrate_prs(&tx)?;
+        tx.commit()?;
+        let pr = store.get_pr("legacy", 1)?;
+        assert!(!pr.draft);
+        let drafted = store.update_pr("legacy", 1, None, None, Some(true))?;
+        assert!(drafted.draft);
+        let ready = store.update_pr("legacy", 1, None, None, Some(false))?;
+        assert!(!ready.draft);
+        Ok(())
+    }
 
     #[test]
     fn migrates_legacy_repo_protection_without_reject_co_authored_by() -> Result<()> {
@@ -1123,6 +1464,267 @@ mod tests {
             .get_protection("legacy")?
             .ok_or_else(|| anyhow!("expected updated legacy row"))?;
         assert!(updated.reject_co_authored_by);
+        Ok(())
+    }
+
+    #[test]
+    fn mark_pr_merged_refuses_draft_non_open_and_missing_prs() -> Result<()> {
+        let store = AnvilStore::open_memory()?;
+        let pr = store.create_pr("demo", None, "feat/1", "staging", "Draft PR", "", "abc123", true)?;
+
+        let draft_err = store
+            .mark_pr_merged("demo", pr.number, "deadbeef")
+            .err()
+            .ok_or_else(|| anyhow!("expected draft PR merge to fail"))?;
+        assert!(draft_err.is::<crate::service::DraftMergeError>(), "{draft_err:#}");
+        let still_draft = store.get_pr("demo", pr.number)?;
+        assert_eq!(still_draft.state, "open");
+        assert!(still_draft.draft);
+        assert_eq!(still_draft.merge_sha, None);
+        assert_eq!(still_draft.merged_at, None);
+
+        store.update_pr("demo", pr.number, None, None, Some(false))?;
+        store.update_pr("demo", pr.number, None, None, Some(true))?;
+        let re_draft_err = store
+            .mark_pr_merged("demo", pr.number, "deadbeef")
+            .err()
+            .ok_or_else(|| anyhow!("expected re-drafted PR merge to fail"))?;
+        assert!(re_draft_err.is::<crate::service::DraftMergeError>(), "{re_draft_err:#}");
+
+        store.update_pr("demo", pr.number, None, None, Some(false))?;
+        let merged = store.mark_pr_merged("demo", pr.number, "deadbeef")?;
+        assert_eq!(merged.state, "merged");
+        assert!(!merged.draft);
+        assert_eq!(merged.merge_sha.as_deref(), Some("deadbeef"));
+        assert!(merged.merged_at.is_some());
+
+        let again_err = store
+            .mark_pr_merged("demo", pr.number, "cafebabe")
+            .err()
+            .ok_or_else(|| anyhow!("expected already-merged PR mark_pr_merged to fail"))?;
+        assert!(again_err.to_string().contains("is not open"), "{again_err:#}");
+        assert_eq!(store.get_pr("demo", pr.number)?.merge_sha.as_deref(), Some("deadbeef"));
+
+        let edit_err = store
+            .update_pr("demo", pr.number, None, None, Some(true))
+            .err()
+            .ok_or_else(|| anyhow!("expected editing merged PR to fail"))?;
+        assert!(edit_err.to_string().contains("merged"), "{edit_err:#}");
+        assert!(!store.get_pr("demo", pr.number)?.draft);
+
+        let missing_err = store
+            .mark_pr_merged("demo", 999, "cafebabe")
+            .err()
+            .ok_or_else(|| anyhow!("expected missing PR mark_pr_merged to fail"))?;
+        assert!(missing_err.to_string().contains("not found"), "{missing_err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn memory_db_id_matches_shared_db_and_separates_independent_dbs() -> Result<()> {
+        let pid = std::process::id();
+        let shared_a1 = AnvilStore::open(Path::new(&format!("file:anvil_id_a_{pid}?mode=memory&cache=shared")))?;
+        let shared_a2 = AnvilStore::open(Path::new(&format!("file:anvil_id_a_{pid}?cache=shared&mode=memory")))?;
+        let shared_b = AnvilStore::open(Path::new(&format!("file:anvil_id_b_{pid}?mode=memory&cache=shared")))?;
+        let priv_a = AnvilStore::open(Path::new(":memory:"))?;
+        let priv_b = AnvilStore::open(Path::new(":memory:"))?;
+        let priv_named_a = AnvilStore::open(Path::new(&format!("file:anvil_priv_{pid}?mode=memory")))?;
+        let priv_named_b = AnvilStore::open(Path::new(&format!("file:anvil_priv_{pid}?mode=memory")))?;
+
+        let id_a1 = shared_a1.memory_db_id()?;
+        let id_a2 = shared_a2.memory_db_id()?;
+        let id_b = shared_b.memory_db_id()?;
+        let id_priv_a = priv_a.memory_db_id()?;
+        let id_priv_b = priv_b.memory_db_id()?;
+        let id_named_a = priv_named_a.memory_db_id()?;
+        let id_named_b = priv_named_b.memory_db_id()?;
+
+        assert_eq!(id_a1, id_a2, "same shared in-memory DB must share lock identity");
+        let distinct = [id_a1, id_b, id_priv_a, id_priv_b, id_named_a, id_named_b];
+        let unique: std::collections::HashSet<u64> = distinct.into_iter().collect();
+        assert_eq!(
+            unique.len(),
+            distinct.len(),
+            "independent in-memory DBs must receive distinct lock identities: {distinct:?}"
+        );
+        Ok(())
+    }
+
+    struct TempV1Db(PathBuf);
+
+    impl Drop for TempV1Db {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+
+    fn make_v1_db(tag: &str, seed_sql: &str) -> Result<TempV1Db> {
+        let path = std::env::temp_dir().join(format!("anvil-v1-import-{tag}-{}.db", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "CREATE TABLE issues(fleet, number, title, body, state, labels, created, updated, closed);
+             CREATE TABLE issue_comments(id, fleet, number, author, body, at);
+             CREATE TABLE prs(fleet, number, issue, branch, base, title, body, head_sha, state, labels, merge_sha, created, updated, merged);",
+        )?;
+        conn.execute_batch(seed_sql)?;
+        Ok(TempV1Db(path))
+    }
+
+    impl AnvilStore {
+        fn import_from_drover_v1(&mut self, v1_db: &Path) -> Result<ImportSummary> {
+            let data = V1ImportData::load(v1_db)?;
+            let locks = data.lockable_pr_keys();
+            match self.apply_drover_v1_import(&data, &locks)? {
+                V1ImportOutcome::Imported(summary) => Ok(summary),
+                V1ImportOutcome::NeedPrLocks(_) => Err(anyhow!("unexpected missing PR locks in store import")),
+            }
+        }
+    }
+
+    #[test]
+    fn import_drover_v1_preserves_existing_draft_and_comment_anchors() -> Result<()> {
+        let v1 = make_v1_db(
+            "preserve-draft",
+            "INSERT INTO issues VALUES('demo', 1, 'Issue 1', '', 'OPEN', '[]', 1, 1, NULL);
+             INSERT INTO issue_comments VALUES(1, 'demo', 1, 'alice', 'old body', 10);
+             INSERT INTO prs VALUES('demo', 1, NULL, 'feature', 'staging', 'Initial title', '', 'abc', 'OPEN', '[]', NULL, 1, 1, NULL);",
+        )?;
+        let mut store = AnvilStore::open_memory()?;
+
+        let first = store.import_from_drover_v1(&v1.0)?;
+        assert_eq!((first.issues, first.comments, first.prs), (1, 1, 1));
+        assert!(!store.get_pr("demo", 1)?.draft);
+
+        store.update_pr("demo", 1, None, None, Some(true))?;
+        store.conn.execute(
+            "UPDATE issue_comments SET file_path = 'src/lib.rs', line = 42, side = 'new' WHERE id = 1",
+            [],
+        )?;
+
+        Connection::open(&v1.0)?.execute_batch(
+            "UPDATE prs SET title = 'Updated title' WHERE fleet = 'demo' AND number = 1;
+             UPDATE issue_comments SET body = 'updated body' WHERE id = 1;",
+        )?;
+        store.import_from_drover_v1(&v1.0)?;
+
+        let pr = store.get_pr("demo", 1)?;
+        assert!(pr.draft, "repeating v1 import must not clear draft protection");
+        assert_eq!(pr.title, "Updated title");
+        let merge_err = store
+            .mark_pr_merged("demo", 1, "deadbeef")
+            .err()
+            .ok_or_else(|| anyhow!("expected draft PR merge to fail after re-import"))?;
+        assert!(merge_err.is::<crate::service::DraftMergeError>(), "{merge_err:#}");
+
+        let comments = store.list_comments("demo", 1)?;
+        let comment = comments
+            .first()
+            .ok_or_else(|| anyhow!("expected re-imported comment"))?;
+        assert_eq!(comment.body, "updated body");
+        assert_eq!(comment.file_path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(comment.line, Some(42));
+        assert_eq!(comment.side.as_deref(), Some("new"));
+        Ok(())
+    }
+
+    #[test]
+    fn import_drover_v1_rejects_merged_pr_over_existing_draft() -> Result<()> {
+        let v1 = make_v1_db(
+            "reject-merged-draft",
+            "INSERT INTO prs VALUES('drover', 1, NULL, 'feature', 'staging', 'Draft PR', '', 'abc', 'open', '[]', NULL, 1, 1, NULL);",
+        )?;
+        let mut store = AnvilStore::open_memory()?;
+
+        store.import_from_drover_v1(&v1.0)?;
+        store.update_pr("drover-archive", 1, None, None, Some(true))?;
+
+        Connection::open(&v1.0)?.execute_batch(
+            "INSERT INTO issues VALUES('drover', 2, 'Rolled back issue', '', 'open', '[]', 2, 2, NULL);
+             UPDATE prs SET state = 'MERGED', merge_sha = 'deadbeef', merged = 2 WHERE fleet = 'drover' AND number = 1;",
+        )?;
+        let err = store
+            .import_from_drover_v1(&v1.0)
+            .err()
+            .ok_or_else(|| anyhow!("expected merged import over draft PR to fail"))?;
+        assert!(err.to_string().contains("marked draft"), "{err:#}");
+
+        let pr = store.get_pr("drover-archive", 1)?;
+        assert_eq!(pr.state, "open");
+        assert!(pr.draft);
+        assert_eq!(pr.merge_sha, None);
+        assert_eq!(store.list_issues("drover-archive", false)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn import_drover_v1_rejects_overwriting_merged_pr_and_allows_idempotent_reimport() -> Result<()> {
+        let v1 = make_v1_db(
+            "reject-overwrite-merged",
+            "INSERT INTO prs VALUES('demo', 1, NULL, 'feature', 'staging', 'PR 1', '', 'abc', 'closed', '[]', NULL, 1, 1, NULL);",
+        )?;
+        let mut store = AnvilStore::open_memory()?;
+        store.create_pr("demo", None, "feature", "staging", "PR 1", "", "abc", false)?;
+        store.mark_pr_merged("demo", 1, "95561f8")?;
+
+        let closed_err = store
+            .import_from_drover_v1(&v1.0)
+            .err()
+            .ok_or_else(|| anyhow!("expected closed import over merged PR to fail"))?;
+        assert!(closed_err.to_string().contains("merged PR"), "{closed_err:#}");
+
+        Connection::open(&v1.0)?.execute_batch(
+            "UPDATE prs SET state = 'merged', merge_sha = 'deadbeef', merged = 2 WHERE fleet = 'demo' AND number = 1;",
+        )?;
+        let diff_sha_err = store
+            .import_from_drover_v1(&v1.0)
+            .err()
+            .ok_or_else(|| anyhow!("expected different merge_sha over merged PR to fail"))?;
+        assert!(diff_sha_err.to_string().contains("merge_sha"), "{diff_sha_err:#}");
+
+        let still_merged = store.get_pr("demo", 1)?;
+        assert_eq!(still_merged.state, "merged");
+        assert_eq!(still_merged.merge_sha.as_deref(), Some("95561f8"));
+
+        Connection::open(&v1.0)?.execute_batch(
+            "UPDATE prs SET title = 'PR 1 updated', merge_sha = '95561f8' WHERE fleet = 'demo' AND number = 1;",
+        )?;
+        store.import_from_drover_v1(&v1.0)?;
+        let updated = store.get_pr("demo", 1)?;
+        assert_eq!(updated.state, "merged");
+        assert_eq!(updated.merge_sha.as_deref(), Some("95561f8"));
+        assert_eq!(updated.title, "PR 1 updated");
+        Ok(())
+    }
+
+    #[test]
+    fn apply_drover_v1_import_requests_missing_open_pr_locks() -> Result<()> {
+        let v1 = make_v1_db(
+            "need-pr-locks",
+            "INSERT INTO issues VALUES('drover', 1, 'Issue 1', '', 'open', '[]', 1, 1, NULL);
+             INSERT INTO prs VALUES('drover', 1, NULL, 'feature', 'staging', 'Closed PR', '', 'abc', 'closed', '[]', NULL, 1, 1, NULL);",
+        )?;
+        let mut store = AnvilStore::open_memory()?;
+        store.create_pr(
+            "drover-archive",
+            None,
+            "feature",
+            "staging",
+            "Open PR",
+            "",
+            "abc",
+            false,
+        )?;
+
+        let data = V1ImportData::load(&v1.0)?;
+        let empty = BTreeSet::new();
+        let outcome = store.apply_drover_v1_import(&data, &empty)?;
+        let V1ImportOutcome::NeedPrLocks(missing) = outcome else {
+            return Err(anyhow!("expected NeedPrLocks when open PR lock is missing"));
+        };
+        assert_eq!(missing, BTreeSet::from([("drover-archive".to_string(), 1)]));
+        assert_eq!(store.get_pr("drover-archive", 1)?.state, "open");
+        assert_eq!(store.list_issues("drover-archive", false)?.len(), 0);
         Ok(())
     }
 

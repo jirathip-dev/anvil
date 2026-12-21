@@ -195,14 +195,57 @@ fn req_u64(args: &Value, key: &str) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("missing required integer parameter `{key}`"))
 }
 
-fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("parameter `{key}` must be a string")),
+    }
 }
 
-fn opt_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+fn opt_nonempty_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    Ok(opt_str(args, key)?.filter(|s| !s.is_empty()))
+}
+
+fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("parameter `{key}` must be a boolean")),
+    }
+}
+
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("parameter `{key}` must be a non-negative integer")),
+    }
+}
+
+fn opt_str_vec(args: &Value, key: &str) -> Result<Option<Vec<String>>> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("parameter `{key}` must be an array of strings"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("parameter `{key}` must be an array of strings"))?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+    }
 }
 
 fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Result<Value> {
@@ -210,12 +253,12 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
         "anvil_repos_list" => Ok(serde_json::to_value(svc.list_repos()?)?),
         "anvil_repo_create" => {
             let repo = req_str(args, "name")?;
-            let branch = opt_str(args, "default_branch").unwrap_or("main");
+            let branch = opt_nonempty_str(args, "default_branch")?.unwrap_or("main");
             Ok(serde_json::to_value(svc.create_repo(repo, branch, actor)?)?)
         }
         "anvil_issues_list" => {
             let repo = req_str(args, "repo")?;
-            let open = args.get("open").and_then(Value::as_bool).unwrap_or(true);
+            let open = opt_bool(args, "open")?.unwrap_or(true);
             Ok(serde_json::to_value(svc.list_issues(repo, open)?)?)
         }
         "anvil_issue_get" => {
@@ -228,8 +271,8 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
         "anvil_issue_create" => {
             let repo = req_str(args, "repo")?;
             let title = req_str(args, "title")?;
-            let body = opt_str(args, "body").unwrap_or("");
-            let labels = opt_str_vec(args, "labels").unwrap_or_default();
+            let body = opt_str(args, "body")?.unwrap_or("");
+            let labels = opt_str_vec(args, "labels")?.unwrap_or_default();
             Ok(serde_json::to_value(
                 svc.create_issue(repo, title, body, &labels, actor)?,
             )?)
@@ -237,13 +280,16 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
         "anvil_issue_update" => {
             let repo = req_str(args, "repo")?;
             let number = req_u64(args, "number")?;
-            let labels = opt_str_vec(args, "labels");
+            let title = opt_str(args, "title")?;
+            let body = opt_str(args, "body")?;
+            let state = opt_nonempty_str(args, "state")?;
+            let labels = opt_str_vec(args, "labels")?;
             Ok(serde_json::to_value(svc.update_issue(
                 repo,
                 number,
-                opt_str(args, "title"),
-                opt_str(args, "body"),
-                opt_str(args, "state"),
+                title,
+                body,
+                state,
                 labels.as_deref(),
                 actor,
             )?)?)
@@ -256,30 +302,30 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
         }
         "anvil_prs_list" => {
             let repo = req_str(args, "repo")?;
-            let open = args.get("open").and_then(Value::as_bool).unwrap_or(true);
+            let open = opt_bool(args, "open")?.unwrap_or(true);
             Ok(serde_json::to_value(svc.list_prs(repo, open)?)?)
         }
         "anvil_pr_create" => {
             let repo = req_str(args, "repo")?;
-            let issue = args.get("issue").and_then(Value::as_u64);
+            let issue = opt_u64(args, "issue")?;
             let head = req_str(args, "head_branch")?;
-            let base = opt_str(args, "base_branch").unwrap_or("staging");
+            let base = opt_nonempty_str(args, "base_branch")?.unwrap_or("staging");
             let title = req_str(args, "title")?;
-            let body = opt_str(args, "body").unwrap_or("");
+            let body = opt_str(args, "body")?.unwrap_or("");
+            let draft = opt_bool(args, "draft")?.unwrap_or(false);
             Ok(serde_json::to_value(
-                svc.create_pr(repo, issue, head, base, title, body, actor)?,
+                svc.create_pr(repo, issue, head, base, title, body, draft, actor)?,
             )?)
         }
         "anvil_pr_update" => {
             let repo = req_str(args, "repo")?;
             let number = req_u64(args, "number")?;
-            Ok(serde_json::to_value(svc.update_pr(
-                repo,
-                number,
-                opt_str(args, "title"),
-                opt_str(args, "body"),
-                actor,
-            )?)?)
+            let title = opt_str(args, "title")?;
+            let body = opt_str(args, "body")?;
+            let draft = opt_bool(args, "draft")?;
+            Ok(serde_json::to_value(
+                svc.update_pr(repo, number, title, body, draft, actor)?,
+            )?)
         }
         "anvil_pr_diff" => {
             let repo = req_str(args, "repo")?;
@@ -289,7 +335,7 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
         "anvil_pr_merge" => {
             let repo = req_str(args, "repo")?;
             let number = req_u64(args, "number")?;
-            let allow_main = args.get("allow_main").and_then(Value::as_bool).unwrap_or(false);
+            let allow_main = opt_bool(args, "allow_main")?.unwrap_or(false);
             Ok(serde_json::to_value(svc.merge_pr(repo, number, allow_main, actor)?)?)
         }
         "anvil_checks_list" => {
@@ -302,7 +348,7 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
             let sha = req_str(args, "sha")?;
             let cname = req_str(args, "name")?;
             let state = req_str(args, "state")?;
-            let summary = opt_str(args, "summary").unwrap_or("");
+            let summary = opt_str(args, "summary")?.unwrap_or("");
             Ok(serde_json::to_value(
                 svc.set_check(repo, sha, cname, state, summary, actor)?,
             )?)
@@ -310,8 +356,8 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
         "anvil_mirror_push" => {
             let repo = req_str(args, "repo")?;
             let remote = req_str(args, "remote_url")?;
-            let branch = opt_str(args, "branch").unwrap_or("main");
-            let leak_check = args.get("leak_check").and_then(Value::as_bool).unwrap_or(true);
+            let branch = opt_nonempty_str(args, "branch")?.unwrap_or("main");
+            let leak_check = opt_bool(args, "leak_check")?.unwrap_or(true);
             let sha = svc.mirror_push(repo, remote, branch, leak_check, actor)?;
             Ok(json!({ "sha": sha }))
         }
@@ -369,12 +415,12 @@ pub fn tool_definitions() -> Vec<Value> {
         tool_def(
             "anvil_pr_create",
             "Open a pull request from a pushed branch.",
-            &json!({"type":"object","required":["repo","head_branch","title"],"properties":{"repo":{"type":"string"},"issue":{"type":"integer"},"head_branch":{"type":"string"},"base_branch":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}}}),
+            &json!({"type":"object","required":["repo","head_branch","title"],"properties":{"repo":{"type":"string"},"issue":{"type":"integer"},"head_branch":{"type":"string"},"base_branch":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"draft":{"type":"boolean"}}}),
         ),
         tool_def(
             "anvil_pr_update",
-            "Edit a pull request's title and/or body (at least one is required).",
-            &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"title":{"type":"string"},"body":{"type":"string"}}}),
+            "Edit a pull request's title, body, and/or draft status (at least one is required).",
+            &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"title":{"type":"string"},"body":{"type":"string"},"draft":{"type":"boolean"}}}),
         ),
         tool_def(
             "anvil_pr_diff",
@@ -383,7 +429,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "anvil_pr_merge",
-            "Merge an open pull request into its base branch (refuses main/master unless allow_main=true).",
+            "Merge an open, non-draft pull request into its base branch (refuses draft PRs, and main/master unless allow_main=true).",
             &json!({"type":"object","required":["repo","number"],"properties":{"repo":{"type":"string"},"number":{"type":"integer"},"allow_main":{"type":"boolean"}}}),
         ),
         tool_def(

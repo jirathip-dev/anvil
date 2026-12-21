@@ -46,16 +46,17 @@ anvil issues close <repo> <number>
 
 ```sh
 anvil pr ls <repo> [--all]
-anvil pr create --repo <repo> --head <branch> --base <branch> --title T [--body B] [--issue N]
-anvil pr edit <repo> <number> [--title T] [--body B | --body-file PATH]
+anvil pr create --repo <repo> --head <branch> --base <branch> --title T [--body B] [--issue N] [--draft]
+anvil pr edit <repo> <number> [--title T] [--body B | --body-file PATH] [--draft | --ready]
 anvil pr diff <repo> <number>                  # unified diff base...head
 anvil pr merge <repo> <number> [--allow-main]
 ```
 
 - `create` takes the repo as a positional argument or as `--repo`. With no `--issue`, the PR links the first
   issue its body names with a closing keyword (`Fixes #N`, `Closes #N`, `Resolves #N` and their forms) that
-  exists in the repo.
-- `edit` replaces the title, the body, or both, on an open PR; give at least one. `--body-file -` reads the body from stdin.
+  exists in the repo. Pass `--draft` to open the PR as a draft.
+- `edit` updates the title, body, and/or draft state (`--draft` / `--ready`) on an open PR; give at least one.
+  `--body-file -` reads the body from stdin.
 - `merge` merges in a scratch clone and pushes the result to the base branch:
   - a feature head (anything but `staging`, `main` or `master`) is squashed into one commit titled
     `<title> (#<issue>)`, or `(#<pr>)` with no linked issue; its body lists the squashed commits, with AI
@@ -66,6 +67,7 @@ anvil pr merge <repo> <number> [--allow-main]
     `user.email`, else `anvil <anvil@local>` (with a warning logged at `anvil serve` startup when the fallback is used).
 
   It refuses:
+  - a draft PR (mark it ready with `anvil pr edit <repo> <number> --ready` first);
   - a base of `main` or `master` without `--allow-main`;
   - when a required check is not `pass` on the PR's live head commit;
   - when `reject_co_authored_by` is enabled on the repo and any unmerged commit carries an AI `Co-Authored-By:` trailer;

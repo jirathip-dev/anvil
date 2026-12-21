@@ -613,6 +613,274 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rest_pr_draft_create_toggle_and_block_merge() -> Result<()> {
+        let (base, svc) = seeded_service("pr-draft")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+
+        let (s, ready_pr) = post_json(
+            &app,
+            "/api/v1/repos/demo/prs",
+            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "Ready" }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{ready_pr}");
+        assert_eq!(ready_pr.get("draft"), Some(&json!(false)));
+
+        let (s, draft_pr) = post_json(
+            &app,
+            "/api/v1/repos/demo/prs",
+            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": true }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{draft_pr}");
+        assert_eq!(draft_pr.get("draft"), Some(&json!(true)));
+        let n = draft_pr.get("number").and_then(Value::as_u64).unwrap_or_default();
+        let uri = format!("/api/v1/repos/demo/prs/{n}");
+        let merge_uri = format!("{uri}/merge");
+
+        assert_eq!(get_json(&app, &uri).await?.get("draft"), Some(&json!(true)));
+        assert_eq!(
+            get_json(&app, "/api/v1/repos/demo/prs").await?.pointer("/0/draft"),
+            Some(&json!(true))
+        );
+
+        let (s, err) = post_json(&app, &merge_uri, &json!({ "allow_main": true })).await?;
+        assert_eq!(s, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err.get("error"), Some(&json!("cannot merge a draft pull request")));
+
+        let (s, ready) = send_json(&app, "PATCH", &uri, &json!({ "draft": false })).await?;
+        assert_eq!(s, StatusCode::OK, "{ready}");
+        assert_eq!(ready.get("draft"), Some(&json!(false)));
+        let (s, back_to_draft) = send_json(&app, "PATCH", &uri, &json!({ "draft": true })).await?;
+        assert_eq!(s, StatusCode::OK, "{back_to_draft}");
+        assert_eq!(back_to_draft.get("draft"), Some(&json!(true)));
+        let (s, _) = send_json(&app, "PATCH", &uri, &json!({ "draft": false })).await?;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, merged) = post_json(&app, &merge_uri, &json!({ "allow_main": true })).await?;
+        assert_eq!(s, StatusCode::OK, "{merged}");
+        assert_eq!(merged.get("state"), Some(&json!("merged")));
+        assert_eq!(merged.get("draft"), Some(&json!(false)));
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    fn call_mcp_raw(svc: &AnvilService, name: &str, args: &Value) -> Result<(bool, String)> {
+        let req = mcp::RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: json!({ "name": name, "arguments": args }),
+        };
+        let res = mcp::handle_request(svc, "agent", &req)
+            .and_then(|r| r.result)
+            .ok_or_else(|| anyhow::anyhow!("expected MCP result for {name}"))?;
+        let is_err = res
+            .get("isError")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow::anyhow!("missing isError in MCP result for {name}"))?;
+        let text = res
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((is_err, text))
+    }
+
+    fn call_mcp_json(svc: &AnvilService, name: &str, args: &Value) -> Result<(bool, Value)> {
+        let (is_err, text) = call_mcp_raw(svc, name, args)?;
+        let body = serde_json::from_str(&text).unwrap_or_else(|_| json!(text));
+        Ok((is_err, body))
+    }
+
+    fn assert_mcp_err(svc: &AnvilService, name: &str, args: &Value, want: &str) -> Result<()> {
+        let (is_err, msg) = call_mcp_raw(svc, name, args)?;
+        assert!(is_err, "expected MCP error for {name}: {msg}");
+        assert!(msg.contains(want), "expected `{want}` in `{msg}`");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_pr_draft_create_toggle_and_block_merge() -> Result<()> {
+        let (base, svc) = seeded_service("mcp-draft")?;
+
+        let (is_err, created) = call_mcp_json(
+            &svc,
+            "anvil_pr_create",
+            &json!({ "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": true }),
+        )?;
+        assert!(!is_err, "{created}");
+        assert_eq!(created.get("draft"), Some(&json!(true)));
+        let n = created.get("number").and_then(Value::as_u64).unwrap_or_default();
+
+        let (is_err, listed) = call_mcp_json(&svc, "anvil_prs_list", &json!({ "repo": "demo" }))?;
+        assert!(!is_err, "{listed}");
+        assert_eq!(listed.pointer("/0/draft"), Some(&json!(true)));
+
+        let (is_err, blocked) = call_mcp_json(
+            &svc,
+            "anvil_pr_merge",
+            &json!({ "repo": "demo", "number": n, "allow_main": true }),
+        )?;
+        assert!(is_err, "{blocked}");
+        assert!(blocked.to_string().contains("cannot merge a draft pull request"));
+
+        let (is_err, ready) = call_mcp_json(
+            &svc,
+            "anvil_pr_update",
+            &json!({ "repo": "demo", "number": n, "draft": false }),
+        )?;
+        assert!(!is_err, "{ready}");
+        assert_eq!(ready.get("draft"), Some(&json!(false)));
+
+        let (is_err, merged) = call_mcp_json(
+            &svc,
+            "anvil_pr_merge",
+            &json!({ "repo": "demo", "number": n, "allow_main": true }),
+        )?;
+        assert!(!is_err, "{merged}");
+        assert_eq!(merged.get("state"), Some(&json!("merged")));
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_pr_rejects_malformed_draft_and_typed_args() -> Result<()> {
+        let (base, svc) = seeded_service("mcp-draft-invalid")?;
+
+        // Invalid `draft` or `issue` types on create must error before inserting a PR.
+        for bad_draft in [json!("true"), json!("false"), json!(1), json!(null)] {
+            assert_mcp_err(
+                &svc,
+                "anvil_pr_create",
+                &json!({ "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": bad_draft }),
+                "`draft` must be a boolean",
+            )?;
+        }
+        assert_mcp_err(
+            &svc,
+            "anvil_pr_create",
+            &json!({ "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main", "title": "Bad issue", "issue": "1" }),
+            "`issue` must be a non-negative integer",
+        )?;
+        anyhow::ensure!(
+            svc.list_prs("demo", false)?.is_empty(),
+            "rejected anvil_pr_create calls must not create any PR"
+        );
+
+        let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Original", "", false, "test")?;
+
+        // Invalid `draft` on update must error before mutating title/body/draft.
+        for bad_draft in [json!("true"), json!(0), json!(null)] {
+            assert_mcp_err(
+                &svc,
+                "anvil_pr_update",
+                &json!({ "repo": "demo", "number": pr.number, "title": "Still WIP", "draft": bad_draft }),
+                "`draft` must be a boolean",
+            )?;
+        }
+        let unchanged = svc.get_pr("demo", pr.number)?;
+        assert_eq!(unchanged.title, "Original");
+        assert!(!unchanged.draft);
+
+        // Other optional booleans must also reject non-boolean values.
+        assert_mcp_err(
+            &svc,
+            "anvil_pr_merge",
+            &json!({ "repo": "demo", "number": pr.number, "allow_main": "true" }),
+            "`allow_main` must be a boolean",
+        )?;
+        assert_eq!(svc.get_pr("demo", pr.number)?.state, "open");
+        assert_mcp_err(
+            &svc,
+            "anvil_prs_list",
+            &json!({ "repo": "demo", "open": "false" }),
+            "`open` must be a boolean",
+        )?;
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    fn call_mcp_ok(svc: &AnvilService, name: &str, args: &Value) -> Result<Value> {
+        let (is_err, body) = call_mcp_json(svc, name, args)?;
+        anyhow::ensure!(!is_err, "unexpected MCP error for {name}: {body}");
+        Ok(body)
+    }
+
+    fn assert_mcp_pr_empty_body_updates(svc: &AnvilService) -> Result<()> {
+        let created = call_mcp_ok(
+            svc,
+            "anvil_pr_create",
+            &json!({
+                "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main",
+                "title": "WIP", "body": "old text", "draft": true
+            }),
+        )?;
+        let pr_n = created.get("number").and_then(Value::as_u64).unwrap_or_default();
+
+        // Clearing body alongside marking ready must clear the body, not silently drop it.
+        let cleared_ready = call_mcp_ok(
+            svc,
+            "anvil_pr_update",
+            &json!({ "repo": "demo", "number": pr_n, "body": "", "draft": false }),
+        )?;
+        assert_eq!(cleared_ready.get("body"), Some(&json!("")));
+        assert_eq!(cleared_ready.get("draft"), Some(&json!(false)));
+        assert_eq!(cleared_ready.get("title"), Some(&json!("WIP")));
+        let stored_pr = svc.get_pr("demo", pr_n)?;
+        assert_eq!((stored_pr.body.as_str(), stored_pr.draft), ("", false));
+
+        // Clearing body alone must also be accepted as a real edit and clear the stored body.
+        call_mcp_ok(
+            svc,
+            "anvil_pr_update",
+            &json!({ "repo": "demo", "number": pr_n, "body": "replacement" }),
+        )?;
+        assert_eq!(svc.get_pr("demo", pr_n)?.body, "replacement");
+        let cleared_only = call_mcp_ok(
+            svc,
+            "anvil_pr_update",
+            &json!({ "repo": "demo", "number": pr_n, "body": "" }),
+        )?;
+        assert_eq!(cleared_only.get("body"), Some(&json!("")));
+        assert_eq!(svc.get_pr("demo", pr_n)?.body, "");
+
+        // Non-string body values are still rejected.
+        for bad_body in [json!(null), json!(123)] {
+            assert_mcp_err(
+                svc,
+                "anvil_pr_update",
+                &json!({ "repo": "demo", "number": pr_n, "body": bad_body }),
+                "`body` must be a string",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_updates_preserve_explicit_empty_strings() -> Result<()> {
+        let (base, svc) = seeded_service("mcp-empty-body")?;
+        assert_mcp_pr_empty_body_updates(&svc)?;
+
+        // Issue updates must likewise preserve an explicit empty body.
+        let issue = svc.create_issue("demo", "Issue title", "old issue body", &[], "test")?;
+        let updated_issue = call_mcp_ok(
+            &svc,
+            "anvil_issue_update",
+            &json!({ "repo": "demo", "number": issue.number, "body": "" }),
+        )?;
+        assert_eq!(updated_issue.get("body"), Some(&json!("")));
+        assert_eq!(updated_issue.get("title"), Some(&json!("Issue title")));
+        assert_eq!(svc.get_issue("demo", issue.number)?.body, "");
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn search_api_over_http() -> Result<()> {
         let (base, app) = seeded_app("search")?;
         let r = get_json(&app, "/api/v1/repos/demo/search?q=B&ref=drover/issue-3").await?;
@@ -883,7 +1151,7 @@ mod tests {
         push_change(&work, "base")?;
         git(&work, &["checkout", "-q", "-b", "feat/1"])?;
         let first = push_change(&work, "one")?;
-        let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", "test")?;
+        let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", false, "test")?;
         assert_eq!(pr.head_sha, first);
 
         // The Smart HTTP push itself (before any PR read) fires pr.synchronize at the new tip.
@@ -898,6 +1166,87 @@ mod tests {
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, second);
 
         server.abort();
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn seed_mergeable_pr(tag: &str, timeout: std::time::Duration) -> Result<(PathBuf, Arc<AnvilService>, u64)> {
+        let base = unique_dir(tag);
+        let (forge, work) = (base.join("forge"), base.join("work"));
+        let svc = Arc::new(AnvilService::open_memory(forge.clone())?.with_pr_lock_timeout(timeout));
+        svc.create_repo("demo", "staging", "test")?;
+        std::fs::create_dir_all(&work)?;
+        for args in [
+            &["init", "-q", "-b", "staging"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@local"],
+        ] {
+            git(&work, args)?;
+        }
+        std::fs::write(work.join("a.txt"), "base\n")?;
+        git(&work, &["add", "."])?;
+        git(&work, &["commit", "-qm", "init"])?;
+        git(
+            &work,
+            &["remote", "add", "origin", &forge.join("demo.git").to_string_lossy()],
+        )?;
+        git(&work, &["push", "-q", "origin", "staging"])?;
+        git(&work, &["checkout", "-qb", "feat/1"])?;
+        std::fs::write(work.join("b.txt"), "feat\n")?;
+        git(&work, &["add", "."])?;
+        git(&work, &["commit", "-qm", "feat"])?;
+        git(&work, &["push", "-q", "origin", "feat/1"])?;
+        let pr = svc.create_pr("demo", None, "feat/1", "staging", "Lock test", "", false, "test")?;
+        Ok((base, svc, pr.number))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_pr_update_returns_conflict_on_pr_lock_timeout() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let (base, svc, pr_number) = seed_mergeable_pr("pr-lock-conflict", Duration::from_millis(80))?;
+        let (paused, resume) = (base.join("paused.fifo"), base.join("resume.fifo"));
+        let mk = std::process::Command::new("mkfifo").args([&paused, &resume]).output()?;
+        anyhow::ensure!(mk.status.success(), "mkfifo failed");
+        let hook = base.join("forge/demo.git/hooks/pre-receive.chained");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nprintf '1\\n' > '{}'\ncat '{}' > /dev/null\n",
+                paused.display(),
+                resume.display()
+            ),
+        )?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let paused_reader = std::thread::spawn(move || drop(tx.send(std::fs::read(&paused))));
+        let merge_svc = Arc::clone(&svc);
+        let merge_task = tokio::task::spawn_blocking(move || merge_svc.merge_pr("demo", pr_number, false, "merger"));
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| anyhow::anyhow!("timed out waiting for pre-receive hook"))??;
+        paused_reader.join().map_err(|_| anyhow::anyhow!("reader panicked"))?;
+
+        let (app, _) = build_router(Arc::clone(&svc));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/repos/demo/prs/{pr_number}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "draft": true }).to_string()))?,
+            )
+            .await?;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
+        std::fs::write(&resume, b"go")?;
+        let merged = merge_task.await??;
+
+        assert_eq!(status, StatusCode::CONFLICT, "body: {}", String::from_utf8_lossy(&body));
+        assert_eq!(merged.state, "merged");
         drop(std::fs::remove_dir_all(&base));
         Ok(())
     }

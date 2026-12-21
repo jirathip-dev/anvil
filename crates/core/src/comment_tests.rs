@@ -69,7 +69,7 @@ fn demo_pr(tag: &str) -> Result<(PathBuf, AnvilService, u64)> {
     std::fs::write(work.join("a.rs"), "a\nb\n")?;
     git(&work, &["commit", "-q", "-am", "b"])?;
     git(&work, &["push", "-q", &origin, "main", "feat"])?;
-    let pr = svc.create_pr("demo", None, "feat", "main", "Add b", "", "test")?;
+    let pr = svc.create_pr("demo", None, "feat", "main", "Add b", "", false, "test")?;
 
     Ok((base, svc, pr.number))
 }
