@@ -148,6 +148,12 @@ while read -r old new ref; do
 "
     case "$ref" in refs/heads/*) branch=${{ref#refs/heads/}} ;; *) continue ;; esac
     check_ai_coauthor "$old" "$new" "$branch"
+    case "$branch" in main|master)
+        if [ -e promotion.json ] || [ -L promotion.json ]; then
+            [ "${{ANVIL_INTERNAL_MERGE:-}}" = 1 ] && [ "${{ANVIL_PROMOTION_BASE:-}}" = "$old" ] ||
+                reject "guarded promotion requires approved base"
+        fi ;;
+    esac
     is_protected "$branch" || continue
     if is_zero "$new"; then
         reject "refusing to delete protected branch '$branch'"

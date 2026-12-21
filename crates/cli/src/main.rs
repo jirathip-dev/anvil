@@ -250,6 +250,10 @@ enum PrsCmd {
         number: u64,
         #[arg(long)]
         allow_main: bool,
+        #[arg(long,requires_all=["allow_main","approve_base"])]
+        approve_head: Option<String>,
+        #[arg(long, requires = "approve_head")]
+        approve_base: Option<String>,
     },
 }
 
@@ -449,7 +453,12 @@ fn run_prs(svc: &AnvilService, sub: PrsCmd, json: bool) -> Result<()> {
             repo,
             number,
             allow_main,
-        } => print_json(&svc.merge_pr(&repo, number, allow_main, "cli")?),
+            approve_head,
+            approve_base,
+        } => match (approve_head, approve_base) {
+            (Some(head), Some(base)) => print_json(&svc.merge_snapshot(&repo, number, &head, &base)?),
+            _ => print_json(&svc.merge_pr(&repo, number, allow_main, "cli")?),
+        },
     }
 }
 
