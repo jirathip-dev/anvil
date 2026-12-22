@@ -562,16 +562,22 @@ impl AnvilStore {
         Ok(changed > 0)
     }
 
-    /// Mark an open, non-draft PR as merged.
+    /// Record the head actually fetched and merged, even if a concurrent PR read refreshed the branch tip.
     ///
     /// The state and draft checks and the write are one conditional `UPDATE`, so a PR that is not
     /// open or is marked draft can never be recorded as merged.
-    pub(crate) fn mark_pr_merged(&self, repo: &str, number: u64, merge_sha: &str) -> Result<PullRequest> {
+    pub(crate) fn mark_pr_merged(
+        &self,
+        repo: &str,
+        number: u64,
+        head_sha: &str,
+        merge_sha: &str,
+    ) -> Result<PullRequest> {
         let now = Self::now_ts();
         let changed = self.conn.execute(
-            "UPDATE prs SET state = 'merged', merge_sha = ?1, merged_at = ?2, updated_at = ?2
+            "UPDATE prs SET state = 'merged', head_sha = ?5, merge_sha = ?1, merged_at = ?2, updated_at = ?2
              WHERE repo = ?3 AND number = ?4 AND LOWER(state) = 'open' AND draft = 0",
-            params![merge_sha, now, repo, i64::try_from(number)?],
+            params![merge_sha, now, repo, i64::try_from(number)?, head_sha],
         )?;
         if changed == 0 {
             let cur = self.get_pr(repo, number)?;
@@ -1008,7 +1014,7 @@ mod tests {
         let pr = store.create_pr("demo", None, "feat/1", "staging", "Draft PR", "", "abc123", true)?;
 
         let draft_err = store
-            .mark_pr_merged("demo", pr.number, "deadbeef")
+            .mark_pr_merged("demo", pr.number, "abc123", "deadbeef")
             .err()
             .ok_or_else(|| anyhow!("expected draft PR merge to fail"))?;
         assert!(draft_err.is::<crate::service::DraftMergeError>(), "{draft_err:#}");
@@ -1021,20 +1027,22 @@ mod tests {
         store.update_pr("demo", pr.number, None, None, Some(false))?;
         store.update_pr("demo", pr.number, None, None, Some(true))?;
         let re_draft_err = store
-            .mark_pr_merged("demo", pr.number, "deadbeef")
+            .mark_pr_merged("demo", pr.number, "abc123", "deadbeef")
             .err()
             .ok_or_else(|| anyhow!("expected re-drafted PR merge to fail"))?;
         assert!(re_draft_err.is::<crate::service::DraftMergeError>(), "{re_draft_err:#}");
 
         store.update_pr("demo", pr.number, None, None, Some(false))?;
-        let merged = store.mark_pr_merged("demo", pr.number, "deadbeef")?;
+        assert!(store.update_pr_head_sha("demo", pr.number, "abc123", "later-tip")?);
+        let merged = store.mark_pr_merged("demo", pr.number, "abc123", "deadbeef")?;
+        assert_eq!(merged.head_sha, "abc123");
         assert_eq!(merged.state, "merged");
         assert!(!merged.draft);
         assert_eq!(merged.merge_sha.as_deref(), Some("deadbeef"));
         assert!(merged.merged_at.is_some());
 
         let again_err = store
-            .mark_pr_merged("demo", pr.number, "cafebabe")
+            .mark_pr_merged("demo", pr.number, "abc123", "cafebabe")
             .err()
             .ok_or_else(|| anyhow!("expected already-merged PR mark_pr_merged to fail"))?;
         assert!(again_err.to_string().contains("is not open"), "{again_err:#}");
@@ -1048,7 +1056,7 @@ mod tests {
         assert!(!store.get_pr("demo", pr.number)?.draft);
 
         let missing_err = store
-            .mark_pr_merged("demo", 999, "cafebabe")
+            .mark_pr_merged("demo", 999, "abc123", "cafebabe")
             .err()
             .ok_or_else(|| anyhow!("expected missing PR mark_pr_merged to fail"))?;
         assert!(missing_err.to_string().contains("not found"), "{missing_err:#}");

@@ -2,7 +2,10 @@
 //!
 //! The hook runs inside `git receive-pack`, so it covers local filesystem pushes and Git Smart HTTP alike. It is a
 //! plain POSIX shell script with the repo's protected branch patterns baked in: feature-branch pushes match no
-//! pattern and exit without spawning anything, which keeps the common path well under 10ms.
+//! pattern and only spawn one `git symbolic-ref` per ref, which keeps the common path well under 10ms.
+//!
+//! Every branch update is rejected when the pushed ref is symbolic (e.g. `staging` -> `main`): the update would land
+//! on the target branch while the checks below only see the symbolic name.
 //!
 //! On a protected branch the hook always rejects deletion and non-fast-forward (force) pushes. Fast-forward updates
 //! are accepted only from Anvil's own merge (`ANVIL_INTERNAL_MERGE=1`) or with the repo's owner token, given as
@@ -147,6 +150,10 @@ while read -r old new ref; do
     input="$input$old $new $ref
 "
     case "$ref" in refs/heads/*) branch=${{ref#refs/heads/}} ;; *) continue ;; esac
+    if git symbolic-ref -q "$ref" >/dev/null 2>&1; then
+        reject "refusing push to symbolic branch '$branch'"
+        continue
+    fi
     check_ai_coauthor "$old" "$new" "$branch"
     case "$branch" in main|master)
         if [ -e promotion.json ] || [ -L promotion.json ]; then

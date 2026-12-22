@@ -2118,16 +2118,11 @@ pub fn merge_branch(
         let tmp_s = tmp.to_string_lossy().to_string();
         let ident = identity.env();
         let _ = run_git(&["clone", "--branch", base_branch, &bare_s, &tmp_s], None)?;
+        ensure_on_branch(&bare, &tmp, base_branch)?;
+        let base_sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
         let _ = run_git(&["config", "user.name", &identity.name], Some(&tmp))?;
         let _ = run_git(&["config", "user.email", &identity.email], Some(&tmp))?;
-        let _ = run_git(&["fetch", "origin", head_branch], Some(&tmp))?;
-        let fetched = run_git(&["rev-parse", "FETCH_HEAD"], Some(&tmp))?;
-        if fetched.trim() != expected_head {
-            bail!(
-                "`{head_branch}` moved to {} after its checks were verified at {expected_head}; retry the merge",
-                fetched.trim()
-            );
-        }
+        fetch_checked(&tmp, head_branch, expected_head)?;
         let snapshot = extra_push_env.iter().find(|(k, _)| *k == "ANVIL_PROMOTION_BASE");
         let strategy = if let Some((_, base)) = snapshot {
             verify_snapshot(&tmp, expected_head, base)?;
@@ -2147,11 +2142,57 @@ pub fn merge_branch(
             let tree = |rev: &str| run_git(&["rev-parse", &format!("{rev}^{{tree}}")], Some(&tmp));
             anyhow::ensure!(tree("HEAD")? == tree(expected_head)?, "merge differs from tested tree");
         }
-        push_internal(&tmp, base_branch, extra_push_env)?;
+        push_internal(&bare, &tmp, &sha, base_branch, &base_sha, extra_push_env)?;
         Ok(sha)
     })();
+    let res = res.map_err(|err| {
+        if tmp.join(".git").is_dir() && run_git(&["ls-files", "--unmerged"], Some(&tmp)).is_ok_and(|s| !s.is_empty()) {
+            err.context(MergeConflict)
+        } else {
+            err
+        }
+    });
     cleanup();
     res
+}
+
+/// Fail unless clone `dir` has `branch` checked out and `branch` is a plain branch in `bare`.
+///
+/// `clone --branch` falls back to a same-named tag (detached HEAD) when the branch is gone, and pushing from there
+/// would report success without updating the branch. A symbolic `branch` (e.g. `staging` -> `main`) would make the
+/// push update its target, bypassing the checks made on the requested branch name.
+fn ensure_on_branch(bare: &Path, dir: &Path, branch: &str) -> Result<()> {
+    let want = format!("refs/heads/{branch}");
+    let head = run_git(&["symbolic-ref", "-q", "HEAD"], Some(dir)).unwrap_or_default();
+    anyhow::ensure!(head.trim() == want, "base branch `{branch}` does not exist");
+    let target = run_git(&["symbolic-ref", "-q", &want], Some(bare));
+    if let Ok(target) = target {
+        bail!(
+            "base branch `{branch}` is a symbolic ref to `{}`, refusing to merge",
+            target.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Fetch `refs/heads/<head_branch>` into clone `dir` and fail with [`HeadChanged`] unless it exists at `expected_head`.
+///
+/// A plain `fetch origin refs/heads/<b>` DWIMs to `refs/tags/refs/heads/<b>` when the branch is gone, so the fetch uses
+/// a prefix glob (globs match ref names literally) and the result is read back from the exact destination ref.
+fn fetch_checked(dir: &Path, head_branch: &str, expected_head: &str) -> Result<()> {
+    let refspec = format!("+refs/heads/{head_branch}*:refs/anvil-fetch/{head_branch}*");
+    let _ = run_git(&["fetch", "--no-tags", "origin", &refspec], Some(dir))?;
+    let local = format!("refs/anvil-fetch/{head_branch}");
+    let fetched = run_git(&["show-ref", "--verify", "--hash", &local], Some(dir)).map_err(|err| {
+        anyhow::Error::new(HeadChanged).context(format!("head branch `{head_branch}` is unavailable: {err:#}"))
+    })?;
+    if fetched.trim() != expected_head {
+        return Err(anyhow::Error::new(HeadChanged).context(format!(
+            "{head_branch} moved to {} after its checks were verified at {expected_head}, retry the merge",
+            fetched.trim()
+        )));
+    }
+    Ok(())
 }
 
 fn verify_snapshot(dir: &Path, head: &str, base: &std::ffi::OsStr) -> Result<()> {
@@ -2171,6 +2212,42 @@ fn verify_snapshot(dir: &Path, head: &str, base: &std::ffi::OsStr) -> Result<()>
     Ok(())
 }
 
+/// The live or fetched head differs from the commit approved for this merge.
+#[derive(Debug)]
+pub struct HeadChanged;
+
+impl std::fmt::Display for HeadChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PR head changed since review or checks, refresh before merging")
+    }
+}
+
+impl std::error::Error for HeadChanged {}
+
+/// The base branch moved or was deleted between the merge clone and the push (the push lease failed).
+#[derive(Debug)]
+pub struct BaseMoved;
+
+impl std::fmt::Display for BaseMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("base branch moved or was deleted during the merge, retry")
+    }
+}
+
+impl std::error::Error for BaseMoved {}
+
+/// Git left unresolved index entries. Only this failure warrants a rebase.
+#[derive(Debug)]
+pub struct MergeConflict;
+
+impl std::fmt::Display for MergeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Git merge has unresolved conflicts")
+    }
+}
+
+impl std::error::Error for MergeConflict {}
+
 /// In clone `dir`, squash `head` onto the checked-out base as one commit with the [`squash_message`].
 fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) -> Result<()> {
     let range = format!("HEAD..{head}");
@@ -2185,13 +2262,37 @@ fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) 
     Ok(())
 }
 
-/// Push `branch` from clone `dir` with `ANVIL_INTERNAL_MERGE=1`, which the protection hook accepts.
-fn push_internal(dir: &Path, branch: &str, extra_env: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
-    let mut env = Vec::with_capacity(extra_env.len() + 1);
+/// Push commit `sha` from clone `dir` to `branch` with `ANVIL_INTERNAL_MERGE=1`, which the protection hook accepts.
+///
+/// The source is `<sha>^{commit}`, so no ref named `HEAD` or named like the SHA itself (e.g. `refs/tags/<sha>`) can
+/// redirect it. The lease on `base_sha` rejects the push when `branch` moved or was deleted after the clone instead of
+/// recreating it. A failed push becomes [`BaseMoved`] when the lease was stale or `bare`'s `branch` no longer holds
+/// `base_sha` (e.g. it moved while receive-pack ran); other failures (hook, permissions) keep their cause.
+fn push_internal(
+    bare: &Path,
+    dir: &Path,
+    sha: &str,
+    branch: &str,
+    base_sha: &str,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> Result<()> {
+    let mut env = Vec::with_capacity(extra_env.len() + 2);
     env.push((crate::protect::INTERNAL_MERGE_ENV, std::ffi::OsStr::new("1")));
+    env.push(("LC_ALL", std::ffi::OsStr::new("C")));
     env.extend_from_slice(extra_env);
-    let _ = run_git_env(&["push", "origin", branch], Some(dir), &env)?;
-    Ok(())
+    let target = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={target}:{base_sha}");
+    let refspec = format!("{sha}^{{commit}}:{target}");
+    let Err(err) = run_git_env(&["push", &lease, "origin", &refspec], Some(dir), &env) else {
+        return Ok(());
+    };
+    let live = run_git(&["show-ref", "--verify", "--hash", &target], Some(bare)).ok();
+    if format!("{err:#}").contains("(stale info)") || live.as_deref().map(str::trim) != Some(base_sha) {
+        return Err(anyhow::Error::new(BaseMoved).context(format!(
+            "`{branch}` moved or was deleted during the merge, retry: {err:#}"
+        )));
+    }
+    Err(err.context(format!("pushing the merge to `{branch}` failed")))
 }
 
 struct LeakRule {

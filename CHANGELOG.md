@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Add `merge-reviewed` to pin automated merges to a checked commit under the PR lock (#84).
 - Guard opt-in main promotions with local approval of a tested staging snapshot and its production base (#79).
 
 - Draft pull requests: `draft` column on `prs` (migrated automatically), `"draft"` in all PR responses and in

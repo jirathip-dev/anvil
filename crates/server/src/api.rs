@@ -69,6 +69,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/prs/{number}/diff", get(pr_diff))
         .route("/prs/{number}/comments", get(pr_comments_list).post(pr_comment_create))
         .route("/prs/{number}/merge", post(pr_merge))
+        .route("/prs/{number}/merge-reviewed", post(pr_merge_reviewed))
         .route("/checks/{sha}", get(checks_list).post(check_set))
         .route("/mirror", post(mirror_push));
 
@@ -110,21 +111,26 @@ where
         .map_err(ApiError::internal)?
 }
 
+/// Map a PR mutation error to HTTP, keeping the whole context chain so the real cause (e.g. a hook rejection) shows.
+fn pr_error(err: &anyhow::Error) -> ApiError {
+    let retryable = err.is::<DraftMergeError>()
+        || err.is::<PrLockBusyError>()
+        || err.is::<anvil_core::git::HeadChanged>()
+        || err.is::<anvil_core::git::BaseMoved>();
+    let msg = format!("{err:#}");
+    if retryable {
+        ApiError::conflict(msg)
+    } else {
+        ApiError::bad_request(msg)
+    }
+}
+
 async fn blocking_notify<T, F>(st: &AppState, f: F) -> ApiJson<T>
 where
     F: FnOnce(Arc<AnvilService>) -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    let out = blocking(st, move |svc| {
-        f(svc).map_err(|err| {
-            if err.is::<DraftMergeError>() || err.is::<PrLockBusyError>() {
-                ApiError::conflict(err)
-            } else {
-                ApiError::bad_request(err)
-            }
-        })
-    })
-    .await?;
+    let out = blocking(st, move |svc| f(svc).map_err(|err| pr_error(&err))).await?;
     st.notify();
     Ok(Json(out))
 }
@@ -433,6 +439,37 @@ async fn pr_merge(
     let b = body.map_or_default(|j| j.0);
     let actor = actor_or_http(b.actor);
     blocking_notify(&st, move |svc| svc.merge_pr(&repo, n, b.allow_main, &actor)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedMergeBody {
+    expected_head: String,
+    actor: Option<String>,
+}
+
+async fn pr_merge_reviewed(
+    State(st): State<AppState>,
+    Path((repo, n)): Path<(String, u64)>,
+    Json(b): Json<ReviewedMergeBody>,
+) -> Result<Response, ApiError> {
+    let actor = actor_or_http(b.actor);
+    let result = blocking(&st, move |svc| {
+        Ok(svc.merge_reviewed(&repo, n, &b.expected_head, &actor))
+    })
+    .await?;
+    match result {
+        Ok(pr) => {
+            st.notify();
+            Ok(Json(pr).into_response())
+        }
+        Err(err) if err.is::<anvil_core::git::MergeConflict>() => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"code": "merge_conflict", "error": err.to_string()})),
+        )
+            .into_response()),
+        Err(err) => Err(pr_error(&err)),
+    }
 }
 
 async fn checks_list(State(st): State<AppState>, Path((repo, sha)): Path<(String, String)>) -> ApiJson<Vec<CheckRun>> {
