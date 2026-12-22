@@ -75,8 +75,19 @@ Issues and pull requests share one number sequence per repo, so comments on a PR
 | `PATCH` | `/api/v1/repos/{repo}/prs/{n}` | `{"title"?, "body"?, "draft"?}` | the edited PR |
 | `GET` | `/api/v1/repos/{repo}/prs/{n}/diff` | | the unified diff |
 | `POST` | `/api/v1/repos/{repo}/prs/{n}/merge` | `{"allow_main"?}` | the merged PR |
+| `POST` | `/api/v1/repos/{repo}/prs/{n}/merge-reviewed` | `{"expected_head", "actor"?}` | the merged PR at that head |
 | `GET` | `/api/v1/repos/{repo}/checks/{sha}` | | check runs for a commit |
 | `POST` | `/api/v1/repos/{repo}/checks/{sha}` | `{"name", "state", "summary"?}` | the check run |
+
+For automated landing, post the full hexadecimal commit ID to `merge-reviewed`. Anvil compares it with the live
+head under the PR lock and verifies the fetched commit before merging. This route requires `drover/checks` plus
+the repo's required checks at that same commit. It rejects drafts and never permits `main` or `master`.
+Unknown fields (including `allow_main`) and missing IDs are rejected. A changed head, or a base branch that moved
+or was deleted during the merge, returns `409 Conflict`; other push failures (e.g. a hook rejection) return
+`400 Bad Request` with Git's own message. A symbolic base branch is refused.
+Only a Git content conflict carries the additional field `"code": "merge_conflict"`. Refresh the PR and obtain
+a fresh grant before retrying. Deploy the server first. A client must stop if this route is unavailable, because
+older servers can silently ignore extra fields on `/merge`.
 
 A check's `state` is stored lowercased and is by convention `pending`, `pass` or `fail`; only `pass` satisfies a
 required check. Posting the same `name` for the same commit again replaces it. A merge refuses a draft PR with

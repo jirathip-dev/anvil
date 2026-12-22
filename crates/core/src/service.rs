@@ -74,6 +74,13 @@ fn merge_message(pr: &PullRequest) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MergeIntent<'a> {
+    Ordinary { allow_main: bool },
+    Reviewed { expected_head: &'a str },
+    Snapshot { head: &'a str, base: &'a str },
+}
+
 /// Returned by [`AnvilService::merge_pr`] when attempting to merge a draft pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DraftMergeError;
@@ -536,33 +543,48 @@ impl AnvilService {
     }
 
     pub fn merge_pr(&self, repo: &str, number: u64, allow_main: bool, actor: &str) -> Result<PullRequest> {
-        self.merge_inner(repo, number, allow_main, actor, None)
+        self.merge_inner(repo, number, actor, MergeIntent::Ordinary { allow_main })
+    }
+
+    /// Land only the checked, reviewed head. This path never authorizes a production promotion.
+    pub fn merge_reviewed(&self, repo: &str, number: u64, expected_head: &str, actor: &str) -> Result<PullRequest> {
+        anyhow::ensure!(
+            matches!(expected_head.len(), 40 | 64) && git::is_sha_like(expected_head),
+            "expected_head must be a full hexadecimal commit id"
+        );
+        self.merge_inner(repo, number, actor, MergeIntent::Reviewed { expected_head })
     }
 
     /// Approve only the named snapshot against the named production commit on this host.
     pub fn merge_snapshot(&self, repo: &str, number: u64, head: &str, base: &str) -> Result<PullRequest> {
-        self.merge_inner(repo, number, true, "cli", Some((head, base)))
+        self.merge_inner(repo, number, "cli", MergeIntent::Snapshot { head, base })
     }
 
-    fn merge_inner(
-        &self,
-        repo: &str,
-        number: u64,
-        allow_main: bool,
-        actor: &str,
-        approval: Option<(&str, &str)>,
-    ) -> Result<PullRequest> {
+    fn merge_inner(&self, repo: &str, number: u64, actor: &str, intent: MergeIntent<'_>) -> Result<PullRequest> {
+        let (allow_main, approval) = match intent {
+            MergeIntent::Ordinary { allow_main } => (allow_main, None),
+            MergeIntent::Reviewed { .. } => (false, None),
+            MergeIntent::Snapshot { head, base } => (true, Some((head, base))),
+        };
         let existing = self.with_repo_store(repo, |s| s.get_pr(repo, number))?;
         validate_pr_mergeable(&existing, allow_main)?;
         let (merge_sha, updated) = {
             let lock = self.lock_pr(&existing)?;
             let pr = self.get_pr(repo, number)?;
             validate_pr_mergeable(&pr, allow_main)?;
-            crate::promotion::authorize(&git::bare_path(&self.forge_dir, repo)?, &pr, approval)?;
-            if approval.is_some() {
-                self.verify_required_checks(&pr, &["drover/checks".into()])?;
+            self.ensure_live_head(&pr)?;
+            if let MergeIntent::Reviewed { expected_head } = intent {
+                if !pr.head_sha.eq_ignore_ascii_case(expected_head) {
+                    return Err(git::HeadChanged.into());
+                }
             }
-            let protection = self.get_protection(&pr.repo)?;
+            crate::promotion::authorize(&git::bare_path(&self.forge_dir, repo)?, &pr, approval)?;
+            let mut protection = self.get_protection(&pr.repo)?;
+            if !matches!(intent, MergeIntent::Ordinary { .. })
+                && !protection.require_checks.iter().any(|c| c == "drover/checks")
+            {
+                protection.require_checks.push("drover/checks".into());
+            }
             self.verify_required_checks(&pr, &protection.require_checks)?;
             let msg = merge_message(&pr);
             if protection.reject_co_authored_by {
@@ -585,7 +607,7 @@ impl AnvilService {
                 &git::CommitIdentity::from_host(),
                 &extra_env,
             )?;
-            let updated = self.with_store(|s| s.mark_pr_merged(repo, number, &merge_sha))?;
+            let updated = self.with_store(|s| s.mark_pr_merged(repo, number, &pr.head_sha, &merge_sha))?;
             (merge_sha, updated)
         };
         self.emit(
@@ -595,6 +617,19 @@ impl AnvilService {
             &json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
         );
         Ok(updated)
+    }
+
+    /// Fail unless `pr`'s head branch still exists and points at `pr.head_sha`. A deleted branch must not fall back to
+    /// the stored SHA or to a same-named tag.
+    fn ensure_live_head(&self, pr: &PullRequest) -> Result<()> {
+        let live = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch).map_err(|err| {
+            anyhow::Error::new(git::HeadChanged)
+                .context(format!("head branch `{}` is unavailable: {err:#}", pr.head_branch))
+        })?;
+        if !live.eq_ignore_ascii_case(&pr.head_sha) {
+            return Err(git::HeadChanged.into());
+        }
+        Ok(())
     }
 
     /// Fail unless every required check recorded for `pr`'s live `head_sha` is `pass`. Reads stored results only;

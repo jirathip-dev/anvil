@@ -1242,6 +1242,272 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_merge_requires_the_current_checked_head() -> Result<()> {
+        let (base, svc, n) = seed_mergeable_pr("reviewed-head", std::time::Duration::from_secs(2))?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = format!("/api/v1/repos/demo/prs/{n}/merge-reviewed");
+        let work = base.join("work");
+        let repo_dir = base.join("forge/demo.git");
+        let staging = || git(&repo_dir, &["rev-parse", "refs/heads/staging"]);
+        let before = staging()?;
+        let reviewed = svc.get_pr("demo", n)?.head_sha;
+        svc.set_check("demo", &reviewed, "drover/checks", "pass", "", "test")?;
+        let moved = push_change(&work, "second change")?;
+        svc.set_check("demo", &moved, "drover/checks", "pass", "", "test")?;
+
+        let (status, body) = post_json(&app, &uri, &json!({"expected_head": reviewed})).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("head changed")));
+        assert!(body.get("code").is_none());
+        assert_eq!(staging()?, before);
+        let open = svc.get_pr("demo", n)?;
+        assert_eq!(open.head_sha, moved);
+        assert_eq!(open.state, "open");
+        assert!(open.merge_sha.is_none());
+        let events = svc.recent_events(Some("demo"), 50)?;
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "pr.synchronize" && e.data.get("sha").and_then(Value::as_str) == Some(&moved)));
+        assert!(!events.iter().any(|e| e.kind == "pr.merged"));
+
+        let (status, merged) = post_json(&app, &uri, &json!({"expected_head": moved, "actor": "drover"})).await?;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+        assert_eq!(merged.get("head_sha").and_then(Value::as_str), Some(moved.as_str()));
+        assert_eq!(merged.get("state").and_then(Value::as_str), Some("merged"));
+        assert_eq!(
+            merged.get("merge_sha").and_then(Value::as_str),
+            Some(staging()?.as_str())
+        );
+        assert_ne!(staging()?, before);
+        let events = svc.recent_events(Some("demo"), 50)?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "pr.merged" && e.actor == "drover")
+                .count(),
+            1
+        );
+        drop(std::fs::remove_dir_all(base));
+        Ok(())
+    }
+
+    /// Replace `branch` of a green reviewed-merge PR with a same-named tag, then request the merge. Asserts the
+    /// refusal names `branch` and leaves the PR open with no `pr.merged` event. Returns the status and the `staging`
+    /// branch before and after (`None` when absent).
+    #[cfg(unix)]
+    async fn reviewed_merge_after_tagging_away(
+        name: &str,
+        branch: &str,
+    ) -> Result<(StatusCode, Option<String>, Option<String>)> {
+        let (base, svc, n) = seed_mergeable_pr(name, std::time::Duration::from_secs(2))?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = format!("/api/v1/repos/demo/prs/{n}/merge-reviewed");
+        let repo_dir = base.join("forge/demo.git");
+        let staging = || git(&repo_dir, &["rev-parse", "--verify", "-q", "refs/heads/staging"]).ok();
+        let before = staging();
+        let head = svc.get_pr("demo", n)?.head_sha;
+        svc.set_check("demo", &head, "drover/checks", "pass", "", "test")?;
+        let full = format!("refs/heads/{branch}");
+        git(&repo_dir, &["tag", branch, &full])?;
+        git(&repo_dir, &["update-ref", "-d", &full])?;
+
+        let (status, body) = post_json(&app, &uri, &json!({"expected_head": head})).await?;
+        assert!(
+            body.get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains(branch)),
+            "{status} {body}"
+        );
+        let open = svc.get_pr("demo", n)?;
+        assert_eq!(open.state, "open");
+        assert!(open.merge_sha.is_none());
+        let events = svc.recent_events(Some("demo"), 50)?;
+        assert!(!events.iter().any(|e| e.kind == "pr.merged"));
+        let after = staging();
+        drop(std::fs::remove_dir_all(base));
+        Ok((status, before, after))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_merge_rejects_a_deleted_head_branch_even_with_a_matching_tag() -> Result<()> {
+        let (status, before, after) = reviewed_merge_after_tagging_away("reviewed-deleted", "feat/1").await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(before.is_some());
+        assert_eq!(after, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_merge_rejects_a_deleted_base_branch_even_with_a_matching_tag() -> Result<()> {
+        let (status, _, after) = reviewed_merge_after_tagging_away("reviewed-no-base", "staging").await?;
+        assert!(!status.is_success(), "{status}");
+        assert!(after.is_none(), "staging branch was recreated: {after:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_merge_reports_the_real_push_failure() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, svc, n) = seed_mergeable_pr("reviewed-hook-deny", std::time::Duration::from_secs(2))?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = format!("/api/v1/repos/demo/prs/{n}/merge-reviewed");
+        let head = svc.get_pr("demo", n)?.head_sha;
+        svc.set_check("demo", &head, "drover/checks", "pass", "", "test")?;
+        let hook = base.join("forge/demo.git/hooks/pre-receive.chained");
+        std::fs::write(&hook, "#!/bin/sh\necho 'site policy says no' >&2\nexit 1\n")?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        let (status, body) = post_json(&app, &uri, &json!({"expected_head": head})).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let err = body.get("error").and_then(Value::as_str).unwrap_or_default();
+        assert!(
+            err.contains("site policy says no") && !err.contains("moved or was deleted"),
+            "{err}"
+        );
+        assert_eq!(svc.get_pr("demo", n)?.state, "open");
+        drop(std::fs::remove_dir_all(base));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_merge_returns_conflict_when_the_base_moves_at_receive_time() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, svc, n) = seed_mergeable_pr("reviewed-receive-race", std::time::Duration::from_secs(2))?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = format!("/api/v1/repos/demo/prs/{n}/merge-reviewed");
+        let head = svc.get_pr("demo", n)?.head_sha;
+        svc.set_check("demo", &head, "drover/checks", "pass", "", "test")?;
+        let repo_dir = base.join("forge/demo.git");
+        let hook = repo_dir.join("hooks/pre-receive.chained");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nunset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n\
+             git update-ref refs/heads/staging refs/heads/feat/1 || exit 1\n",
+        )?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        let (status, body) = post_json(&app, &uri, &json!({"expected_head": head})).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(git(&repo_dir, &["rev-parse", "refs/heads/staging"])?, head);
+        let open = svc.get_pr("demo", n)?;
+        assert_eq!(open.state, "open");
+        assert!(open.merge_sha.is_none());
+        assert!(!svc
+            .recent_events(Some("demo"), 50)?
+            .iter()
+            .any(|e| e.kind == "pr.merged"));
+        drop(std::fs::remove_dir_all(base));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_merge_marks_only_git_content_conflicts_for_rebase() -> Result<()> {
+        let (base, svc, n) = seed_mergeable_pr("reviewed-conflict", std::time::Duration::from_secs(2))?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = format!("/api/v1/repos/demo/prs/{n}/merge-reviewed");
+        let work = base.join("work");
+        let head = push_change(&work, "feature")?;
+        git(&work, &["checkout", "-qb", "feat/2", "staging"])?;
+        push_change(&work, "different base")?;
+        let other = svc.create_pr("demo", None, "feat/2", "staging", "other", "", false, "test")?;
+        svc.merge_pr("demo", other.number, false, "test")?;
+        let before = git(&base.join("forge/demo.git"), &["rev-parse", "staging"])?;
+        svc.set_check("demo", &head, "drover/checks", "pass", "", "test")?;
+        let (status, body) = post_json(&app, &uri, &json!({"expected_head": head})).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body.get("code").and_then(Value::as_str), Some("merge_conflict"));
+        assert_eq!(git(&base.join("forge/demo.git"), &["rev-parse", "staging"])?, before);
+        assert_eq!(svc.get_pr("demo", n)?.state, "open");
+        drop(std::fs::remove_dir_all(base));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn reject_bad_merge_inputs(app: &axum::Router, uri: &str, head: &str) -> Result<()> {
+        for payload in [
+            json!({}),
+            json!({"expected_head": null}),
+            json!({"expected_head": head, "allow_main": true}),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))?,
+                )
+                .await?;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        for bad in ["", "abc123", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            let (status, _) = post_json(app, uri, &json!({"expected_head": bad})).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_merge_rejects_missing_inputs_drafts_and_missing_checks() -> Result<()> {
+        let (base, svc, n) = seed_mergeable_pr("reviewed-preconditions", std::time::Duration::from_secs(2))?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = format!("/api/v1/repos/demo/prs/{n}/merge-reviewed");
+        let head = svc.get_pr("demo", n)?.head_sha;
+        let repo_dir = base.join("forge/demo.git");
+        let before = git(&repo_dir, &["rev-parse", "staging"])?;
+        reject_bad_merge_inputs(&app, &uri, &head).await?;
+        let request = json!({"expected_head": head});
+        for state in [None, Some("fail")] {
+            if let Some(state) = state {
+                svc.set_check("demo", &head, "drover/checks", state, "", "test")?;
+            }
+            let (status, body) = post_json(&app, &uri, &request).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("drover/checks")));
+        }
+        svc.set_check("demo", &head, "drover/checks", "pass", "", "test")?;
+        svc.update_pr("demo", n, None, None, Some(true), "test")?;
+        assert_eq!(post_json(&app, &uri, &request).await?.0, StatusCode::CONFLICT);
+        svc.update_pr("demo", n, None, None, Some(false), "test")?;
+        svc.set_protection("demo", None, Some(&["extra".into()]), None, "test")?;
+        let (status, body) = post_json(&app, &uri, &request).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("extra=missing")));
+        svc.set_check("demo", &head, "extra", "pass", "", "test")?;
+        for target in ["main", "master"] {
+            let pr = svc.create_pr("demo", None, "feat/1", target, "blocked", "", false, "test")?;
+            let prod = format!("/api/v1/repos/demo/prs/{}/merge-reviewed", pr.number);
+            let (status, body) = post_json(&app, &prod, &request).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("allow_main")));
+        }
+        assert_eq!(svc.get_pr("demo", n)?.state, "open");
+        assert_eq!(git(&repo_dir, &["rev-parse", "staging"])?, before);
+        assert!(!svc
+            .recent_events(Some("demo"), 50)?
+            .iter()
+            .any(|e| e.kind == "pr.merged"));
+        drop(std::fs::remove_dir_all(base));
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_pr_update_returns_conflict_on_pr_lock_timeout() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;

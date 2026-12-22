@@ -154,6 +154,205 @@ fn merge_branch_commits_as_the_given_identity() -> Result<()> {
 }
 
 #[test]
+fn merge_branch_ignores_a_same_named_tag_after_branch_deletion() -> Result<()> {
+    let fx = fixture("tag-fallback")?;
+    let head = git(&fx.work, &["rev-parse", "HEAD"])?;
+    let bare = fx.forge.join("demo.git");
+    let staging = || git(&bare, &["rev-parse", "refs/heads/staging"]);
+    let before = staging()?;
+    git(&bare, &["tag", "feat/1", &head])?;
+    git(&bare, &["update-ref", "-d", "refs/heads/feat/1"])?;
+    let who = CommitIdentity::from_host();
+    let res = git::merge_branch(&fx.forge, "demo", "feat/1", &head, "staging", "Squash (#1)", &who, &[]);
+    assert!(res.is_err(), "merged from a tag: {res:?}");
+    assert_eq!(staging()?, before);
+    Ok(())
+}
+
+#[test]
+fn merge_branch_rejects_a_deleted_base_branch_with_a_same_named_tag() -> Result<()> {
+    let fx = fixture("base-tag-fallback")?;
+    let head = git(&fx.work, &["rev-parse", "HEAD"])?;
+    let bare = fx.forge.join("demo.git");
+    git(&bare, &["tag", "staging", "refs/heads/staging"])?;
+    git(&bare, &["update-ref", "-d", "refs/heads/staging"])?;
+    let who = CommitIdentity::from_host();
+    let res = git::merge_branch(&fx.forge, "demo", "feat/1", &head, "staging", "Squash (#1)", &who, &[]);
+    let err = res.err().map_or_default(|e| format!("{e:#}"));
+    assert!(err.contains("base branch `staging` does not exist"), "{err}");
+    assert!(git(&bare, &["rev-parse", "--verify", "-q", "refs/heads/staging"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn merge_branch_pushes_the_merge_sha_despite_a_tag_named_head() -> Result<()> {
+    let fx = fixture("head-tag")?;
+    let head = git(&fx.work, &["rev-parse", "HEAD"])?;
+    let bare = fx.forge.join("demo.git");
+    git(&bare, &["update-ref", "refs/tags/HEAD", "refs/heads/staging"])?;
+    let who = CommitIdentity::from_host();
+    let sha = git::merge_branch(&fx.forge, "demo", "feat/1", &head, "staging", "Squash (#1)", &who, &[])?;
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/staging"])?, sha);
+    Ok(())
+}
+
+/// An already-up-to-date `--no-ff` merge yields the cloned base SHA; a tag named exactly that SHA must not redirect
+/// the push to the tag's (unchecked) commit.
+#[test]
+fn merge_branch_pushes_the_merge_sha_despite_a_tag_named_like_it() -> Result<()> {
+    let fx = fixture("sha-tag")?;
+    let bare = fx.forge.join("demo.git");
+    let before = git(&bare, &["rev-parse", "refs/heads/staging"])?;
+    let unchecked = git(&fx.work, &["rev-parse", "HEAD"])?;
+    git(
+        &bare,
+        &["-c", "advice.objectNameWarning=false", "tag", &before, &unchecked],
+    )?;
+    let who = CommitIdentity::from_host();
+    let sha = git::merge_branch(&fx.forge, "demo", "main", &before, "staging", "Up to date", &who, &[])?;
+    assert_eq!(sha, before);
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/staging"])?, sha);
+    Ok(())
+}
+
+/// `staging` made a symbolic ref to `main`: a merge into `staging` must not advance production, either through
+/// Anvil's merge or a direct push past the hook's bypass.
+#[test]
+fn merge_into_a_symbolic_base_leaves_production_and_the_pr_untouched() -> Result<()> {
+    let fx = fixture("symbolic-base")?;
+    let bare = fx.forge.join("demo.git");
+    let main = || git(&bare, &["rev-parse", "refs/heads/main"]);
+    let before = main()?;
+    let pr = fx
+        .svc
+        .create_pr("demo", None, "feat/1", "staging", "Feature", "", false, "test")?;
+    git(&bare, &["symbolic-ref", "refs/heads/staging", "refs/heads/main"])?;
+    let err = fx.svc.merge_pr("demo", pr.number, false, "test").err();
+    let err = err.map_or_default(|e| format!("{e:#}"));
+    assert!(err.contains("symbolic ref"), "{err}");
+    assert_eq!(main()?, before);
+    let open = fx.svc.get_pr("demo", pr.number)?;
+    assert_eq!(open.state, "open");
+    assert!(open.merge_sha.is_none());
+    let out = Command::new("git")
+        .current_dir(&fx.work)
+        .env("ANVIL_INTERNAL_MERGE", "1")
+        .args(["push", "origin", "feat/1:refs/heads/staging"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("symbolic branch 'staging'"),
+        "{stderr}"
+    );
+    assert_eq!(main()?, before);
+    Ok(())
+}
+
+/// A hook rejection keeps its own message and is not reported as a moved base.
+#[cfg(unix)]
+#[test]
+fn merge_branch_reports_the_real_push_failure() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("hook-deny")?;
+    let head = git(&fx.work, &["rev-parse", "HEAD"])?;
+    let hook = fx.forge.join("demo.git/hooks/pre-receive.chained");
+    std::fs::write(&hook, "#!/bin/sh\necho 'site policy says no' >&2\nexit 1\n")?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    let who = CommitIdentity::from_host();
+    let res = git::merge_branch(&fx.forge, "demo", "feat/1", &head, "staging", "Squash (#1)", &who, &[]);
+    let err = res
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("hook rejection must fail the merge"))?;
+    assert!(!err.is::<git::BaseMoved>(), "{err:#}");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("site policy says no") && !msg.contains("moved or was deleted"),
+        "{msg}"
+    );
+    Ok(())
+}
+
+/// Deletes `staging` in the bare repo right before receive-pack advertises refs, i.e. after the merge clone.
+#[cfg(unix)]
+#[test]
+fn merge_branch_does_not_recreate_a_base_deleted_during_the_merge() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("base-race")?;
+    let head = git(&fx.work, &["rev-parse", "HEAD"])?;
+    let bare = fx.forge.join("demo.git");
+    let wrapper = fx.base.join("delete-then-receive");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\ngit --git-dir=\"$1\" update-ref -d refs/heads/staging || exit 1\nexec git-receive-pack \"$@\"\n",
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    let env = [
+        ("GIT_CONFIG_COUNT", std::ffi::OsStr::new("1")),
+        ("GIT_CONFIG_KEY_0", std::ffi::OsStr::new("remote.origin.receivepack")),
+        ("GIT_CONFIG_VALUE_0", wrapper.as_os_str()),
+    ];
+    let who = CommitIdentity::from_host();
+    let res = git::merge_branch(&fx.forge, "demo", "feat/1", &head, "staging", "Squash (#1)", &who, &env);
+    let err = res
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("merge into a deleted base must fail"))?;
+    assert!(err.is::<git::BaseMoved>(), "{err:#}");
+    assert!(format!("{err:#}").contains("moved or was deleted"), "{err:#}");
+    assert!(git(&bare, &["rev-parse", "--verify", "-q", "refs/heads/staging"]).is_err());
+    Ok(())
+}
+
+/// The head branch vanished after the service's live-head check, leaving a tag named `refs/heads/feat/1` at the
+/// checked SHA. The merge fetch must not DWIM to that tag.
+#[test]
+fn merge_branch_rejects_a_head_replaced_by_a_ref_shaped_tag() -> Result<()> {
+    let fx = fixture("head-tag-race")?;
+    let bare = fx.forge.join("demo.git");
+    let head = git(&fx.work, &["rev-parse", "HEAD"])?;
+    let before = git(&bare, &["rev-parse", "refs/heads/staging"])?;
+    git(
+        &bare,
+        &["update-ref", "refs/tags/refs/heads/feat/1", "refs/heads/feat/1"],
+    )?;
+    git(&bare, &["update-ref", "-d", "refs/heads/feat/1"])?;
+    let who = CommitIdentity::from_host();
+    let res = git::merge_branch(&fx.forge, "demo", "feat/1", &head, "staging", "Squash (#1)", &who, &[]);
+    let err = res
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("merge of a deleted head must fail"))?;
+    assert!(err.is::<git::HeadChanged>(), "{err:#}");
+    assert!(format!("{err:#}").contains("feat/1"), "{err:#}");
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/staging"])?, before);
+    Ok(())
+}
+
+/// `staging` moves while receive-pack runs (after the lease was checked client-side): the rejected push is a
+/// retryable [`git::BaseMoved`] and the concurrent update survives.
+#[cfg(unix)]
+#[test]
+fn merge_branch_reports_a_base_moved_at_receive_time() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("receive-race")?;
+    let bare = fx.forge.join("demo.git");
+    let head = git(&fx.work, &["rev-parse", "HEAD"])?;
+    let hook = bare.join("hooks/pre-receive.chained");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nunset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n\
+         git update-ref refs/heads/staging refs/heads/feat/1 || exit 1\n",
+    )?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    let who = CommitIdentity::from_host();
+    let res = git::merge_branch(&fx.forge, "demo", "feat/1", &head, "staging", "Squash (#1)", &who, &[]);
+    let err = res
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("merge over a concurrent base update must fail"))?;
+    assert!(err.is::<git::BaseMoved>(), "{err:#}");
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/staging"])?, head);
+    Ok(())
+}
+
+#[test]
 fn staging_to_main_promotion_keeps_full_ancestry() -> Result<()> {
     let fx = fixture("promote")?;
     let feat = fx
