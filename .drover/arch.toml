@@ -12,3 +12,6 @@ may_use = ["core"]
 name = "cli"
 paths = ["crates/cli/**"]
 may_use = ["core", "server"]
+
+[comments]
+policy = "strict"

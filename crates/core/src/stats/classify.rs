@@ -1,9 +1,4 @@
-//! Path and content classification for code stats: exclusions, language detection, test-file detection and the
-//! Rust `#[cfg(test)]` split that counts inline unit tests as test LOC.
-
-/// Directory names whose contents are never counted (build output, vendored or installed dependencies).
 const EXCLUDED_DIRS: &[&str] = &["target", "node_modules", "vendor", ".git"];
-/// Generated lockfiles, never counted.
 const LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
@@ -16,10 +11,8 @@ const LOCKFILES: &[&str] = &[
     "composer.lock",
     "Package.resolved",
 ];
-/// Directory names that mark everything below them as tests.
 const TEST_DIRS: &[&str] = &["tests", "test", "__tests__", "spec", "specs"];
 
-/// What a file's lines count towards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Category {
     Prod,
@@ -28,7 +21,6 @@ pub(crate) enum Category {
     Config,
 }
 
-/// `true` when `path` lies under an excluded directory or is a lockfile.
 pub(crate) fn is_excluded(path: &str) -> bool {
     let mut segs = path.split('/').peekable();
     while let Some(seg) = segs.next() {
@@ -46,13 +38,11 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Extension (after the last `.`, not counting a leading dot), lowercased.
 fn extension(name: &str) -> Option<String> {
     let (stem, ext) = name.rsplit_once('.')?;
     (!stem.is_empty()).then(|| ext.to_ascii_lowercase())
 }
 
-/// Language from the file name alone, or `None` when the name says nothing (see [`needs_content`]).
 pub(crate) fn language_by_name(path: &str) -> Option<&'static str> {
     let name = file_name(path);
     match name {
@@ -91,12 +81,10 @@ pub(crate) fn language_by_name(path: &str) -> Option<&'static str> {
     Some(lang)
 }
 
-/// Extensionless files (scripts like `.gatekeeper/run`) are only identified by their shebang.
 pub(crate) fn needs_content(path: &str) -> bool {
     language_by_name(path).is_none() && extension(file_name(path)).is_none()
 }
 
-/// Language from a `#!` line, for extensionless scripts.
 pub(crate) fn language_by_shebang(text: &str) -> Option<&'static str> {
     let first = text.lines().next()?.strip_prefix("#!")?;
     let mut words = first.split_whitespace();
@@ -113,8 +101,6 @@ pub(crate) fn language_by_shebang(text: &str) -> Option<&'static str> {
     }
 }
 
-/// `true` for test files by location (`tests/`, Swift `…Tests/` targets) or name (`*_test.*`, `*.test.*`,
-/// `*.spec.*`, `*Tests.swift`, `test_*.py`, `tests.rs`).
 pub(crate) fn is_test_path(path: &str) -> bool {
     let mut segs: Vec<&str> = path.split('/').collect();
     let name = segs.pop().unwrap_or_default();
@@ -125,7 +111,6 @@ pub(crate) fn is_test_path(path: &str) -> bool {
         return true;
     }
     let stem = name.split_once('.').map_or(name, |(s, _)| s);
-    // `tests.rs` is the conventional file behind `#[cfg(test)] mod tests;`.
     stem == "tests"
         || name.contains(".test.")
         || name.contains(".spec.")
@@ -135,8 +120,6 @@ pub(crate) fn is_test_path(path: &str) -> bool {
         || (name.starts_with("test_") && extension(name).as_deref() == Some("py"))
 }
 
-/// Category for a file of `language` at `path`: docs and config by language wherever they live (so
-/// `ci/tests/ratio.d/*.toml` is config), then test by path, else prod.
 pub(crate) fn category(path: &str, language: &str) -> Category {
     match language {
         "Markdown" => Category::Docs,
@@ -146,24 +129,17 @@ pub(crate) fn category(path: &str, language: &str) -> Category {
     }
 }
 
-/// Number of non-blank lines.
 pub(crate) fn count_loc(text: &str) -> u64 {
     let n = text.lines().filter(|l| !l.trim().is_empty()).count();
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Rust #[cfg(test)] split
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
     Code,
-    /// Inside a (nestable) block comment of this depth.
     Block(u32),
     Str,
-    /// Inside a raw string closed by `"` plus this many `#`.
     Raw(usize),
 }
 
@@ -174,12 +150,10 @@ enum Token {
     Semi,
 }
 
-/// Tracks brace depth across lines, skipping comments, strings and char literals.
 #[derive(Default)]
 struct Scanner {
     mode: Mode,
     depth: u64,
-    /// Open `(` and `[` nesting: a `;` inside them (`[u8; 4]`) never ends an item, so it is not reported.
     nest: u64,
 }
 
@@ -188,7 +162,6 @@ fn is_ident(c: Option<char>) -> bool {
 }
 
 impl Scanner {
-    /// Scan one line, reporting each structural token with the depth after it.
     fn scan(&mut self, line: &str, on: &mut impl FnMut(Token, u64)) {
         let chars: Vec<char> = line.chars().collect();
         let at = |i: usize| chars.get(i).copied();
@@ -227,7 +200,6 @@ impl Scanner {
         }
     }
 
-    /// Handle the code character at `i`; returns the next index.
     fn code(&mut self, chars: &[char], i: usize, on: &mut impl FnMut(Token, u64)) -> usize {
         let at = |k: usize| chars.get(k).copied();
         let prev = i.checked_sub(1).and_then(at);
@@ -281,7 +253,6 @@ impl Scanner {
         }
     }
 
-    /// Skip a char literal (`'{'`, `'\''`, `'\u{7b}'`) starting at `i`; a lifetime (`'a`) skips just the quote.
     fn char_literal(chars: &[char], i: usize) -> usize {
         let at = |k: usize| chars.get(k).copied();
         if at(i + 1) == Some('\\') {
@@ -297,8 +268,6 @@ impl Scanner {
     }
 }
 
-/// The test item opened by a `#[cfg(test)]` attribute: it ends at the `}` closing its first `{`, or at a `;`
-/// before any `{` (`#[cfg(test)] mod tests;`, `#[cfg(test)] use …;`).
 struct Region {
     base: u64,
     opened: bool,
@@ -328,8 +297,6 @@ fn is_cfg_test(line: &str) -> bool {
     c.starts_with("#[cfg(test)]") || c.starts_with("#[cfg(all(test,")
 }
 
-/// Split a Rust file's non-blank lines into `(prod, test)`: every item gated by `#[cfg(test)]` (attribute line
-/// included) counts as test, and a file-level `#![cfg(test)]` makes the whole file test.
 pub(crate) fn split_rust(text: &str) -> (u64, u64) {
     if text.lines().any(|l| compact(l).starts_with("#![cfg(test)]")) {
         return (0, count_loc(text));
@@ -468,14 +435,12 @@ fn prod() {}
         let multi = "#[cfg(test)]\n#[allow(dead_code, reason = \"x; y\")]\nfn helper() {\n}\nfn b() {}\n";
         assert_eq!(split_rust(multi), (1, 4));
         assert_eq!(split_rust("#![cfg(test)]\nfn a() {}\n\nfn b() {}\n"), (0, 3));
-        // A `;` inside an array type or repeat expression does not end the item before its body.
         let array = "#[cfg(test)]\nfn fixture(buf: [u8; 4]) -> [u8; 4] {\n    buf\n}\nfn prod() {}\n";
         assert_eq!(split_rust(array), (1, 4));
         let multi_line = "#[cfg(test)]\nfn fixture(\n    buf: [u8; 4],\n) {\n    drop(buf);\n}\nfn prod() {}\n";
         assert_eq!(split_rust(multi_line), (1, 6));
         let konst = "#[cfg(test)]\nconst ZEROS: [u8; 2] = [0; 2];\nfn prod() {}\n";
         assert_eq!(split_rust(konst), (1, 2));
-        // Attributes mentioned in comments or strings do not open a test region.
         assert_eq!(split_rust("// #[cfg(test)]\nfn a() {}\n"), (2, 0));
     }
 }

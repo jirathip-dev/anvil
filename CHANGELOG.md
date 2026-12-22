@@ -25,6 +25,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Enforce the strict Rust and TypeScript comment policy in source and tests.
+  Preserve CLI help and share the Git pipe reader used by browse and search. See [API contracts](docs/public-contracts.md).
+
 - `pr merge` squashes feature branches into one commit titled `<title> (#<issue>)` with AI `Co-Authored-By:`
   trailers stripped, keeps `--no-ff` merges for `staging`/`main` promotions, and commits as the host's git
   identity (`ANVIL_COMMIT_NAME`/`ANVIL_COMMIT_EMAIL` override it) instead of `anvil <anvil@local>` (#20).

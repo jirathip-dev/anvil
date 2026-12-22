@@ -64,56 +64,61 @@ enum Cmd {
         ui_dir: Option<PathBuf>,
     },
     Mcp,
-    /// Install the newest GitHub Release build (checked against SHA256SUMS) and restart `dev.anvil.serve`
+    #[command(
+        about = "Install the newest GitHub Release build (checked against SHA256SUMS) and restart `dev.anvil.serve`"
+    )]
     SelfUpdate(SelfUpdateArgs),
-    /// Manage the `dev.anvil.serve` launchd/systemd job
+    #[command(about = "Manage the `dev.anvil.serve` launchd/systemd job")]
     #[command(subcommand)]
     Timer(TimerCmd),
 }
 
 #[derive(clap::Args)]
 struct SelfUpdateArgs {
-    /// GitHub repository the `anvil` releases are published on
+    #[arg(help = "GitHub repository the `anvil` releases are published on")]
     #[arg(long, default_value = "jirathip-dev/anvil")]
     repo: String,
-    /// Follow `build-<sha7>` releases of main, or `build-staging-<sha7>` prereleases of staging
+    #[arg(help = "Follow `build-<sha7>` releases of main, or `build-staging-<sha7>` prereleases of staging")]
     #[arg(long, value_enum, default_value = "main")]
     channel: update::Channel,
-    /// Install this release tag of `anvil` instead of the channel's newest (`--ui-dir` still syncs the newest UI)
+    #[arg(
+        help = "Install this release tag of `anvil` instead of the channel's newest (`--ui-dir` still syncs the newest UI)"
+    )]
     #[arg(long)]
     tag: Option<String>,
-    /// Install even when the running build is the release's
+    #[arg(help = "Install even when the running build is the release's")]
     #[arg(long)]
     force: bool,
-    /// Print what would be installed without downloading
+    #[arg(help = "Print what would be installed without downloading")]
     #[arg(long)]
     dry_run: bool,
-    /// Do not restart `dev.anvil.serve` after swapping the binary
+    #[arg(help = "Do not restart `dev.anvil.serve` after swapping the binary")]
     #[arg(long)]
     no_restart: bool,
-    /// Binary to replace (default: this one); a swap still restarts this host's `dev.anvil.serve` unless
-    /// `--no-restart` is given
+    #[arg(
+        help = "Binary to replace (default: this one); a swap still restarts this host's `dev.anvil.serve` unless `--no-restart` is given"
+    )]
     #[arg(long)]
     bin: Option<PathBuf>,
-    /// Also sync the `anvil-ui` dist tarball into this directory
+    #[arg(help = "Also sync the `anvil-ui` dist tarball into this directory")]
     #[arg(long)]
     ui_dir: Option<PathBuf>,
-    /// GitHub repository the `anvil-ui` releases are published on
+    #[arg(help = "GitHub repository the `anvil-ui` releases are published on")]
     #[arg(long, default_value = "jirathip-dev/anvil-ui")]
     ui_repo: String,
 }
 
 #[derive(Subcommand)]
 enum TimerCmd {
-    /// Write and load `dev.anvil.serve` running this binary's `serve` (idempotent)
+    #[command(about = "Write and load `dev.anvil.serve` running this binary's `serve` (idempotent)")]
     Install {
         #[arg(long, default_value = timer::DEFAULT_BIND)]
         bind: String,
-        /// Replace a job file that has other contents
+        #[arg(help = "Replace a job file that has other contents")]
         #[arg(long)]
         force: bool,
     },
-    /// Show whether `dev.anvil.serve` is written, current and loaded
+    #[command(about = "Show whether `dev.anvil.serve` is written, current and loaded")]
     Status {
         #[arg(long, default_value = timer::DEFAULT_BIND)]
         bind: String,
@@ -128,33 +133,33 @@ enum ReposCmd {
         #[arg(long, default_value = "main")]
         default_branch: String,
     },
-    /// Show or change branch protection and required checks, and (re)install the `pre-receive` hook
+    #[command(about = "Show or change branch protection and required checks, and (re)install the `pre-receive` hook")]
     Protect {
-        /// Repository name; omit with `--all`
+        #[arg(help = "Repository name; omit with `--all`")]
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         repo: Option<String>,
-        /// Protected branch name or glob; repeat to set the full list (replaces the current one)
+        #[arg(help = "Protected branch name or glob; repeat to set the full list (replaces the current one)")]
         #[arg(long = "branch", value_name = "PATTERN", conflicts_with = "no_protected_branches")]
         branches: Vec<String>,
-        /// Clear the protected branch list (no branch is protected)
+        #[arg(help = "Clear the protected branch list (no branch is protected)")]
         #[arg(long)]
         no_protected_branches: bool,
-        /// Check that must be `pass` on a PR's head before merge; repeat to set the full list
+        #[arg(help = "Check that must be `pass` on a PR's head before merge; repeat to set the full list")]
         #[arg(long = "require-check", value_name = "NAME", conflicts_with = "no_required_checks")]
         require_checks: Vec<String>,
-        /// Clear the required checks
+        #[arg(help = "Clear the required checks")]
         #[arg(long)]
         no_required_checks: bool,
-        /// Reject pushes and PR merges whose commits carry AI `Co-Authored-By:` trailers
+        #[arg(help = "Reject pushes and PR merges whose commits carry AI `Co-Authored-By:` trailers")]
         #[arg(long, conflicts_with = "no_reject_co_authored_by")]
         reject_co_authored_by: bool,
-        /// Allow AI `Co-Authored-By:` trailers on pushes (squash merges still strip them)
+        #[arg(help = "Allow AI `Co-Authored-By:` trailers on pushes (squash merges still strip them)")]
         #[arg(long)]
         no_reject_co_authored_by: bool,
-        /// Mint a new owner promotion/hotfix token for direct pushes and print it once
+        #[arg(help = "Mint a new owner promotion/hotfix token for direct pushes and print it once")]
         #[arg(long)]
         rotate_owner_token: bool,
-        /// Install or refresh the hook on every bare repo in the forge dir (backfill)
+        #[arg(help = "Install or refresh the hook on every bare repo in the forge dir (backfill)")]
         #[arg(long, conflicts_with_all = [
             "branches", "no_protected_branches", "require_checks", "no_required_checks",
             "reject_co_authored_by", "no_reject_co_authored_by", "rotate_owner_token"
@@ -201,9 +206,9 @@ enum PrsCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Open a pull request from `--head` into `--base`
+    #[command(about = "Open a pull request from `--head` into `--base`")]
     Create {
-        /// Repository name (or pass `--repo`)
+        #[arg(help = "Repository name (or pass `--repo`)")]
         #[arg(required_unless_present = "repo_flag", conflicts_with = "repo_flag")]
         repo: Option<String>,
         #[arg(long = "repo", value_name = "REPO")]
@@ -216,14 +221,14 @@ enum PrsCmd {
         title: String,
         #[arg(long, default_value = "")]
         body: String,
-        /// Linked issue; defaults to a `Fixes #N` / `Closes #N` reference in the body
+        #[arg(help = "Linked issue; defaults to a `Fixes #N` / `Closes #N` reference in the body")]
         #[arg(long)]
         issue: Option<u64>,
-        /// Open the pull request as a draft
+        #[arg(help = "Open the pull request as a draft")]
         #[arg(long)]
         draft: bool,
     },
-    /// Edit a pull request's title, body, and/or draft status
+    #[command(about = "Edit a pull request's title, body, and/or draft status")]
     Edit {
         repo: String,
         number: u64,
@@ -231,13 +236,13 @@ enum PrsCmd {
         title: Option<String>,
         #[arg(long, conflicts_with = "body_file")]
         body: Option<String>,
-        /// Read the new body from a file (`-` for stdin)
+        #[arg(help = "Read the new body from a file (`-` for stdin)")]
         #[arg(long, value_name = "PATH")]
         body_file: Option<PathBuf>,
-        /// Mark the pull request as a draft
+        #[arg(help = "Mark the pull request as a draft")]
         #[arg(long, conflicts_with = "ready")]
         draft: bool,
-        /// Mark the pull request as ready for review
+        #[arg(help = "Mark the pull request as ready for review")]
         #[arg(long, conflicts_with = "draft")]
         ready: bool,
     },
@@ -297,7 +302,6 @@ fn print_list<T: serde::Serialize>(json: bool, items: &[T], fmt: impl Fn(&T)) ->
     Ok(())
 }
 
-/// The contents of `path`, or of stdin when `path` is `-`.
 fn read_body_file(path: &std::path::Path) -> Result<String> {
     if path.as_os_str() == "-" {
         let mut buf = String::new();
@@ -520,7 +524,6 @@ fn self_update(args: SelfUpdateArgs) -> Result<()> {
         None => std::env::current_exe()?,
     };
     let exe = exe.canonicalize().unwrap_or(exe);
-    // `--bin` names another binary: compare the tag with what that binary says it is, not with this build.
     let current = if explicit_bin {
         update::build_sha_of(&exe)
     } else {
@@ -576,7 +579,6 @@ fn timer_cmd(sub: &TimerCmd, forge_dir: Option<PathBuf>, db: Option<PathBuf>, js
     Ok(())
 }
 
-/// Install or refresh the protection hook on every bare repo; fails if any repo could not be protected.
 fn backfill_protection(svc: &AnvilService) -> Result<()> {
     let reports = svc.reconcile_protection()?;
     print_json(&reports)?;
@@ -585,7 +587,6 @@ fn backfill_protection(svc: &AnvilService) -> Result<()> {
     Ok(())
 }
 
-/// Format one line of `anvil pr ls` text output, marking draft PRs.
 fn format_pr_line(p: &PullRequest) -> String {
     let draft = if p.draft { " draft" } else { "" };
     format!(
@@ -594,7 +595,6 @@ fn format_pr_line(p: &PullRequest) -> String {
     )
 }
 
-/// Translate mutually exclusive `--draft` / `--ready` CLI flags into an optional `draft` update.
 fn resolve_edit_draft(draft: bool, ready: bool) -> Option<bool> {
     draft.then_some(true).or_else(|| ready.then_some(false))
 }

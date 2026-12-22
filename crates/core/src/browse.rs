@@ -1,9 +1,3 @@
-//! Read-only git browsing over bare repos: branches, trees, blobs, commit logs, commits and compares.
-//!
-//! Every user-supplied repo name, ref and path is validated before it reaches git, refs are resolved to
-//! full commit ids with `--end-of-options`, and tree/blob lookups go through `<sha>:<path>` object
-//! syntax, so nothing here touches the filesystem outside the bare repo.
-
 use crate::git::bare_path;
 use serde::Serialize;
 use std::fmt;
@@ -11,14 +5,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Largest blob or README returned inline; bigger files report `too_large` with no content.
 const MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
-/// Largest unified diff returned inline; longer diffs are cut and flagged `diff_truncated`.
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
-/// Largest `--name-status`/`--numstat` output read for a diff's file list (each well over 10k files);
-/// past it the list is cut and the response flagged `diff_truncated`.
 const MAX_DIFF_STAT_BYTES: usize = 1024 * 1024;
-/// Largest git stderr kept for an error message.
 const MAX_STDERR_BYTES: u64 = 16 * 1024;
 /// Commit log page size when none is given, and the largest page accepted.
 pub const DEFAULT_LOG_LIMIT: usize = 50;
@@ -29,11 +18,8 @@ const README_NAMES: &[&str] = &["readme.md", "readme.markdown", "readme", "readm
 
 #[derive(Debug)]
 pub enum BrowseError {
-    /// The request itself is malformed (bad repo name, ref, path or compare spec).
     Invalid(String),
-    /// The repo, ref, path or commit does not exist.
     NotFound(String),
-    /// git failed for another reason.
     Git(String),
 }
 
@@ -177,12 +163,6 @@ pub struct Compare {
     pub diff_truncated: bool,
 }
 
-// ---------------------------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------------------------
-
-/// Validate a branch, tag or commit-ish typed by a user, following `git check-ref-format` rules plus
-/// a ban on leading `-` so nothing can be read as a git option.
 pub(crate) fn validate_ref(r: &str) -> BrowseResult<()> {
     if r.is_empty() || r.len() > 4096 || r.starts_with('-') || !crate::git::is_valid_git_refname(r.as_bytes(), true) {
         return Err(BrowseError::Invalid(format!("invalid ref `{r}`")));
@@ -190,8 +170,6 @@ pub(crate) fn validate_ref(r: &str) -> BrowseResult<()> {
     Ok(())
 }
 
-/// Validate and normalise a repo-relative path: strips surrounding `/`, rejects `.`/`..` segments,
-/// empty segments, backslashes and control characters. Returns `""` for the repo root.
 pub(crate) fn normalize_path(p: &str) -> BrowseResult<String> {
     let trimmed = p.trim_matches('/');
     if trimmed.is_empty() {
@@ -217,10 +195,6 @@ fn validate_sha(s: &str) -> BrowseResult<()> {
         Err(BrowseError::Invalid(format!("invalid commit sha `{s}`")))
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// git plumbing
-// ---------------------------------------------------------------------------------------------
 
 pub(crate) struct Repo {
     pub(crate) name: String,
@@ -258,7 +232,6 @@ impl Repo {
         ))
     }
 
-    /// Run git and return raw stdout, or `None` when git exits non-zero.
     pub(crate) fn try_bytes(&self, args: &[&str]) -> BrowseResult<Option<Vec<u8>>> {
         let out = self
             .command(args)
@@ -278,11 +251,10 @@ impl Repo {
         Ok(out.stdout)
     }
 
-    /// Run git reading at most `max` bytes of stdout, for output whose size the caller can't bound
-    /// up front (diffs). Once the cap is hit git is killed, so no more than `max` bytes are ever held,
-    /// and the output is cut back to the last `boundary` byte so no partial record or line is
-    /// returned. Returns `(stdout, truncated)`.
-    fn bytes_capped(&self, args: &[&str], max: usize, boundary: u8) -> BrowseResult<(Vec<u8>, bool)> {
+    pub(crate) fn stream_child(
+        &self,
+        args: &[&str],
+    ) -> BrowseResult<(std::process::Child, std::thread::JoinHandle<Vec<u8>>)> {
         let spawn_err = |e: std::io::Error| BrowseError::Git(format!("spawning git: {e}"));
         let mut child = self
             .command(args)
@@ -291,8 +263,6 @@ impl Repo {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(spawn_err)?;
-        // Drain stderr on its own thread so a chatty git can't block on a full stderr pipe while we
-        // read stdout; only the head is kept.
         let stderr = child.stderr.take();
         let stderr_reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -301,6 +271,12 @@ impl Repo {
             }
             buf
         });
+        Ok((child, stderr_reader))
+    }
+
+    fn bytes_capped(&self, args: &[&str], max: usize, boundary: u8) -> BrowseResult<(Vec<u8>, bool)> {
+        let spawn_err = |e: std::io::Error| BrowseError::Git(format!("spawning git: {e}"));
+        let (mut child, stderr_reader) = self.stream_child(args)?;
         let mut out = Vec::new();
         let read = child.stdout.take().map_or(Ok(0), |stdout| {
             let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
@@ -308,7 +284,6 @@ impl Repo {
         });
         let truncated = out.len() > max;
         if truncated {
-            // Ignore the result: git may already have exited on its own.
             drop(child.kill());
         }
         let status = child.wait().map_err(spawn_err)?;
@@ -332,8 +307,6 @@ impl Repo {
         Ok(String::from_utf8_lossy(&self.bytes(args)?).into_owned())
     }
 
-    /// Return the full symbolic ref of `HEAD` (preserving its ref namespace, e.g. `refs/heads/main`
-    /// or `refs/tags/release`), falling back to `refs/heads/main` when `HEAD` is detached or unreadable.
     pub(crate) fn default_ref(&self) -> String {
         self.try_bytes(&["symbolic-ref", "HEAD"])
             .ok()
@@ -343,9 +316,6 @@ impl Repo {
             .unwrap_or_else(|| "refs/heads/main".into())
     }
 
-    /// Shorten `full_ref` to the shortest router-accepted name that Git resolves unambiguously
-    /// under `ref_rev_parse_rules` without colliding with full-length object IDs, reserved
-    /// revision syntax, higher-tier browse-URL prefixes, or same/higher-tier descendants.
     pub(crate) fn shorten_ref_name(&self, full_ref: &str) -> String {
         crate::git::shorten_ref_in_bare(&self.git_dir, full_ref)
     }
@@ -357,8 +327,6 @@ impl Repo {
             .ok_or_else(|| BrowseError::NotFound(format!("ref `{label}` not found in `{}`", self.name)))
     }
 
-    /// Resolve an exact full refname (e.g. `refs/heads/release`) to its direct object id without
-    /// Git's `ref_rev_parse_rules` fallback.
     fn exact_ref_oid(&self, full_ref: &str) -> BrowseResult<Option<String>> {
         if !crate::git::is_valid_git_refname(full_ref.as_bytes(), true) || full_ref.starts_with('-') {
             return Err(BrowseError::Invalid(format!("invalid ref `{full_ref}`")));
@@ -369,14 +337,11 @@ impl Repo {
             .filter(|s| !s.is_empty()))
     }
 
-    /// Resolve a validated ref (branch, tag or sha) to a full commit id.
     pub(crate) fn resolve_commit(&self, r: &str) -> BrowseResult<String> {
         validate_ref(r)?;
         self.resolve_verified_commit(r, &format!("{r}^{{commit}}"))
     }
 
-    /// Resolve an exact full refname (e.g. `refs/heads/release`, `refs/tags/release`, `refs/custom/x`)
-    /// to a full commit id, requiring exact ref existence before peeling to a commit.
     pub(crate) fn resolve_full_ref_commit(&self, full_ref: &str) -> BrowseResult<String> {
         let Some(oid) = self.exact_ref_oid(full_ref)? else {
             return Err(BrowseError::NotFound(format!(
@@ -387,8 +352,6 @@ impl Repo {
         self.resolve_verified_commit(full_ref, &format!("{oid}^{{commit}}"))
     }
 
-    /// Resolve an explicit ref or (when `None`/empty) `HEAD`'s exact full ref namespace, returning
-    /// `(unambiguous_ref, commit_sha)`.
     pub(crate) fn resolve_ref_or_default(&self, git_ref: Option<&str>) -> BrowseResult<(String, String)> {
         if let Some(r) = git_ref.filter(|r| !r.is_empty()) {
             Ok((r.to_string(), self.resolve_commit(r)?))
@@ -406,14 +369,6 @@ impl Repo {
             .map(|b| String::from_utf8_lossy(&b).trim().to_string()))
     }
 
-    /// Ref prefixes accepted in `<ref>/<path>` routes, split into three tiers:
-    /// - `canonical`: exact full refnames (`refs/...`), so canonical refnames always round-trip
-    ///   even when a local branch or tag is named `refs` or starts with `refs/`.
-    /// - `primary`: stripped local branches (`refs/heads/*`) and tags (`refs/tags/*`), preserving
-    ///   `<branch>/<path>` and `<tag>/<path>` precedence over shortened namespace aliases.
-    /// - `fallback`: namespace-qualified (`heads/...`, `tags/...`, `remotes/...`) and non-SHA-prefixed
-    ///   custom (`<ns>/...`) forms, excluding stripped remote names and SHA-prefixed custom aliases so
-    ///   existing `<branch>/<path>` and `<sha>/<path>` URLs cannot be hijacked.
     fn resolvable_refs(&self) -> BrowseResult<(Vec<String>, Vec<String>, Vec<String>)> {
         let out = self.text(&["for-each-ref", "--format=%(refname)", "refs"])?;
         let mut canonical = Vec::new();
@@ -460,9 +415,6 @@ fn longest_ref_prefix<'a>(refs: &'a [String], rest: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// Split `<ref>/<path>` where the ref may itself contain `/`. Canonical full refnames (`refs/...`)
-/// win first, then stripped local branches/tags (longest match), then namespace-qualified / custom
-/// fallback refs; otherwise the first segment is taken as the ref (e.g. a commit sha).
 fn split_ref_path(repo: &Repo, rest: &str) -> BrowseResult<(String, String)> {
     let rest = rest.trim_matches('/');
     if rest.is_empty() {
@@ -490,7 +442,6 @@ fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
-/// NUL-sniff only (like git): non-UTF-8 text such as Latin-1 is still shown, decoded lossily.
 pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
 }
@@ -498,10 +449,6 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
 fn count_lines(text: &str) -> u64 {
     u64::try_from(text.lines().count()).unwrap_or(u64::MAX)
 }
-
-// ---------------------------------------------------------------------------------------------
-// Branches
-// ---------------------------------------------------------------------------------------------
 
 pub fn list_branches(forge_dir: &Path, repo: &str) -> BrowseResult<Vec<Branch>> {
     let repo = Repo::open(forge_dir, repo)?;
@@ -549,12 +496,7 @@ pub fn list_branches(forge_dir: &Path, repo: &str) -> BrowseResult<Vec<Branch>> 
     Ok(branches)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Tree / blob
-// ---------------------------------------------------------------------------------------------
-
-/// List a directory. `rest` is `<ref>` or `<ref>/<path>`; refs containing `/` are resolved against
-/// the repo's branches and tags.
+/// List a directory. `rest` is `<ref>` or `<ref>/<path>`; refs containing `/` are resolved against the repo's branches and tags.
 pub fn tree(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Tree> {
     let repo = Repo::open(forge_dir, repo)?;
     let (git_ref, path) = split_ref_path(&repo, rest)?;
@@ -677,10 +619,6 @@ pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Commits
-// ---------------------------------------------------------------------------------------------
-
 const LOG_FORMAT: &str = "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s%x00%b%x1e";
 
 fn parse_log(raw: &str) -> Vec<CommitSummary> {
@@ -739,7 +677,6 @@ fn status_name(code: &str) -> &'static str {
     }
 }
 
-/// Parse `--name-status -z` and `--numstat -z` output for the same diff into per-file stats.
 fn parse_file_stats(name_status: &[u8], numstat: &[u8]) -> Vec<FileStat> {
     let ns = String::from_utf8_lossy(name_status);
     let mut toks = ns.split('\0').filter(|t| !t.is_empty());
@@ -752,7 +689,6 @@ fn parse_file_stats(name_status: &[u8], numstat: &[u8]) -> Vec<FileStat> {
             (first, None)
         };
         if path.is_empty() {
-            // The last record of a capped listing, cut before its path.
             break;
         }
         files.push(FileStat {
@@ -776,7 +712,6 @@ fn parse_file_stats(name_status: &[u8], numstat: &[u8]) -> Vec<FileStat> {
         let del = f.next().unwrap_or_default();
         let inline_path = f.next().unwrap_or_default();
         let path = if inline_path.is_empty() {
-            // rename/copy: `add\tdel\t\0old\0new`
             toks.nth(1).unwrap_or_default()
         } else {
             inline_path
@@ -804,7 +739,6 @@ fn diff_stats(files: &[FileStat]) -> DiffStats {
     }
 }
 
-/// Output caps for [`diff_parts`]: the patch, and each of the two file-stat passes.
 #[derive(Clone, Copy)]
 struct DiffCaps {
     patch: usize,
@@ -816,9 +750,6 @@ const DIFF_CAPS: DiffCaps = DiffCaps {
     stats: MAX_DIFF_STAT_BYTES,
 };
 
-/// `(files, diff, truncated)` for `git diff <revs>`. Every pass streams through
-/// [`Repo::bytes_capped`], so a huge diff costs at most the caps in memory; `truncated` is set when
-/// the patch or the file list was cut (the stats then cover only the files listed).
 fn diff_parts(repo: &Repo, revs: &[&str], caps: DiffCaps) -> BrowseResult<(Vec<FileStat>, String, bool)> {
     let run = |mode: &[&str], max: usize, boundary: u8| -> BrowseResult<(Vec<u8>, bool)> {
         let mut args: Vec<&str> = vec!["diff", "-M", "--no-color", "--no-ext-diff", "--no-textconv"];
@@ -850,7 +781,6 @@ pub fn commit(forge_dir: &Path, repo: &str, sha: &str) -> BrowseResult<CommitDet
     let base = if let Some(p) = summary.parents.first() {
         p.as_str()
     } else {
-        // stdin is null under `output()`, so this hashes the empty tree in the repo's object format.
         empty_tree = repo.text(&["hash-object", "-t", "tree", "--stdin"])?.trim().to_string();
         empty_tree.as_str()
     };
@@ -864,8 +794,7 @@ pub fn commit(forge_dir: &Path, repo: &str, sha: &str) -> BrowseResult<CommitDet
     })
 }
 
-/// Compare two refs. `spec` is `base...head` (changes since the merge base, like a PR) or
-/// `base..head` (straight tree diff). Commits listed are those on `head` not on `base`.
+/// Compare two refs. `spec` is `base...head` (changes since the merge base, like a PR) or `base..head` (straight tree diff). Commits listed are those on `head` not on `base`.
 pub fn compare(forge_dir: &Path, repo: &str, spec: &str, limit: usize) -> BrowseResult<Compare> {
     let repo = Repo::open(forge_dir, repo)?;
     let spec = spec.trim_matches('/');
@@ -948,8 +877,6 @@ mod tests {
         Ok(())
     }
 
-    /// Bare `demo.git` with `main` (README + src/lib.rs + bin.dat) and `feat/x` one commit ahead
-    /// (edits lib.rs, renames notes.txt, adds docs/new.md) while `main` gains one commit too.
     fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
         let base = temp_base(tag);
         let forge = base.join("forge");
@@ -1231,7 +1158,6 @@ mod tests {
         assert!(!files.is_empty() && files.len() < full_files.len());
         assert!(files.iter().all(|f| !f.path.is_empty()));
 
-        // Far more output than the cap: git is killed and only the cut head is kept.
         let mut args = vec!["log", "--patch", "--no-color", "--end-of-options"];
         args.extend_from_slice(&revs);
         let (head, cut) = repo.bytes_capped(&args, 10, b'\n')?;
@@ -1297,7 +1223,6 @@ mod tests {
         let feat_sha = repo.resolve_commit("feat/x")?;
         assert_ne!(main_sha, feat_sha);
 
-        // Branch `release` -> feat_sha, annotated tag `release` -> main_sha.
         git(&git_dir, &["update-ref", "refs/heads/release", &feat_sha])?;
         git(
             &git_dir,
@@ -1324,7 +1249,6 @@ mod tests {
             ("heads/release".into(), feat_sha.clone())
         );
 
-        // Disambiguated ref works in tree/blob routes and selects the branch commit, not the tag.
         let t = tree(&forge, "demo", "heads/release/src")?;
         assert_eq!(
             (t.git_ref.as_str(), t.commit.as_str(), t.path.as_str()),
@@ -1334,7 +1258,6 @@ mod tests {
         assert_eq!(b.commit, feat_sha);
         assert!(b.content.as_deref().is_some_and(|c| c.contains("fn c()")));
 
-        // `list_branches` still marks `release` as the default branch.
         let branches = list_branches(&forge, "demo")?;
         let rel = branches
             .iter()
@@ -1342,7 +1265,6 @@ mod tests {
             .ok_or_else(|| anyhow!("missing release branch"))?;
         assert!(rel.default);
 
-        // Point HEAD at the annotated tag `refs/tags/release`: peels to `main_sha` and advertises `tags/release`.
         git(&git_dir, &["symbolic-ref", "HEAD", "refs/tags/release"])?;
         let (tag_ref, tag_commit) = repo.resolve_ref_or_default(None)?;
         assert_eq!(tag_ref, "tags/release");
@@ -1367,9 +1289,6 @@ mod tests {
         let feat_sha = repo.resolve_commit("feat/x")?;
         assert_ne!(main_sha, feat_sha);
 
-        // `main` has directory `src/`. Create a remote ref `refs/remotes/main/src` and a custom
-        // ref `refs/main/src` pointing at the divergent commit `feat_sha`, plus a remote ref
-        // whose remote name matches a commit SHA prefix.
         let short_sha = main_sha.get(..7).ok_or_else(|| anyhow!("short sha"))?;
         git(&git_dir, &["update-ref", "refs/remotes/main/src", &feat_sha])?;
         git(&git_dir, &["update-ref", "refs/main/src", &feat_sha])?;
@@ -1378,7 +1297,6 @@ mod tests {
             &["update-ref", &format!("refs/remotes/{short_sha}/src"), &feat_sha],
         )?;
 
-        // Existing `<branch>/<dir>` URL still opens `src` on `main`, not the root of the remote ref.
         let t = tree(&forge, "demo", "main/src")?;
         assert_eq!(
             (t.git_ref.as_str(), t.commit.as_str(), t.path.as_str()),
@@ -1388,7 +1306,6 @@ mod tests {
         assert_eq!(b.commit, main_sha);
         assert!(b.content.as_deref().is_some_and(|c| !c.contains("fn c()")));
 
-        // `<sha>/<dir>` URL is also not hijacked by `refs/remotes/<sha>/<dir>`.
         let sha_tree = tree(&forge, "demo", &format!("{short_sha}/src"))?;
         assert_eq!(
             (
@@ -1399,7 +1316,6 @@ mod tests {
             (short_sha, main_sha.as_str(), "src")
         );
 
-        // Qualified remote and full custom refs remain explicitly browsable.
         for qualified in ["remotes/main/src", "refs/remotes/main/src", "refs/main/src"] {
             let rt = tree(&forge, "demo", qualified)?;
             assert_eq!(
@@ -1430,7 +1346,6 @@ mod tests {
         let feat_sha = repo.resolve_commit("feat/x")?;
         assert_ne!(main_sha, feat_sha);
 
-        // Name a branch after `main_sha` (an existing 40-char hex commit), pointing at `feat_sha`.
         let sha_branch = format!("refs/heads/{main_sha}");
         git(&git_dir, &["update-ref", &sha_branch, &feat_sha])?;
         git(&git_dir, &["symbolic-ref", "HEAD", &sha_branch])?;
@@ -1453,7 +1368,6 @@ mod tests {
         assert_eq!(b.commit, feat_sha);
         assert!(b.content.as_deref().is_some_and(|c| c.contains("fn c()")));
 
-        // A colliding `refs/heads/heads/<main_sha>` falls back to the full refname and still round-trips.
         git(
             &git_dir,
             &["update-ref", &format!("refs/heads/heads/{main_sha}"), &main_sha],
@@ -1466,7 +1380,6 @@ mod tests {
             (sha_branch, feat_sha.clone())
         );
 
-        // Non-existent 40-char hex branch and reserved `@` / `-dash` branch names also qualify and round-trip.
         let missing_hex = "deadbeef".repeat(5);
         for (branch, expected_ref) in [
             (missing_hex.as_str(), format!("heads/{missing_hex}")),
@@ -1498,8 +1411,6 @@ mod tests {
         let feat_sha = repo.resolve_commit("feat/x")?;
         assert_ne!(main_sha, feat_sha);
 
-        // Branches `heads` and `tags` at `main_sha` (which contains `src/lib.rs`), plus divergent
-        // branch `src` and tag `src` at `feat_sha`.
         for (refname, sha) in [
             ("refs/heads/heads", main_sha.as_str()),
             ("refs/heads/tags", main_sha.as_str()),
@@ -1509,8 +1420,6 @@ mod tests {
             git(&git_dir, &["update-ref", refname, sha])?;
         }
 
-        // `heads/src` and `tags/src` must open directory `src` on branches `heads` / `tags`,
-        // not the root of branch/tag `src`.
         for (url, expected_ref) in [("heads/src", "heads"), ("tags/src", "tags")] {
             let t = tree(&forge, "demo", url)?;
             assert_eq!(
@@ -1522,8 +1431,6 @@ mod tests {
             assert!(b.content.as_deref().is_some_and(|c| !c.contains("fn c()")));
         }
 
-        // Full refnames remain browsable via fallback, and ambiguous `refs/heads/src` (shadowed
-        // by branch `heads`) advertises `refs/heads/src` and round-trips cleanly.
         git(&git_dir, &["symbolic-ref", "HEAD", "refs/heads/src"])?;
         let (adv_ref, commit) = repo.resolve_ref_or_default(None)?;
         assert_eq!(adv_ref, "refs/heads/src");
@@ -1593,8 +1500,6 @@ mod tests {
             assert_default_ref_round_trips(&forge, &repo, full_ref, expected, &feat_sha)?;
         }
 
-        // If a local branch `remotes` exists, `remotes/origin/topic` is shadowed so the advertised
-        // default ref promotes to `refs/remotes/origin/topic` and still round-trips.
         git(&git_dir, &["update-ref", "refs/heads/remotes", &main_sha])?;
         assert_default_ref_round_trips(
             &forge,
@@ -1623,8 +1528,6 @@ mod tests {
         git(&git_dir, &["update-ref", &full_custom, &feat_sha])?;
         git(&git_dir, &["update-ref", &short_custom, &feat_sha])?;
 
-        // Both full and abbreviated `<sha>/src` URLs must browse `src` at `main_sha`, not the
-        // divergent custom ref's root tree.
         for sha_ref in [main_sha.as_str(), short_sha] {
             let t = tree(&forge, "demo", &format!("{sha_ref}/src"))?;
             assert_eq!(
@@ -1636,7 +1539,6 @@ mod tests {
             assert!(b.content.as_deref().is_some_and(|c| !c.contains("fn c()")));
         }
 
-        // Full custom refs remain explicitly browsable and round-trip when HEAD points at them.
         for full_ref in [full_custom.as_str(), short_custom.as_str()] {
             assert_default_ref_round_trips(&forge, &repo, full_ref, full_ref, &feat_sha)?;
         }
@@ -1654,9 +1556,6 @@ mod tests {
         let feat_sha = repo.resolve_commit("feat/x")?;
         assert_ne!(main_sha, feat_sha);
 
-        // Branches `main` (`feat_sha`), `heads` (`main_sha`), `refs` (`main_sha`), and tag `main`
-        // (`main_sha`) force the advertised default ref for `HEAD -> refs/heads/main` to the full
-        // refname `refs/heads/main`.
         for (refname, sha) in [
             ("refs/heads/main", feat_sha.as_str()),
             ("refs/tags/main", main_sha.as_str()),
@@ -1677,7 +1576,6 @@ mod tests {
             assert_default_ref_round_trips(&forge, &repo, full_ref, full_ref, &feat_sha)?;
         }
 
-        // Browsing paths on branch `refs` and `heads` still resolves to those branches.
         for (branch_url, expected_ref) in [("refs/src", "refs"), ("heads/src", "heads")] {
             let t = tree(&forge, "demo", branch_url)?;
             assert_eq!(
@@ -1750,10 +1648,6 @@ mod tests {
         let feat_sha = repo.resolve_commit("feat/x")?;
         assert_ne!(main_sha, feat_sha);
 
-        // Default branch `release` (`feat_sha`), matching tag `release` (`main_sha`), and
-        // descendant branch `heads/release/src` (`main_sha`): advertising `heads/release` would
-        // cause browsing `heads/release/src` to open branch `heads/release/src`'s root instead of
-        // `release`'s `src` directory. Must promote to `refs/heads/release` across loose & packed.
         for (refname, sha) in [
             ("refs/heads/release", feat_sha.as_str()),
             ("refs/tags/release", main_sha.as_str()),
@@ -1774,7 +1668,6 @@ mod tests {
             for full_ref in ["refs/heads/release", "refs/remotes/origin/topic", "refs/custom/topic"] {
                 assert_default_ref_round_trips(&forge, &repo, full_ref, full_ref, &feat_sha)?;
             }
-            // The colliding branch `heads/release/src` remains directly browsable at its own root.
             let colliding = tree(&forge, "demo", "heads/release/src")?;
             assert_eq!(
                 (
@@ -1784,8 +1677,6 @@ mod tests {
                 ),
                 ("heads/release/src", main_sha.as_str(), "")
             );
-            // Branch `refs/heads/refs/heads/release/src` is shadowed in canonical tier by
-            // `refs/heads/release`, so it advertises `heads/refs/heads/release/src` and round-trips.
             let nested = tree(&forge, "demo", "heads/refs/heads/release/src")?;
             assert_eq!(
                 (nested.git_ref.as_str(), nested.commit.as_str(), nested.path.as_str()),
@@ -1793,8 +1684,6 @@ mod tests {
             );
         }
 
-        // Primary-tier descendant collision: branch `release` without exact tag `refs/tags/release`,
-        // but with descendant tag `refs/tags/release/src`, must promote to `heads/release`.
         for refname in [
             "refs/tags/release",
             "refs/heads/heads/release/src",
@@ -1850,7 +1739,6 @@ mod tests {
             "{mode}"
         );
 
-        // When branch `heads` also exists, `refs/heads/refs` promotes all the way to canonical.
         git(git_dir, &["update-ref", "refs/heads/heads", main_sha])?;
         let repos = crate::git::list_bare_repos(forge)?;
         let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;

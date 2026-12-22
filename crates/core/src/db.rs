@@ -140,7 +140,6 @@ impl AnvilStore {
         Self::init(Connection::open_in_memory()?)
     }
 
-    /// SQLite's resolved filesystem path for the `main` database, or `None` for in-memory or temporary databases.
     pub(crate) fn resolved_db_path(&self) -> Result<Option<PathBuf>> {
         if let Some(path) = self.conn.path() {
             return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
@@ -166,11 +165,6 @@ impl AnvilStore {
         Ok(None)
     }
 
-    /// Process-local identity for a fileless (in-memory or temporary) SQLite database.
-    ///
-    /// Stored inside the database itself so connections that SQLite resolves to the same shared
-    /// in-memory store read the same ID (even across different URI spellings), while independent
-    /// shared or private in-memory databases each receive a distinct ID.
     pub(crate) fn memory_db_id(&self) -> Result<u64> {
         let _guard = MEMORY_DB_ID_INIT
             .lock()
@@ -255,7 +249,6 @@ impl AnvilStore {
         Ok(self.conn.query_row(sql, p, f).optional()?)
     }
 
-    /// Cached `stats::RepoStats` JSON for `(repo, sha)` computed by stats `version`, with its compute time.
     pub(crate) fn get_repo_stats(&self, repo: &str, sha: &str, version: u32) -> Result<Option<(String, i64)>> {
         self.query_opt(
             "SELECT data, computed_at FROM repo_stats WHERE repo = ?1 AND sha = ?2 AND version = ?3",
@@ -264,7 +257,6 @@ impl AnvilStore {
         )
     }
 
-    /// Store stats JSON for `(repo, sha)`, keeping only the `keep` most recently computed commits per repo.
     pub(crate) fn put_repo_stats(&self, repo: &str, sha: &str, version: u32, data: &str, keep: u32) -> Result<()> {
         self.conn.execute(
             "INSERT INTO repo_stats (repo, sha, version, data, computed_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -318,8 +310,6 @@ impl AnvilStore {
         Ok(u64::try_from(max_n + 1).unwrap_or(1))
     }
 
-    /// Return `(open_issues, open_prs)` for every repo that has at least one open issue or PR,
-    /// using a single grouped SQL query instead of N per-repo round-trips.
     pub(crate) fn all_repo_counts(&self) -> Result<HashMap<String, (u64, u64)>> {
         let rows = self.query_vec(
             "SELECT repo, SUM(open_issues), SUM(open_prs)
@@ -427,8 +417,7 @@ impl AnvilStore {
         )
     }
 
-    /// Add a general comment, or with `anchor` an inline comment on one diff line (`anchor` is validated by the
-    /// caller).
+    /// Add a general comment, or with `anchor` an inline comment on one diff line (`anchor` is validated by the caller).
     pub fn add_comment(
         &self,
         repo: &str,
@@ -524,10 +513,6 @@ impl AnvilStore {
         self.get_pr(repo, number)
     }
 
-    /// Replace an open PR's `title`, `body`, and/or `draft` status, leaving a `None` field as it was.
-    ///
-    /// The state check and the write are one conditional `UPDATE`, so a PR merged or closed
-    /// concurrently can't be edited. Errors if the PR does not exist or is not open.
     pub(crate) fn update_pr(
         &self,
         repo: &str,
@@ -552,7 +537,6 @@ impl AnvilStore {
         self.get_pr(repo, number)
     }
 
-    /// Compare-and-swap an open PR's `head_sha` from `old_sha` to `new_sha`.
     pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, old_sha: &str, new_sha: &str) -> Result<bool> {
         let changed = self.conn.execute(
             "UPDATE prs SET head_sha = ?1, updated_at = ?2
@@ -562,10 +546,6 @@ impl AnvilStore {
         Ok(changed > 0)
     }
 
-    /// Record the head actually fetched and merged, even if a concurrent PR read refreshed the branch tip.
-    ///
-    /// The state and draft checks and the write are one conditional `UPDATE`, so a PR that is not
-    /// open or is marked draft can never be recorded as merged.
     pub(crate) fn mark_pr_merged(
         &self,
         repo: &str,
@@ -727,7 +707,6 @@ impl AnvilStore {
         Ok(n > 0)
     }
 
-    /// Stored protection for `repo` and its owner token hash, or `None` when the repo runs on defaults.
     pub(crate) fn get_protection(&self, repo: &str) -> Result<Option<(BranchProtection, Option<String>)>> {
         let Some((branches, checks, owner_token_hash, reject, updated_at)) = self.query_opt(
             "SELECT protected_branches, require_checks, owner_token_hash, reject_co_authored_by, updated_at
@@ -757,7 +736,6 @@ impl AnvilStore {
         Ok(Some((protection, owner_token_hash)))
     }
 
-    /// Upsert `repo`'s protection settings and owner token hash.
     pub(crate) fn put_protection(
         &self,
         repo: &str,
@@ -810,13 +788,6 @@ fn lock_deadline(budget: Duration) -> Instant {
     Instant::now() + budget
 }
 
-/// Run a SQLite startup step, retrying transient lock-contention errors (`SQLITE_BUSY` / `SQLITE_LOCKED`) with
-/// bounded backoff until `deadline`.
-///
-/// SQLite bypasses `busy_timeout` on some lock-upgrade deadlocks (notably concurrent `PRAGMA journal_mode = WAL`
-/// transitions on a rollback-journal database) and snapshot conflicts, returning `SQLITE_BUSY` immediately. Bounded
-/// retrying absorbs that transient contention while surfacing genuine errors immediately and lock timeouts once
-/// `deadline` elapses.
 fn retry_while_busy<T>(
     conn: &mut Connection,
     deadline: Instant,
@@ -847,13 +818,10 @@ fn retry_while_busy<T>(
     }
 }
 
-/// Additive migration: older databases get `draft` on `prs` defaulting to ready (`0`).
 fn migrate_prs(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     migrate_columns(tx, "prs", &[("draft", "INTEGER NOT NULL DEFAULT 0")])
 }
 
-/// Add any missing `columns` to `table` inside the caller's `BEGIN IMMEDIATE` transaction so concurrent openers
-/// serialize and never race on duplicate-column errors.
 fn migrate_columns(tx: &rusqlite::Transaction<'_>, table: &str, columns: &[(&str, &str)]) -> rusqlite::Result<()> {
     let cols = {
         let mut stmt = tx.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
@@ -870,8 +838,6 @@ fn migrate_columns(tx: &rusqlite::Transaction<'_>, table: &str, columns: &[(&str
     Ok(())
 }
 
-/// A fresh bearer token `{prefix}<64 hex>`: 32 bytes from the OS CSPRNG (`/dev/urandom`), so it cannot be guessed
-/// or brute-forced from its stored (or hook-embedded) sha256.
 pub(crate) fn mint_token(prefix: &str) -> Result<String> {
     use std::io::Read;
     let mut bytes = [0_u8; 32];
@@ -881,7 +847,6 @@ pub(crate) fn mint_token(prefix: &str) -> Result<String> {
     Ok(format!("{prefix}{}", hex_encode(&bytes)))
 }
 
-/// Lowercase hex sha256 of `text`, as stored for agent keys and owner tokens.
 pub(crate) fn sha256_hex(text: &str) -> String {
     hex_encode(&Sha256::digest(text.as_bytes()))
 }
@@ -964,7 +929,6 @@ mod tests {
              VALUES ('legacy', 1, NULL, 'feat/1', 'staging', 'Old PR', '', 'abc123', 'open', '[]', NULL, 1000, 1000, NULL);",
         )?;
         let mut store = AnvilStore::init(conn)?;
-        // Running the migration again is idempotent.
         let tx = store
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1191,8 +1155,6 @@ mod tests {
         retry_while_busy(&mut conn, lock_deadline(BUSY_TIMEOUT), |c| {
             attempts += 1;
             if attempts == 1 {
-                // Force immediate SQLITE_BUSY on attempt 1, simulating a lock-upgrade deadlock where SQLite bypasses
-                // `busy_timeout`.
                 c.busy_timeout(Duration::ZERO)?;
             }
             let res = c.execute_batch("PRAGMA journal_mode = WAL;");

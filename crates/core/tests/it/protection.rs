@@ -1,5 +1,3 @@
-//! Branch protection: the generated `pre-receive` hook on local pushes, and required checks on `merge_pr`.
-
 use super::support::git;
 use anvil_core::AnvilService;
 use anyhow::{ensure, Result};
@@ -18,7 +16,6 @@ impl Drop for Fixture {
     }
 }
 
-/// A `demo` repo with `staging` seeded and a pushed `feat/1` branch checked out in `work`.
 fn fixture(tag: &str) -> Result<Fixture> {
     let base = std::env::temp_dir().join(format!("anvil-protect-{tag}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&base));
@@ -50,7 +47,6 @@ fn commit(work: &Path, content: &str) -> Result<String> {
     git(work, &["rev-parse", "HEAD"])
 }
 
-/// `git push` with `env` applied; the bypass vars are cleared first so the caller's shell cannot leak them in.
 fn push_env(work: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Output> {
     let mut cmd = Command::new("git");
     cmd.current_dir(work)
@@ -74,7 +70,6 @@ fn push(work: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Assert the push is rejected by the hook with a message containing `why`.
 fn assert_rejected(out: &Output, why: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "push should be rejected ({why})");
@@ -91,12 +86,10 @@ fn protected_branch_rejects_force_push_deletion_and_direct_push() -> Result<()> 
     let fx = fixture("push")?;
     let before = remote_sha(&fx, "staging")?;
 
-    // Direct fast-forward push to staging.
     git(&fx.work, &["checkout", "-q", "staging"])?;
     commit(&fx.work, "direct")?;
     assert_rejected(&push_env(&fx.work, &["origin", "staging"], &[])?, "direct push");
 
-    // Force-push (non-fast-forward), even with ANVIL_INTERNAL_MERGE set.
     git(&fx.work, &["reset", "-q", "--hard", "HEAD~1"])?;
     git(&fx.work, &["commit", "-q", "--amend", "-m", "rewritten"])?;
     let force = ["--force", "origin", "staging"];
@@ -106,9 +99,7 @@ fn protected_branch_rejects_force_push_deletion_and_direct_push() -> Result<()> 
         "force-push",
     );
 
-    // Deletion.
     assert_rejected(&push_env(&fx.work, &["origin", ":staging"], &[])?, "delete");
-    // A new protected branch in a repo that already has branches.
     assert_rejected(&push_env(&fx.work, &["origin", "HEAD:main"], &[])?, "create");
 
     assert_eq!(remote_sha(&fx, "staging")?, before);
@@ -142,7 +133,6 @@ fn internal_merge_flag_and_owner_token_allow_fast_forward_only() -> Result<()> {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(remote_sha(&fx, "staging")?, first);
 
-    // No owner token configured yet: any value is refused.
     commit(&fx.work, "hotfix")?;
     let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", "guess")])?;
     assert_rejected(&out, "direct push");
@@ -154,7 +144,6 @@ fn internal_merge_flag_and_owner_token_allow_fast_forward_only() -> Result<()> {
     let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &token)])?;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    // The push-option form, which also works over Smart HTTP.
     let promoted = commit(&fx.work, "promote")?;
     let opt = format!("anvil-owner-token={token}");
     push(&fx.work, &["-o", &opt, "origin", "staging"])?;
@@ -172,7 +161,6 @@ fn protection_settings_are_configurable_per_repo() -> Result<()> {
     let globs = ["main".to_string(), "release/*".to_string()];
     let updated = fx.svc.set_protection("demo", Some(&globs), None, None, "test")?;
     assert_eq!(updated.protected_branches, globs);
-    // staging is no longer protected; release/* is.
     git(&fx.work, &["checkout", "-q", "staging"])?;
     commit(&fx.work, "now allowed")?;
     push(&fx.work, &["origin", "staging"])?;
@@ -211,7 +199,6 @@ fn merge_pr_requires_passing_checks_on_live_head_sha() -> Result<()> {
     let err = fx.svc.merge_pr("demo", pr.number, false, "test");
     assert!(err.is_err_and(|e| e.to_string().contains("gatekeeper=fail")));
 
-    // A pass on the old head does not cover a newer push.
     fx.svc
         .set_check("demo", &pr.head_sha, "gatekeeper", "pass", "", "test")?;
     let live = commit(&fx.work, "two")?;
@@ -226,7 +213,6 @@ fn merge_pr_requires_passing_checks_on_live_head_sha() -> Result<()> {
     let staging = remote_sha(&fx, "staging")?;
     assert_eq!(merged.merge_sha.as_deref(), Some(staging.as_str()));
     git(&fx.work, &["fetch", "-q", "origin"])?;
-    // The feature branch is squashed: staging holds the live head's tree, not its commits.
     assert_eq!(git(&fx.work, &["diff", "origin/staging", &live])?, "");
     Ok(())
 }
@@ -269,14 +255,12 @@ fn reconcile_backfills_hooks_and_chains_existing_hooks() -> Result<()> {
         std::fs::read_to_string(forge.join("custom.git/hooks/pre-receive.chained"))?,
         foreign
     );
-    // Re-running is idempotent and keeps the chained hook.
     assert!(fx
         .svc
         .reconcile_protection()?
         .iter()
         .any(|r| r.repo == "custom" && r.installed));
 
-    // The kept hook still runs, with the pushed refs on stdin, after Anvil's own checks pass.
     let custom = forge.join("custom.git").to_string_lossy().into_owned();
     let out = push_env(&fx.work, &[&custom, "feat/1"], &[])?;
     assert_rejected(&out, "guard saw refs/heads/feat/1");
@@ -342,7 +326,6 @@ fn failed_hook_install_leaves_stored_settings_and_token_unchanged() -> Result<()
     let before = fx.svc.get_protection("demo")?;
     let managed = std::fs::read_to_string(hooks.join("pre-receive"))?;
 
-    // A foreign hook plus a taken chain slot makes every install fail.
     std::fs::write(hooks.join("pre-receive"), "#!/bin/sh\nexit 0\n")?;
     std::fs::write(hooks.join("pre-receive.chained"), "#!/bin/sh\nexit 0\n")?;
     assert!(fx
@@ -352,7 +335,6 @@ fn failed_hook_install_leaves_stored_settings_and_token_unchanged() -> Result<()
     assert!(fx.svc.rotate_owner_token("demo", "test").is_err());
     assert_eq!(fx.svc.get_protection("demo")?, before);
 
-    // Once the hook can be installed again, the original token still works.
     std::fs::write(hooks.join("pre-receive"), &managed)?;
     std::fs::remove_file(hooks.join("pre-receive.chained"))?;
     git(&fx.work, &["checkout", "-q", "staging"])?;
@@ -389,14 +371,12 @@ fn reject_co_authored_by_blocks_ai_trailers_on_push() -> Result<()> {
         );
     }
 
-    // Even an owner-token hotfix to a protected branch cannot bypass AI trailer hygiene.
     let token = fx.svc.rotate_owner_token("demo", "test")?;
     git(&fx.work, &["checkout", "-q", "staging"])?;
     commit(&fx.work, "hotfix\n\nCo-Authored-By: Claude <noreply@anthropic.com>")?;
     let out = push_env(&fx.work, &["origin", "staging"], &[("ANVIL_OWNER_TOKEN", &token)])?;
     assert_rejected(&out, "AI Co-Authored-By");
 
-    // Human co-authors and prose mentioning AI names still push cleanly.
     git(&fx.work, &["checkout", "-q", "feat/1"])?;
     git(&fx.work, &["reset", "-q", "--hard", &base_sha])?;
     let clean = commit(
@@ -411,7 +391,6 @@ fn reject_co_authored_by_blocks_ai_trailers_on_push() -> Result<()> {
 #[test]
 fn reject_co_authored_by_blocks_merge_pr_with_ai_trailers() -> Result<()> {
     let fx = fixture("ai-merge")?;
-    // Push an AI-trailer commit while the check is still off (default), then enable it.
     commit(&fx.work, "wip\n\nCo-Authored-By: Copilot <copilot@github.com>")?;
     push(&fx.work, &["origin", "feat/1"])?;
     let pr = fx
@@ -423,7 +402,6 @@ fn reject_co_authored_by_blocks_merge_pr_with_ai_trailers() -> Result<()> {
     assert!(err.is_err_and(|e| e.to_string().contains("AI Co-Authored-By")));
     assert_eq!(fx.svc.get_pr("demo", pr.number)?.state, "open");
 
-    // Turning the check back off lets squash merge succeed and strips the AI trailer.
     fx.svc.set_protection("demo", None, None, Some(false), "test")?;
     let merged = fx.svc.merge_pr("demo", pr.number, false, "test")?;
     assert_eq!(merged.state, "merged");

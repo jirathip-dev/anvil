@@ -2,7 +2,6 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-/// Standard RFC 2104 HMAC-SHA256 hex digest using sha2 with zero extra dependencies.
 #[must_use]
 pub(crate) fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
     const BLOCK: usize = 64;
@@ -33,7 +32,6 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Fire-and-forget signed JSON webhook delivery in a detached thread.
 pub(crate) fn deliver_async(url: String, secret: &str, event: String, body: String) {
     let sig = (!secret.is_empty()).then(|| format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), body.as_bytes())));
     std::thread::spawn(move || {

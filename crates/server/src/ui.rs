@@ -1,6 +1,3 @@
-//! Static SPA serving for `anvil serve --ui-dir`: real files are served as-is, any other non-API
-//! route falls back to `index.html` so client-side routes survive direct loads and reloads.
-
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -11,7 +8,6 @@ use std::sync::Arc;
 
 const CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
 
-/// Attach the UI as the router's fallback. Routes already on the router (API, git, MCP) win.
 pub(crate) fn attach(router: Router, ui_dir: PathBuf) -> Router {
     let root = Arc::new(ui_dir);
     router.fallback(move |req: Request<Body>| {
@@ -20,7 +16,6 @@ pub(crate) fn attach(router: Router, ui_dir: PathBuf) -> Router {
     })
 }
 
-/// `true` for paths owned by the backend, which must never fall back to `index.html`.
 fn is_backend_path(path: &str) -> bool {
     ["/api", "/git", "/mcp"]
         .iter()
@@ -44,7 +39,6 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Map a URL path to a file under `root`, refusing anything that could escape it.
 fn asset_path(root: &Path, url_path: &str) -> Option<PathBuf> {
     let decoded = percent_decode(url_path)?;
     let mut path = root.to_path_buf();
@@ -85,7 +79,6 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// Read `candidate` if it is a regular file whose real location is inside `root`.
 fn read_inside(root: &Path, candidate: &Path) -> Option<Vec<u8>> {
     let real_root = root.canonicalize().ok()?;
     let real = candidate.canonicalize().ok()?;
@@ -95,7 +88,6 @@ fn read_inside(root: &Path, candidate: &Path) -> Option<Vec<u8>> {
     std::fs::read(real).ok()
 }
 
-/// Strong quoted `ETag` derived from byte length and 128-bit FNV-1a content hash.
 fn content_etag(bytes: &[u8]) -> String {
     const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
@@ -107,15 +99,12 @@ fn content_etag(bytes: &[u8]) -> String {
     format!("\"{:x}-{hash:032x}\"", bytes.len())
 }
 
-/// Extract the opaque-tag content inside quotes, stripping optional RFC 9110 `W/` weak indicator.
 fn etag_opaque_value(tag: &str) -> Option<&str> {
     let trimmed = tag.trim_matches([' ', '\t']);
     let rest = trimmed.strip_prefix("W/").unwrap_or(trimmed);
     rest.strip_prefix('"')?.strip_suffix('"')
 }
 
-/// Match one `If-None-Match` field value (`"*"` or `#entity-tag`) against `target_opaque`
-/// using RFC 9110 §13.1.2 weak comparison without splitting inside quoted opaque-tags.
 fn header_if_none_match_matches(raw: &str, target_opaque: &str) -> bool {
     let trimmed = raw.trim_matches([' ', '\t']);
     if trimmed == "*" {
@@ -160,7 +149,6 @@ fn header_if_none_match_matches(raw: &str, target_opaque: &str) -> bool {
     false
 }
 
-/// Whether any `If-None-Match` request header matches `etag` under RFC 9110 §13.1.2 weak comparison.
 fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let Some(target_opaque) = etag_opaque_value(etag) else {
         return false;
@@ -286,26 +274,22 @@ mod tests {
         }
         assert!(if_none_match_matches(&headers, &etag));
 
-        // Weak tag matches strong tag per RFC 9110 §13.1.2
         headers.clear();
         if let Ok(v) = HeaderValue::from_str(&format!("W/{etag}")) {
             headers.insert(header::IF_NONE_MATCH, v);
         }
         assert!(if_none_match_matches(&headers, &etag));
 
-        // Comma-separated list match
         headers.clear();
         if let Ok(v) = HeaderValue::from_str(&format!("\"stale\", W/{etag}, \"other\"")) {
             headers.insert(header::IF_NONE_MATCH, v);
         }
         assert!(if_none_match_matches(&headers, &etag));
 
-        // Wildcard match
         headers.clear();
         headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
         assert!(if_none_match_matches(&headers, &etag));
 
-        // Mismatch
         headers.clear();
         headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"nope\""));
         assert!(!if_none_match_matches(&headers, &etag));
@@ -316,7 +300,6 @@ mod tests {
         let etag = content_etag(b"console.log(1)");
         let raw_opaque = etag.trim_matches('"');
 
-        // Commas and `*` inside quoted opaque-tags must never be split or treated as wildcard.
         for non_matching in [
             "\"a,*,b\"".to_string(),
             "\"*\"".to_string(),
@@ -337,7 +320,6 @@ mod tests {
             );
         }
 
-        // Quoted commas before a real matching tag still parse and match.
         for matching in [
             format!("\"a,*,b\", {etag}"),
             format!(", \"a,b\", , W/{etag}, "),
@@ -350,7 +332,6 @@ mod tests {
             assert!(if_none_match_matches(&headers, &etag), "expected match for {matching}");
         }
 
-        // Multiple If-None-Match headers: invalid/non-matching first header does not block second.
         let mut headers = HeaderMap::new();
         headers.append(header::IF_NONE_MATCH, HeaderValue::from_static("\"a,*,b\""));
         if let Ok(v) = HeaderValue::from_str(&etag) {

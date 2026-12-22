@@ -1,5 +1,3 @@
-//! Helpers shared by the integration tests.
-
 use anyhow::{ensure, Result};
 use std::path::Path;
 use std::process::Command;

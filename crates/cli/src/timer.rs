@@ -1,6 +1,3 @@
-//! `anvil timer install` / `status`: the `dev.anvil.serve` launchd (macOS) or systemd (Linux) job, via
-//! `farrier-service`.
-
 use anyhow::{bail, Context, Result};
 use farrier_service::{Env, Files, Job, Launchd, Log, ProcessType, Restart, Schedule, Service, Status};
 use std::ffi::OsString;
@@ -9,7 +6,6 @@ use std::path::{Path, PathBuf};
 pub(crate) const SERVE: &str = "dev.anvil.serve";
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:7781";
 
-/// What `anvil serve` runs with: the global `--forge-dir` / `--db` given to `timer install` carry over to the job.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ServeArgs {
     pub bind: String,
@@ -18,8 +14,6 @@ pub(crate) struct ServeArgs {
 }
 
 impl ServeArgs {
-    /// `forge_dir` and `db` made absolute against this process's cwd: the job runs from `/`, where a relative path
-    /// would name another directory.
     pub(crate) fn absolute(bind: String, forge_dir: Option<PathBuf>, db: Option<PathBuf>) -> Result<Self> {
         let abs = |p: Option<PathBuf>| {
             p.map(|p| std::path::absolute(&p).with_context(|| format!("resolving {}", p.display())))
@@ -32,7 +26,6 @@ impl ServeArgs {
         })
     }
 
-    /// The `anvil … timer install` that writes the job from these args; `force` overwrites a job that differs.
     fn install_command(&self, force: bool) -> String {
         let mut cmd = "anvil".to_owned();
         for (flag, path) in [("--forge-dir", &self.forge_dir), ("--db", &self.db)] {
@@ -49,7 +42,6 @@ impl ServeArgs {
     }
 }
 
-/// `word` as one POSIX shell word: unchanged when it has only safe characters, else single-quoted.
 fn shell_word(word: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "/._-:@%+=,".contains(c);
     if !word.is_empty() && word.chars().all(safe) {
@@ -58,7 +50,6 @@ fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The `dev.anvil.serve` job running `exe serve` on `args`, logging to `~/.local/state/anvil/serve.log`.
 pub(crate) fn serve_job(exe: &Path, args: &ServeArgs, home: &Path) -> Result<Job> {
     for path in [&args.forge_dir, &args.db].into_iter().flatten() {
         if !path.is_absolute() {
@@ -87,7 +78,6 @@ pub(crate) fn serve_job(exe: &Path, args: &ServeArgs, home: &Path) -> Result<Job
     Ok(job)
 }
 
-/// The serve job of this host, for this binary.
 pub(crate) fn host_service(args: &ServeArgs) -> Result<Service> {
     let env = Env::host().context("this host's job manager")?;
     let exe = std::env::current_exe().context("this binary's path")?;
@@ -95,7 +85,6 @@ pub(crate) fn host_service(args: &ServeArgs) -> Result<Service> {
     Ok(Service::new(serve_job(&exe, args, &env.home)?, &env))
 }
 
-/// Writes and loads the job; a job file with other contents is replaced only with `force`.
 pub(crate) fn install(service: &Service, force: bool) -> Result<String> {
     if !force && service.status()?.files == Files::Differs {
         bail!(
@@ -107,7 +96,6 @@ pub(crate) fn install(service: &Service, force: bool) -> Result<String> {
     Ok(format!("{}: {done}", service.label()))
 }
 
-/// Restarts the job when it is loaded; a job that is not installed or not loaded is left alone.
 pub(crate) fn restart_if_loaded(service: &Service) -> Result<String> {
     let label = service.label();
     let status = service.status()?;
@@ -131,7 +119,6 @@ pub(crate) fn files_word(files: Files) -> &'static str {
     }
 }
 
-/// `status` as JSON, with the job's files and the commands a person runs to fix it.
 pub(crate) fn status_json(service: &Service, status: &Status) -> serde_json::Value {
     let files: Vec<String> = service.files().iter().map(|(p, _)| p.display().to_string()).collect();
     let cmds = service.commands();
@@ -148,8 +135,6 @@ pub(crate) fn status_json(service: &Service, status: &Status) -> serde_json::Val
     })
 }
 
-/// `status` as lines for a person. `args` are the flags `service` was built from: the job is compared against them, so
-/// a job installed with other flags shows as differing, and the fix names those flags rather than silently defaults.
 pub(crate) fn status_lines(service: &Service, status: &Status, args: &ServeArgs) -> Vec<String> {
     let label = service.label();
     let mut lines: Vec<String> = service
@@ -193,7 +178,6 @@ mod tests {
         Ok(dir)
     }
 
-    /// A launchd host over `home` whose `launchctl` reports the job loaded (pid 42) once bootstrapped.
     fn env(home: &Path, calls: &Calls) -> Env {
         let seen = Arc::clone(calls);
         let loaded = Arc::new(Mutex::new(false));

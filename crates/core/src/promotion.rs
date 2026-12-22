@@ -1,4 +1,3 @@
-//! Only the forge host writes these files. Neither PR content nor a check API call grants approval.
 use crate::model::PullRequest;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;

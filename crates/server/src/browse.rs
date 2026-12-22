@@ -1,6 +1,3 @@
-//! Read-only git browsing endpoints under `/api/v1/repos/{repo}/…`, backed by `anvil_core::browse`, plus the
-//! per-commit cached code stats endpoint (`/stats/{ref}`).
-
 use crate::api::{ApiError, AppState};
 use anvil_core::browse::{self, BrowseError, DEFAULT_LOG_LIMIT};
 use anvil_core::search;
@@ -38,7 +35,6 @@ impl From<BrowseError> for ApiError {
     }
 }
 
-/// Run a blocking git browse call off the async runtime and serialise its result.
 async fn run<T, F>(st: &AppState, f: F) -> Result<Json<Value>, ApiError>
 where
     T: Serialize,
@@ -105,7 +101,6 @@ struct SearchQuery {
     limit: Option<usize>,
 }
 
-/// `?q=&ref=&limit=`: filenames and content of one repo at `ref` (default branch when absent).
 async fn search_repo(
     State(st): State<AppState>,
     Path(repo): Path<String>,
@@ -117,12 +112,10 @@ async fn search_repo(
     .await
 }
 
-/// `?q=&limit=`: filenames and content across every hosted repo at its default branch.
 async fn search_all(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Result<Json<Value>, ApiError> {
     run(&st, move |fd| search::search_all(&fd, &q.q, q.limit)).await
 }
 
-/// Code stats for `git_ref`, or the repo's default branch when `None`; cached per commit in the service.
 async fn repo_stats(st: &AppState, repo: String, git_ref: Option<String>) -> Result<Json<Value>, ApiError> {
     let service = Arc::clone(&st.service);
     let out = tokio::task::spawn_blocking(move || service.repo_stats(&repo, git_ref.as_deref()))

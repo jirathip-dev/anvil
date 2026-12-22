@@ -36,7 +36,6 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
         .env("GIT_PROJECT_ROOT", &st.service.forge_dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("REMOTE_USER", "anvil")
-        // Protection bypasses must never leak from the daemon's own env into a client push.
         .env_remove(anvil_core::protect::INTERNAL_MERGE_ENV)
         .env_remove(anvil_core::protect::OWNER_TOKEN_ENV)
         .env("REQUEST_METHOD", &method)
@@ -106,7 +105,6 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
     if method == "POST" && rest.ends_with("git-receive-pack") && status.is_success() {
         if let Some(repo) = pushed_repo(&rest) {
             let service = std::sync::Arc::clone(&st.service);
-            // Best-effort: reads also resolve the live tip, so a failed sweep self-heals on next read.
             drop(tokio::task::spawn_blocking(move || service.sync_pr_heads(&repo, "git-push")).await);
         }
         st.notify();
@@ -118,7 +116,6 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Repo name from a Smart HTTP path such as `drover.git/git-receive-pack`.
 fn pushed_repo(rest: &str) -> Option<String> {
     let (repo_dir, _) = rest.trim_start_matches('/').split_once('/')?;
     repo_dir.strip_suffix(".git").map(str::to_string)

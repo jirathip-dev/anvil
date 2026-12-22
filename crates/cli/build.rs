@@ -1,8 +1,3 @@
-//! Embeds the build's target triple and, for release builds, the commit sha into the `anvil` binary.
-//!
-//! `anvil self-update` picks the `anvil-<target>` release asset by `ANVIL_TARGET` and compares the running build's
-//! `ANVIL_BUILD_SHA` with a release tag; the release workflow sets `ANVIL_BUILD_SHA` to the commit it builds.
-
 #![allow(clippy::print_stdout, reason = "cargo reads build-script directives from stdout")]
 
 fn main() {

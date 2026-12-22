@@ -1,10 +1,3 @@
-//! Code stats for one commit of a bare repo: language breakdown, prod/test/docs/config LOC (inline Rust
-//! `#[cfg(test)]` items count as test), largest files, 14-day churn hotspots and committed Gatekeeper baselines.
-//!
-//! Everything here is a pure function of the commit, so callers cache it per `(repo, sha)` (see
-//! [`crate::AnvilService::repo_stats`]). The hotspot window ends at the commit's own committer time, not "now", so
-//! a cached result never goes stale.
-
 mod classify;
 
 use crate::browse::{is_binary, BrowseError, BrowseResult, Repo};
@@ -17,14 +10,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::Stdio;
 
-/// Bumped whenever the computed shape or rules change, so older cached rows are recomputed.
 pub(crate) const STATS_VERSION: u32 = 1;
-/// Files larger than this are assumed generated and skipped (counted in `skipped_files`).
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
-/// Length of the `largest_files` and `hotspots_14d` lists.
 const TOP_N: usize = 10;
 const HOTSPOT_WINDOW_SECS: i64 = 14 * 24 * 60 * 60;
-/// Commits touching more files than this are sweeps (renames, formatting) and ignored for hotspots.
 const MAX_HOTSPOT_COMMIT_FILES: usize = 40;
 const RATCHET_ROOT: &str = "ci/";
 const BASELINE_DIR: &str = ".gatekeeper/baseline/";
@@ -115,8 +104,7 @@ pub struct RepoStats {
 /// Overall state and counts of the check runs recorded on the stats commit (read live, never cached).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChecksSummary {
-    /// `fail` if any run failed, else `pending` if any is unfinished, else `pass` (skipped runs don't block it);
-    /// `none` without runs.
+    /// `fail` if any run failed, else `pending` if any is unfinished, else `pass` (skipped runs don't block it); `none` without runs.
     pub state: String,
     pub total: u64,
     pub passed: u64,
@@ -173,13 +161,11 @@ pub struct StatsReport {
     pub checks: ChecksSummary,
 }
 
-/// Resolve `git_ref` (the repo's default branch when `None` or empty) to `(ref, commit sha)`.
 pub(crate) fn resolve(forge_dir: &Path, repo: &str, git_ref: Option<&str>) -> BrowseResult<(String, String)> {
     let repo = Repo::open(forge_dir, repo)?;
     repo.resolve_ref_or_default(git_ref.map(|r| r.trim_matches('/')))
 }
 
-/// Compute stats for the full commit id `commit` of `repo`.
 pub(crate) fn compute(forge_dir: &Path, repo: &str, commit: &str) -> BrowseResult<RepoStats> {
     let repo = Repo::open(forge_dir, repo)?;
     let commit_time = repo
@@ -210,7 +196,6 @@ fn len_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// `part / whole` as a percentage rounded to one decimal; `0.0` when `whole` is zero.
 fn pct(part: u64, whole: u64) -> f64 {
     if whole == 0 {
         return 0.0;
@@ -220,17 +205,12 @@ fn pct(part: u64, whole: u64) -> f64 {
     f64::from(u32::try_from(rounded).unwrap_or(u32::MAX)) / 10.0
 }
 
-// ---------------------------------------------------------------------------------------------
-// Tree and blobs
-// ---------------------------------------------------------------------------------------------
-
 struct TreeFile {
     path: String,
     sha: String,
     size: u64,
 }
 
-/// Every regular file (no symlinks or submodules) in `commit`.
 fn list_tree(repo: &Repo, commit: &str) -> BrowseResult<Vec<TreeFile>> {
     let raw = repo.bytes(&["ls-tree", "-r", "-l", "-z", "--full-tree", "--end-of-options", commit])?;
     let mut out = Vec::new();
@@ -253,7 +233,6 @@ fn list_tree(repo: &Repo, commit: &str) -> BrowseResult<Vec<TreeFile>> {
     Ok(out)
 }
 
-/// Stream the blobs `shas` through one `git cat-file --batch`, calling `each(index, content)` in order.
 fn read_blobs(repo: &Repo, shas: Vec<String>, each: &mut impl FnMut(usize, &[u8])) -> BrowseResult<()> {
     let io_err = |e: std::io::Error| BrowseError::Git(format!("git cat-file --batch: {e}"));
     let mut child = repo
@@ -265,7 +244,6 @@ fn read_blobs(repo: &Repo, shas: Vec<String>, each: &mut impl FnMut(usize, &[u8]
         .map_err(io_err)?;
     let count = shas.len();
     let stdin = child.stdin.take();
-    // Feed requests on a thread so a full stdout pipe can't deadlock us against git.
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         let Some(mut w) = stdin else { return Ok(()) };
         for sha in &shas {
@@ -279,7 +257,6 @@ fn read_blobs(repo: &Repo, shas: Vec<String>, each: &mut impl FnMut(usize, &[u8]
         .ok_or_else(|| BrowseError::Git("git cat-file --batch: no stdout".into()))
         .and_then(|stdout| read_batch(BufReader::new(stdout), count, each).map_err(io_err));
     if read.is_err() {
-        // Unblocks the writer if git is still waiting on us.
         drop(child.kill());
     }
     let written = writer.join();
@@ -314,7 +291,6 @@ fn read_batch(mut out: impl BufRead, count: usize, each: &mut impl FnMut(usize, 
     Ok(())
 }
 
-/// One counted file.
 struct Measured {
     path: String,
     language: &'static str,
@@ -330,7 +306,6 @@ impl Measured {
     }
 }
 
-/// Read and classify every candidate file; returns the counted files and the number skipped.
 fn measure_files(repo: &Repo, tree: &[TreeFile]) -> BrowseResult<(Vec<Measured>, u64)> {
     let mut skipped = 0u64;
     let mut wanted = Vec::new();
@@ -381,10 +356,6 @@ fn measure(path: &str, bytes: &[u8]) -> Option<Measured> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Aggregates
-// ---------------------------------------------------------------------------------------------
-
 fn loc_summary(files: &[Measured]) -> LocSummary {
     let mut s = LocSummary::default();
     for f in files {
@@ -432,7 +403,6 @@ fn languages(files: &[Measured]) -> Vec<LanguageStat> {
     out
 }
 
-/// The `TOP_N` largest source (prod or test) files by LOC.
 fn largest(files: &[Measured]) -> Vec<FileLoc> {
     let mut src: Vec<&Measured> = files
         .iter()
@@ -451,7 +421,6 @@ fn largest(files: &[Measured]) -> Vec<FileLoc> {
         .collect()
 }
 
-/// Most-touched counted files in the 14 days up to `commit_time`, skipping sweeps and merge commits.
 fn hotspots(repo: &Repo, commit: &str, commit_time: i64, present: &HashSet<&str>) -> BrowseResult<Vec<Hotspot>> {
     let since = format!("--max-age={}", commit_time.saturating_sub(HOTSPOT_WINDOW_SECS));
     let raw = repo.text(&[
@@ -498,16 +467,11 @@ fn hotspots(repo: &Repo, commit: &str, commit_time: i64, present: &HashSet<&str>
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Gatekeeper baselines
-// ---------------------------------------------------------------------------------------------
-
 fn read_text(repo: &Repo, commit: &str, path: &str) -> BrowseResult<String> {
     let spec = format!("{commit}:{path}");
     Ok(String::from_utf8_lossy(&repo.bytes(&["cat-file", "blob", &spec])?).into_owned())
 }
 
-/// The newest `.toml` of every `ci/**/<name>.d/` ratchet directory, plus every `.gatekeeper/baseline/*.txt`.
 fn gatekeeper(repo: &Repo, commit: &str, tree: &[TreeFile]) -> BrowseResult<GatekeeperBaselines> {
     let mut newest: BTreeMap<&str, &str> = BTreeMap::new();
     let mut baselines = Vec::new();
@@ -554,8 +518,6 @@ fn gatekeeper(repo: &Repo, commit: &str, tree: &[TreeFile]) -> BrowseResult<Gate
     Ok(GatekeeperBaselines { ratchets, baselines })
 }
 
-/// Ordering key for a ratchet file `<YYYY-MM-DD>-<n>.toml`: the date, then `n` as a number, so `…-10` sorts after
-/// `…-9`. Names without a numeric suffix fall back to text order of the stem; the full path breaks ties.
 fn ratchet_key(path: &str) -> (&str, Option<u64>, &str) {
     let file = path.rsplit('/').next().unwrap_or(path);
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
@@ -568,11 +530,7 @@ fn ratchet_key(path: &str) -> (&str, Option<u64>, &str) {
     }
 }
 
-/// Display names for ratchet directories (paths under `ci/` ending in `.d`): the directory name without `.d`, or,
-/// when several directories share that name (`ci/a/ratio.d`, `ci/b/ratio.d`), the path below `ci/` without `.d` so
-/// every name stays unique.
 fn ratchet_names<'a>(dirs: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
-    // `.d` is matched case-insensitively upstream, so drop the two bytes rather than a literal suffix.
     let strip = |p: &'a str| {
         let p = p.strip_prefix(RATCHET_ROOT).unwrap_or(p);
         p.len().checked_sub(2).and_then(|n| p.get(..n)).unwrap_or(p)
@@ -597,7 +555,6 @@ fn ratchet_names<'a>(dirs: impl Iterator<Item = &'a str> + Clone) -> Vec<String>
     .collect()
 }
 
-/// Top-level `key = value` pairs of a flat TOML file: numbers, booleans and strings; anything else verbatim.
 fn parse_kv(text: &str) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for line in text.lines().map(str::trim) {
