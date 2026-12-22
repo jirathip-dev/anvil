@@ -1,28 +1,15 @@
-//! Code and file search over bare repos: filenames via `git ls-tree`, file content via `git grep`.
-//!
-//! The query is always a literal, case-insensitive string handed to git after `-e`, so it can't be read as an option
-//! or a regex; refs go through [`browse`](crate::browse) validation and resolve to a full commit id first. git's
-//! output is streamed and git is killed as soon as the result limit is reached, so a search for a common word in a
-//! large repo costs no more than the rows it returns.
-
 use crate::browse::{BrowseError, BrowseResult, Repo};
 use crate::git::list_bare_repos;
 use serde::Serialize;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{ChildStdout, Stdio};
+use std::process::ChildStdout;
 
-/// Rows per list (`files`, `matches`) when no limit is given, and the largest limit accepted.
 pub(crate) const DEFAULT_SEARCH_LIMIT: usize = 100;
 pub(crate) const MAX_SEARCH_LIMIT: usize = 1000;
-/// Longest query accepted, in bytes.
 pub(crate) const MAX_QUERY_BYTES: usize = 256;
-/// Longest matched line returned; longer lines (minified code) are cut at a char boundary.
 const MAX_LINE_BYTES: usize = 500;
-/// Longest path read from git; longer paths are cut.
 const MAX_PATH_BYTES: usize = 4096;
-/// Largest git stderr kept for an error message.
-const MAX_STDERR_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FileHit {
@@ -74,7 +61,6 @@ pub struct RepoFailure {
     pub error: String,
 }
 
-/// Validate a search query: 1..=[`MAX_QUERY_BYTES`] bytes, not blank, no control characters.
 pub(crate) fn validate_query(q: &str) -> BrowseResult<()> {
     if q.trim().is_empty() {
         return Err(BrowseError::Invalid("search query is empty".into()));
@@ -120,9 +106,6 @@ pub fn search_repo(
 }
 
 /// Search every hosted bare repo at its default branch, in repo-name order, until both lists hold `limit` rows.
-///
-/// Once a list is full, later repos are still probed for one more hit of that kind so `truncated` is only set when
-/// more results really exist. A repo that fails is recorded in `repos_failed` and skipped, never failing the search.
 pub fn search_all(forge_dir: &Path, query: &str, limit: Option<usize>) -> BrowseResult<GlobalSearch> {
     validate_query(query)?;
     let limit = clamp_limit(limit);
@@ -144,7 +127,6 @@ pub fn search_all(forge_dir: &Path, query: &str, limit: Option<usize>) -> Browse
             .and_then(|r| r.resolve_full_ref_commit(&bare.default_ref).map(|c| (r, c)));
         let (repo, commit) = match opened {
             Ok(found) => found,
-            // Empty repos have no default branch commit yet: nothing to search.
             Err(BrowseError::NotFound(_)) => continue,
             Err(e) => {
                 out.repos_failed.push(RepoFailure {
@@ -154,7 +136,6 @@ pub fn search_all(forge_dir: &Path, query: &str, limit: Option<usize>) -> Browse
                 continue;
             }
         };
-        // A list with no room left is searched with limit 0: it returns no rows, only whether another hit exists.
         let files = (!files_more)
             .then(|| search_files(&repo, &commit, query, limit.saturating_sub(out.files.len())))
             .transpose();
@@ -185,8 +166,6 @@ pub fn search_all(forge_dir: &Path, query: &str, limit: Option<usize>) -> Browse
     Ok(out)
 }
 
-/// Paths at `commit` containing `query` (case-insensitive), at most `limit`; `true` when more exist. With `limit`
-/// 0 it returns no rows and only reports whether any hit exists.
 fn search_files(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseResult<(Vec<FileHit>, bool)> {
     let needle = query.to_lowercase();
     let args = ["ls-tree", "-r", "-z", "--name-only", "--end-of-options", commit];
@@ -211,10 +190,7 @@ fn search_files(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseR
     Ok((files, full))
 }
 
-/// Lines of text files at `commit` containing `query` literally (case-insensitive), at most `limit`; `true` when
-/// more exist. With `limit` 0 it returns no rows and only reports whether any hit exists.
 fn search_lines(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseResult<(Vec<LineMatch>, bool)> {
-    // `<commit>:<path>\0<line>\0<text>\n` per match with `-z`; `-I` skips binary files.
     let args = [
         "grep",
         "-z",
@@ -237,7 +213,6 @@ fn search_lines(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseR
         };
         let line = read_field(out, b'\0', 32)?.unwrap_or_default();
         let text = read_field(out, b'\n', MAX_LINE_BYTES)?.unwrap_or_default();
-        // git always prints a 1-based line number; a record without one is malformed and skipped, not shown as 0.
         let Some(line) = parse_line_number(&line) else {
             return Ok(Step::Next);
         };
@@ -256,7 +231,6 @@ fn search_lines(repo: &Repo, commit: &str, query: &str, limit: usize) -> BrowseR
     Ok((matches, full))
 }
 
-/// A 1-based line number from `git grep -n`, or `None` when the field isn't one.
 fn parse_line_number(raw: &[u8]) -> Option<u64> {
     std::str::from_utf8(raw)
         .ok()?
@@ -267,38 +241,18 @@ fn parse_line_number(raw: &[u8]) -> Option<u64> {
 }
 
 enum Step {
-    /// Keep reading records.
     Next,
-    /// git's output is exhausted.
     Done,
-    /// The limit is reached and another hit exists: stop and kill git.
     Full,
 }
 
-/// Run git and feed its stdout to `next` record by record until it reports `Done` or `Full`. Returns `true` when
-/// stopped by `Full`. Exit status 1 is "no match" for `git grep` and is not an error.
 fn stream(
     repo: &Repo,
     args: &[&str],
     mut next: impl FnMut(&mut BufReader<ChildStdout>) -> std::io::Result<Step>,
 ) -> BrowseResult<bool> {
     let spawn_err = |e: std::io::Error| BrowseError::Git(format!("spawning git: {e}"));
-    let mut child = repo
-        .command(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(spawn_err)?;
-    // Drain stderr on its own thread so git can't block on a full stderr pipe while we read stdout.
-    let stderr = child.stderr.take();
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(err) = stderr {
-            drop(err.take(MAX_STDERR_BYTES).read_to_end(&mut buf));
-        }
-        buf
-    });
+    let (mut child, stderr_reader) = repo.stream_child(args)?;
     let mut full = false;
     let mut read_res = Ok(());
     if let Some(stdout) = child.stdout.take() {
@@ -319,7 +273,6 @@ fn stream(
         }
     }
     if full || read_res.is_err() {
-        // Ignore the result: git may already have exited on its own.
         drop(child.kill());
     }
     let status = child.wait().map_err(spawn_err)?;
@@ -331,7 +284,6 @@ fn stream(
     Ok(full)
 }
 
-/// Read up to (and consume) the next `delim`, keeping at most `max` bytes. `None` at end of input.
 fn read_field(reader: &mut impl BufRead, delim: u8, max: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
     let mut any = false;
@@ -349,7 +301,6 @@ fn read_field(reader: &mut impl BufRead, delim: u8, max: usize) -> std::io::Resu
         out.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
         reader.consume(used);
         if done {
-            // Never leave a cut multi-byte char at the end of a truncated field.
             if let Err(e) = std::str::from_utf8(&out) {
                 if e.error_len().is_none() {
                     out.truncate(e.valid_up_to());
@@ -376,7 +327,6 @@ mod tests {
         Ok(())
     }
 
-    /// Forge with `alpha` (main + `feat`), `beta` (main) and an empty `empty` repo.
     fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!("anvil-search-{tag}-{}-{n}", std::process::id()));
@@ -548,19 +498,16 @@ mod tests {
     #[test]
     fn global_truncated_is_set_only_when_a_later_repo_has_more() -> Result<()> {
         let (base, forge) = fixture("global-truncated")?;
-        // alpha fills `matches` exactly at 3; beta's NEEDLE line is a fourth hit that must flag truncation.
         let full = search_all(&forge, "needle", Some(3))?;
         assert_eq!(full.matches.len(), 3);
         assert!(full.matches.iter().all(|m| m.repo == "alpha"));
         assert_eq!(full.files.len(), 1, "beta is still searched for files");
         assert!(full.truncated, "beta has a fourth content hit");
 
-        // Every hit fits: nothing is left over, so not truncated.
         let exact = search_all(&forge, "needle", Some(4))?;
         assert_eq!((exact.matches.len(), exact.files.len()), (4, 1));
         assert!(!exact.truncated);
 
-        // Both lists full after alpha but no later repo has more hits: not truncated.
         let widget = search_all(&forge, "widget", Some(1))?;
         assert_eq!((widget.files.len(), widget.matches.len()), (1, 1));
         assert!(!widget.truncated);
@@ -571,7 +518,6 @@ mod tests {
     #[test]
     fn global_search_skips_and_reports_a_failing_repo() -> Result<()> {
         let (base, forge) = fixture("global-failing")?;
-        // `corrupt` has a valid default-branch commit whose root tree object is gone, so git fails on it.
         let corrupt = forge.join("corrupt.git");
         git(&forge, &["init", "-q", "--bare", "-b", "main", "corrupt.git"])?;
         git(
@@ -639,13 +585,11 @@ mod tests {
         git(&work, &["config", "user.name", "t"])?;
         git(&work, &["config", "user.email", "t@local"])?;
 
-        // Commit A: tagged as `refs/tags/release`.
         std::fs::write(work.join("tag_only.txt"), "divergent_marker from tag\n")?;
         git(&work, &["add", "."])?;
         git(&work, &["commit", "-q", "-m", "tag commit"])?;
         git(&work, &["tag", "release"])?;
 
-        // Commit B: divergent commit on `refs/heads/release` replacing the tag commit's file.
         std::fs::remove_file(work.join("tag_only.txt"))?;
         std::fs::write(work.join("branch_only.txt"), "divergent_marker from branch\n")?;
         git(&work, &["add", "-A"])?;
@@ -662,7 +606,6 @@ mod tests {
         drop(std::fs::remove_dir_all(&root));
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
 
-        // Confirm Git resolves the ambiguous short name `release` to the tag, not the branch.
         let tag_sha = rev_parse(&bare, "refs/tags/release")?;
         let bare_sha = rev_parse(&bare, "release")?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
@@ -686,8 +629,6 @@ mod tests {
             .collect();
         assert_eq!(files, vec![("tagged", "branch_only.txt")]);
 
-        // Single-repo search with no explicit ref returns Git's unambiguous `heads/release`, and
-        // explicitly passing that advertised default resolves to the exact same branch commit.
         let single = search_repo(&forge, "tagged", "divergent_marker", None, None)?;
         assert_eq!(single.git_ref, "heads/release");
         assert_eq!(single.commit, branch_sha);
@@ -762,7 +703,6 @@ mod tests {
         let round_trip = search_repo(&forge, "tagged", "divergent_marker", Some(&single.git_ref), None)?;
         assert_eq!(round_trip.commit, tag_sha);
 
-        // Adding a colliding branch `refs/heads/custom/release` forces the full refname.
         git(&bare, &["update-ref", "refs/heads/custom/release", &branch_sha])?;
         let disambig = search_repo(&forge, "tagged", "divergent_marker", None, None)?;
         assert_eq!(disambig.git_ref, "refs/custom/release");
@@ -782,9 +722,6 @@ mod tests {
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
 
-        // Point HEAD at an unborn ref `refs/heads/missing` while an unrelated branch
-        // `refs/heads/refs/heads/missing` exists. Git rejects `HEAD`, and `rev-parse
-        // refs/heads/missing` would fall back to `refs/heads/refs/heads/missing`.
         git(&bare, &["update-ref", "refs/heads/refs/heads/missing", &branch_sha])?;
         git(&bare, &["symbolic-ref", "HEAD", "refs/heads/missing"])?;
         assert!(rev_parse(&bare, "HEAD").is_err(), "git must reject unborn HEAD");
@@ -818,7 +755,6 @@ mod tests {
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
         assert_ne!(tag_sha, branch_sha);
 
-        // Name a branch after the 40-char hex SHA `tag_sha`, pointing at `branch_sha`.
         let sha_ref = format!("refs/heads/{tag_sha}");
         git(&bare, &["update-ref", &sha_ref, &branch_sha])?;
         git(&bare, &["symbolic-ref", "HEAD", &sha_ref])?;

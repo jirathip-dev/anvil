@@ -47,12 +47,7 @@ pub struct BareRepo {
     pub branches: Vec<String>,
 }
 
-/// Matches Git's `SYMREF_MAXDEPTH` (`refs.c`): at most 5 ref lookups (4 symbolic-ref hops).
 const MAX_SYMREF_DEPTH: usize = 5;
-/// Maximum bytes read from a single loose ref file. Real loose refs are either a 40/64-byte hex
-/// OID followed by whitespace or `ref: <refname>\n` (bounded by `PATH_MAX`), so capping reads
-/// prevents `RefRule::Full` probes (e.g. a branch named `logs/HEAD`) from loading large unrelated
-/// files in the git dir into memory.
 const MAX_LOOSE_REF_BYTES: usize = 8192;
 const LOOSE_REF_HEAD_LEN: usize = 128;
 const LOOSE_REF_HEAD_READ: u64 = 128;
@@ -107,7 +102,6 @@ fn trim_git_space_end(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Matches Git's `check_refname_component` (`refs.c`) for a single `/`-delimited ref path segment.
 fn is_valid_git_ref_component(component: &[u8]) -> bool {
     if component.is_empty() || component.starts_with(b".") || component.ends_with(b".lock") {
         return false;
@@ -129,23 +123,14 @@ fn has_valid_git_ref_chars_and_components(bytes: &[u8]) -> bool {
     !bytes.is_empty() && !bytes.ends_with(b".") && bytes.split(|&b| b == b'/').all(is_valid_git_ref_component)
 }
 
-/// Matches Git's `check_refname_format(refname, flags)` (`refs.c`).
-///
-/// When `allow_onelevel` is `false`, requires at least one `/` (matching `flags = 0`, used for
-/// full refnames and symlink symref targets). When `allow_onelevel` is `true`, also accepts
-/// single-level refs such as `HEAD` or `ORIG_HEAD` (matching `REFNAME_ALLOW_ONELEVEL`).
 pub(crate) fn is_valid_git_refname(refname: &[u8], allow_onelevel: bool) -> bool {
     refname != b"@" && (allow_onelevel || refname.contains(&b'/')) && has_valid_git_ref_chars_and_components(refname)
 }
 
-/// Whether `branch` is a valid branch name under `refs/heads/<branch>` according to Git's
-/// `check_refname_format("refs/heads/<branch>", 0)`.
 fn is_valid_branch_name(branch: &[u8]) -> bool {
     has_valid_git_ref_chars_and_components(branch)
 }
 
-/// Matches Git's `files_read_raw_ref` symlink check (`starts_with(target, "refs/")` and
-/// `check_refname_format(target, 0) == 0`).
 fn is_valid_symlink_ref_target(target: &[u8]) -> bool {
     target.starts_with(b"refs/") && is_valid_git_refname(target, false)
 }
@@ -193,7 +178,6 @@ fn classify_loose_ref_err(path: &Path, err: std::io::Error) -> LooseRef {
     match err.kind() {
         std::io::ErrorKind::NotADirectory => LooseRef::Missing,
         std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(path) {
-            // A dangling symlink reports NotFound on read() even though the ref path exists on disk.
             Ok(_) => LooseRef::Invalid,
             Err(meta_err)
                 if matches!(
@@ -206,8 +190,6 @@ fn classify_loose_ref_err(path: &Path, err: std::io::Error) -> LooseRef {
             Err(meta_err) => LooseRef::Unreadable(meta_err),
         },
         std::io::ErrorKind::IsADirectory | std::io::ErrorKind::PermissionDenied => {
-            // A directory at a ref path (e.g. an empty `refs/heads/release/` namespace dir)
-            // is not a loose ref file and must fall back to `packed-refs`, matching Git.
             match std::fs::symlink_metadata(path) {
                 Ok(meta) if meta.file_type().is_dir() => LooseRef::Missing,
                 Ok(meta) if meta.file_type().is_symlink() && err.kind() == std::io::ErrorKind::IsADirectory => {
@@ -228,10 +210,6 @@ fn classify_loose_ref_err(path: &Path, err: std::io::Error) -> LooseRef {
     }
 }
 
-/// Inspect `path` via `lstat` before opening it so directories fall back to `packed-refs`,
-/// non-regular files (FIFOs, sockets, devices) are rejected without blocking, and Git symlink
-/// symbolic refs (`core.preferSymlinkRefs=true`) are interpreted relative to the repository's
-/// git dir instead of being followed by the OS.
 fn inspect_loose_ref_path(path: &Path) -> Option<LooseRef> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -280,7 +258,6 @@ fn inspect_loose_ref_path(path: &Path) -> Option<LooseRef> {
                 return Some(LooseRef::Missing);
             }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                // Symlink was replaced by a regular file between lstat and readlink.
                 return None;
             }
             Err(e) => return Some(LooseRef::Unreadable(e)),
@@ -316,8 +293,6 @@ fn read_loose_ref_file(path: &Path, object_format: ObjectFormat) -> LooseRef {
         let Some(rest) = bytes.strip_prefix(b"ref:") else {
             return LooseRef::Invalid;
         };
-        // Git trims only ASCII whitespace (`' '`, `\t`, `\n`, `\r`) around symref targets,
-        // preserving valid UTF-8 (e.g. `\u{00A0}`) and arbitrary non-UTF-8 byte refnames.
         let target = trim_git_space(rest);
         if target.is_empty() {
             LooseRef::Invalid
@@ -325,8 +300,6 @@ fn read_loose_ref_file(path: &Path, object_format: ObjectFormat) -> LooseRef {
             LooseRef::Symref(target.to_vec())
         }
     } else {
-        // Match Git's `parse_loose_ref_contents`: a valid OID prefix followed by EOF or ASCII
-        // whitespace, without reading beyond the initial 128-byte head chunk.
         let hex_len = object_format.hex_len();
         if let Some(head) = bytes.get(..hex_len) {
             if object_format.is_valid_oid_bytes(head) && bytes.get(hex_len).is_none_or(|&b| is_git_space_byte(b)) {
@@ -353,10 +326,6 @@ enum ConfigSection {
     Extensions,
 }
 
-/// Parse a Git integer config value (`git_config_int` / `git_parse_signed` in `config.c`):
-/// optional leading whitespace, optional `+`/`-` sign, base-0 radix (`0x`/`0X` hex, leading `0`
-/// octal, otherwise decimal), and optional `k`/`m`/`g` (case-insensitive) binary unit suffix,
-/// fitting in `i32`.
 fn parse_git_config_int(raw: &str) -> Result<i32> {
     let s = raw.trim_start();
     if s.is_empty() {
@@ -451,9 +420,8 @@ impl<'a> ConfigCursor<'a> {
         }
     }
 
-    /// Consume `[section]` or `[section "subsection"]` (stopping at unquoted `]` or `\n`).
     fn parse_section_header(&mut self) -> ConfigSection {
-        let _ = self.bump(); // consume '['
+        let _ = self.bump();
         let start = self.pos;
         let mut name_end = start;
         let mut in_quotes = false;
@@ -514,8 +482,6 @@ impl<'a> ConfigCursor<'a> {
         EscapeOutcome::Continue
     }
 
-    /// Consume a Git config value after `=`, handling double-quoted segments, escape sequences,
-    /// `\<LF>` / `\<CRLF>` line continuations, unquoted whitespace trimming, and `#`/`;` comments.
     fn parse_value(&mut self) -> Option<String> {
         let mut out = Vec::new();
         let mut in_quotes = false;
@@ -530,8 +496,6 @@ impl<'a> ConfigCursor<'a> {
                     break;
                 }
                 b'\\' => {
-                    // Git flushes pending unquoted whitespace before handling `\` when the value
-                    // is already non-empty (so `sha256   \<LF>   ` preserves the spaces before `\`).
                     if !out.is_empty() {
                         trim_floor = out.len();
                     }
@@ -639,10 +603,7 @@ fn record_bare_config_key(section: ConfigSection, key: &[u8], cfg: &mut RepoConf
     }
 }
 
-/// Inspect `bare_dir/config` for `[core] repositoryformatversion` and `[extensions]`
-/// `objectformat` / `refstorage` (last value wins, matching Git).
 fn parse_repo_config_bytes(bytes: &[u8]) -> RepoConfig {
-    // Git's config parser skips a single leading UTF-8 BOM before parsing sections.
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let mut cursor = ConfigCursor::new(bytes);
     let mut section = ConfigSection::Other;
@@ -685,7 +646,6 @@ impl RepoConfig {
             bail!("unsupported core.repositoryformatversion `{version}`");
         }
         if version < 0 {
-            // Git ignores `[extensions]` when core.repositoryformatversion < 0 and defaults to sha1.
             return Ok(ObjectFormat::Sha1);
         }
         match self.object_format.as_deref() {
@@ -704,8 +664,6 @@ impl RepoConfig {
     }
 }
 
-/// Whether `bare_dir` uses a non-`files` Git ref backend (such as `reftable`), where refs are not
-/// stored as loose files under `refs/heads/` plus `packed-refs`.
 fn uses_non_files_ref_storage_with_config(bare_dir: &Path, cfg: &RepoConfig) -> bool {
     bare_dir.join("reftable").is_dir()
         || bare_dir.join("refs/heads").is_file()
@@ -761,24 +719,15 @@ fn ref_shortening_candidates(full_ref: &str) -> [(RefRule, Option<&str>); 3] {
     ]
 }
 
-/// Whether `s` looks like a full or abbreviated commit OID (`4..=64` ASCII hex digits), matching
-/// Git's `MINIMUM_ABBREV` (4) through SHA-256 length (64).
 pub(crate) fn is_sha_like(s: &str) -> bool {
     (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Whether the first `/`-delimited segment of `s` looks like a commit OID.
 pub(crate) fn starts_with_sha_segment(s: &str) -> bool {
     let first = s.split('/').next().unwrap_or_default();
     is_sha_like(first)
 }
 
-/// Proper `/`-delimited prefixes of `short` whose existence in a higher browse-router tier would
-/// shadow `short`:
-/// - For `RefRule::Refs` (fallback tier): any proper prefix in `primary` (`refs/heads/*`,
-///   `refs/tags/*`) or `canonical` (`refs/*`).
-/// - For `RefRule::Heads` / `RefRule::Tags` (primary tier): any proper prefix in `canonical`
-///   (`refs/*`), which only applies when `short` starts with `refs/`.
 fn higher_tier_prefix_shadow_refs(matched_rule: RefRule, short: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (idx, b) in short.bytes().enumerate() {
@@ -797,12 +746,6 @@ fn higher_tier_prefix_shadow_refs(matched_rule: RefRule, short: &str) -> Vec<Str
     out
 }
 
-/// Ref namespace prefixes (ending with `/`) where any descendant ref would live in the same or
-/// higher browse-router tier as `short` and hijack `<short>/<path>` browse URLs via
-/// longest-prefix matching:
-/// - `primary` descendants: `refs/heads/<short>/` and `refs/tags/<short>/`.
-/// - `canonical` descendants: `<short>/` when `short` is `"refs"` or starts with `"refs/"`.
-/// - `fallback` descendants (when `short` is in `fallback`, i.e. `RefRule::Refs`): `refs/<short>/`.
 fn descendant_collision_prefixes(matched_rule: RefRule, short: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(4);
     out.push(format!("refs/heads/{short}/"));
@@ -819,9 +762,6 @@ fn descendant_collision_prefixes(matched_rule: RefRule, short: &str) -> Vec<Stri
     out
 }
 
-/// Collect all `refs/...` patterns for `git for-each-ref` that could collide with any shortened
-/// candidate of `full_ref` (exact `ref_rev_parse_rules` collisions, higher-tier prefix shadows,
-/// and same/higher-tier descendant collisions).
 fn ref_collision_patterns(full_ref: &str, object_format: ObjectFormat) -> Vec<String> {
     let mut out = BTreeSet::new();
     for (matched_rule, maybe_short) in ref_shortening_candidates(full_ref) {
@@ -862,11 +802,6 @@ fn ref_collision_patterns(full_ref: &str, object_format: ObjectFormat) -> Vec<St
     out.into_iter().collect()
 }
 
-/// Return `true` when `short` cannot safely round-trip unqualified through Git revision parsing
-/// (`rev-parse <short>^{commit}`) or browse URL routing (`<ref>/<path>`): Git parses full-length
-/// hex OIDs before `ref_rev_parse_rules`, treats `@` as `HEAD`, rejects or misinterprets leading
-/// `-` as an option, and `refs` collides with canonical `refs/...` browse routes whenever any
-/// ref exists under `refs/`.
 fn short_ref_needs_qualification(short: &str, object_format: ObjectFormat) -> bool {
     object_format.is_valid_oid(short) || short == "@" || short == "refs" || short.starts_with('-')
 }
@@ -883,9 +818,6 @@ fn has_string_with_prefix(set: &BTreeSet<String>, prefix: &str) -> bool {
         .is_some_and(|entry| entry.starts_with(prefix))
 }
 
-/// Shorten `full_ref` to the shortest router-accepted name that Git resolves unambiguously under
-/// `ref_rev_parse_rules` without colliding with full-length object IDs, reserved revision syntax,
-/// SHA-prefixed browse URLs, higher-tier browse-URL prefixes, or same/higher-tier descendants.
 fn shorten_ref_unambiguous(
     full_ref: &str,
     object_format: ObjectFormat,
@@ -938,8 +870,6 @@ fn dir_has_entries(dir: &Path) -> bool {
     }
 }
 
-/// Shortens multiple full refnames against a `files`-backend repo while parsing `packed-refs`
-/// at most once and skipping loose probes under empty/missing `refs/tags` and `refs/remotes`.
 struct FilesRefShortener<'a> {
     bare_dir: &'a Path,
     object_format: ObjectFormat,
@@ -1080,8 +1010,6 @@ impl<'a> FilesRefShortener<'a> {
     }
 }
 
-/// Shorten `full_ref` against `bare_dir` using the pure-Rust `files` backend when applicable and
-/// `git` subprocesses on non-`files` ref backends (e.g. `reftable`).
 pub(crate) fn shorten_ref_in_bare(bare_dir: &Path, full_ref: &str) -> String {
     let cfg = read_repo_config(bare_dir);
     let non_files = cfg.as_ref().map_or_else(
@@ -1107,8 +1035,6 @@ fn git_root_ref_exists(bare_s: &str, candidate: &str) -> bool {
         .is_ok()
 }
 
-/// Shorten an existing `refs/...` entry using `existing_refs` and Git's `%(refname:short)` as an
-/// exact oracle for root-ref (`RefRule::Full`) collisions, avoiding per-ref `git show-ref` spawns.
 fn shorten_ref_with_git_short(
     full_ref: &str,
     git_short: &str,
@@ -1120,14 +1046,8 @@ fn shorten_ref_with_git_short(
             if candidate.starts_with("refs/") {
                 existing_refs.contains(candidate)
             } else if candidate == git_short {
-                // Git's `%(refname:short)` checks rule 0 (exact root ref) before every shorter
-                // rule, so choosing `candidate` proves no root ref shares that name.
                 false
             } else {
-                // If Git already qualified `full_ref` past `candidate`, a strictly higher
-                // `ref_rev_parse_rules` entry matched (guaranteed collision under `ALL_REF_RULES`).
-                // Otherwise `candidate` is a multi-segment fallback (e.g. `heads/<x>`) that
-                // cannot collide with a single-level root ref.
                 git_short.len() > candidate.len()
             }
         }
@@ -1366,10 +1286,6 @@ fn branch_head_sha_via_git(bare_dir: &Path, repo: &str, branch: &str, object_for
     Ok(sha.to_ascii_lowercase())
 }
 
-/// Read the full symbolic `HEAD` refname from a `files`-backend bare repo without spawning `git`.
-///
-/// Mirrors `git symbolic-ref HEAD` (following chained symbolic refs with cycle and depth
-/// protection), returning `None` on detached, missing, cyclic, corrupt, or unreadable `HEAD`.
 fn read_default_ref_files(bare_dir: &Path, object_format: ObjectFormat) -> Option<String> {
     let LooseRef::Symref(mut current) = read_loose_ref_file(&bare_dir.join("HEAD"), object_format) else {
         return None;
@@ -1380,7 +1296,6 @@ fn read_default_ref_files(bare_dir: &Path, object_format: ObjectFormat) -> Optio
     let mut visited = BTreeSet::new();
     visited.insert(b"HEAD".to_vec());
 
-    // Reading `HEAD` already consumed 1 of Git's `SYMREF_MAXDEPTH` (5) lookups.
     for _ in 0..MAX_SYMREF_DEPTH.saturating_sub(1) {
         if !is_valid_git_refname(&current, true) || !visited.insert(current.clone()) {
             return None;
@@ -1398,9 +1313,6 @@ fn read_default_ref_files(bare_dir: &Path, object_format: ObjectFormat) -> Optio
     None
 }
 
-/// Parse a single `packed-refs` line as raw bytes into `(oid, refname_bytes)`.
-/// Skips blank lines, `#` comments, peeled `^` lines, and malformed rows without requiring
-/// the entire file to be valid UTF-8.
 fn parse_packed_ref_record(raw_line: &[u8], object_format: ObjectFormat) -> Option<(&str, &[u8])> {
     let line = raw_line.trim_ascii();
     if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
@@ -1419,8 +1331,6 @@ fn parse_packed_ref_record(raw_line: &[u8], object_format: ObjectFormat) -> Opti
     Some((oid, refname))
 }
 
-/// Insert `refs/heads/*` entries from `packed-refs` bytes into `heads` only when not already
-/// shadowed by a loose OID, loose symref, or suppressed (corrupt/unreadable) loose ref.
 fn merge_packed_refs_heads(
     content: &[u8],
     object_format: ObjectFormat,
@@ -1447,7 +1357,6 @@ fn merge_packed_refs_heads(
     }
 }
 
-/// Look up a single exact refname (e.g. `refs/heads/main` or non-UTF-8 bytes) in `packed-refs`.
 fn find_packed_ref(bare_dir: &Path, full_ref: &[u8], object_format: ObjectFormat) -> Result<Option<String>> {
     let content = match std::fs::read(bare_dir.join("packed-refs")) {
         Ok(bytes) => bytes,
@@ -1464,8 +1373,6 @@ fn find_packed_ref(bare_dir: &Path, full_ref: &[u8], object_format: ObjectFormat
     Ok(None)
 }
 
-/// Look up a set of exact full refnames (e.g. `refs/heads/main` or raw non-UTF-8 bytes) in
-/// `packed-refs` in a single pass.
 fn find_packed_refs(
     bare_dir: &Path,
     targets: &BTreeSet<&[u8]>,
@@ -1493,7 +1400,6 @@ fn find_packed_refs(
     Ok(found)
 }
 
-/// Recursively walk loose `refs/heads/**` files before reading `packed-refs`.
 fn walk_loose_heads(
     dir: &Path,
     prefix: &str,
@@ -1522,7 +1428,6 @@ fn walk_loose_heads(
         let Some(fname) = fname_os.to_str() else {
             continue;
         };
-        // Skip invalid ref path components (dot-prefixed, `.lock`, `..`, `@{`, forbidden bytes).
         if !is_valid_git_ref_component(fname.as_bytes()) {
             continue;
         }
@@ -1546,8 +1451,6 @@ fn walk_loose_heads(
                     symrefs.insert(rel, target);
                 }
                 LooseRef::Invalid | LooseRef::Unreadable(_) => {
-                    // A loose ref exists on disk but is corrupt or unreadable: suppress any stale
-                    // packed-refs entry so callers never fall back to an older SHA.
                     suppressed.insert(rel);
                 }
                 LooseRef::Missing => {}
@@ -1564,9 +1467,6 @@ enum LooseChainOutcome {
     Unreadable { full_ref: Vec<u8>, err: std::io::Error },
 }
 
-/// Follow loose ref files and loose symref chains starting at `start_ref` without reading
-/// `packed-refs`. Stops at the first OID, missing ref (which may live in `packed-refs`),
-/// invalid/cyclic/unsafe ref, or unreadable loose ref.
 fn follow_loose_ref_chain(
     bare_dir: &Path,
     start_ref: &[u8],
@@ -1594,9 +1494,6 @@ fn follow_loose_ref_chain(
     LooseChainOutcome::Invalid
 }
 
-/// Resolve a single full refname (e.g. `refs/heads/main`) in `bare_dir` with loose-overrides-packed
-/// precedence and symref chain resolution. Only genuinely missing loose refs fall back to
-/// `packed-refs`; unreadable loose refs return an error.
 fn resolve_ref_in_bare(
     bare_dir: &Path,
     full_ref: &[u8],
@@ -1613,9 +1510,6 @@ fn resolve_ref_in_bare(
     }
 }
 
-/// Resolve a symref target collected during a full `refs/heads` scan using the already-loaded
-/// `heads` / `symrefs` maps first, falling back to `bare_dir` for targets outside `refs/heads/`,
-/// non-UTF-8 targets, or case-insensitive filesystem aliases.
 fn resolve_scanned_symref(
     bare_dir: &Path,
     target: &[u8],
@@ -1656,9 +1550,6 @@ fn resolve_scanned_symref(
         .flatten()
 }
 
-/// Read all `refs/heads/*` branch tips in a `files`-backend `bare_dir` in pure Rust (zero `git`
-/// subprocesses), walking loose refs before reading `packed-refs` so concurrent `git pack-refs`
-/// (which atomically replaces `packed-refs` before unlinking loose refs) cannot expose stale SHAs.
 fn read_branch_heads_files(bare_dir: &Path, object_format: ObjectFormat) -> Result<BTreeMap<String, String>> {
     read_branch_heads_files_with(bare_dir, object_format, || {})
 }
@@ -1689,7 +1580,6 @@ fn read_branch_heads_files_with(
         let resolved: Vec<(String, String)> = symrefs
             .iter()
             .filter_map(|(branch, target)| {
-                // Reading `branch` itself already consumed 1 of Git's `SYMREF_MAXDEPTH` (5) lookups.
                 resolve_scanned_symref(bare_dir, target, object_format, &heads, &symrefs, &suppressed, 1)
                     .map(|oid| (branch.clone(), oid))
             })
@@ -1701,9 +1591,6 @@ fn read_branch_heads_files_with(
     Ok(heads)
 }
 
-/// Resolve a requested batch of branch names in a `files`-backend `bare_dir` using the exact same
-/// loose-then-packed resolution rules as [`branch_head_sha`], reading `packed-refs` at most once
-/// after all loose checks finish so concurrent `git pack-refs` cannot expose stale SHAs.
 fn resolve_branch_heads_files<'a>(
     bare_dir: &Path,
     branches: impl IntoIterator<Item = &'a str>,
@@ -1741,7 +1628,6 @@ fn resolve_branch_heads_files_with<'a>(
 
     if !pending_packed.is_empty() {
         let targets: BTreeSet<&[u8]> = pending_packed.iter().map(|(_, target)| target.as_slice()).collect();
-        // A packed-refs read failure only affects unresolved branches; preserve resolved loose heads.
         if let Ok(packed) = find_packed_refs(bare_dir, &targets, object_format) {
             for (branch, target) in pending_packed {
                 if let Some(oid) = packed.get(&target) {
@@ -1818,7 +1704,6 @@ pub fn init_bare_repo(forge_dir: &Path, name: &str, default_branch: &str) -> Res
         default_branch
     };
     let _ = run_git(&["init", "--bare", "-b", branch, &path.to_string_lossy()], None)?;
-    // Enable git-http-backend receive-pack for tailnet pushes
     drop(run_git(
         &[
             "--git-dir",
@@ -1832,8 +1717,6 @@ pub fn init_bare_repo(forge_dir: &Path, name: &str, default_branch: &str) -> Res
     Ok(path)
 }
 
-/// Resolve a requested batch of branch names in `repo` to their live commit SHAs (zero `git`
-/// subprocesses on `files` repos; single `git for-each-ref` on non-`files` backends).
 pub(crate) fn resolve_branch_heads<'a>(
     forge_dir: &Path,
     repo: &str,
@@ -1862,8 +1745,7 @@ pub(crate) fn resolve_branch_heads<'a>(
     Ok(resolve_branch_heads_files(&bare, branches, object_format))
 }
 
-/// Resolve `refs/heads/{branch}` to its commit SHA (pure Rust on `files` repos;
-/// `git show-ref --verify` fallback on non-`files` backends such as `reftable`).
+/// Resolve `refs/heads/{branch}` to its commit SHA (pure Rust on `files` repos; `git show-ref --verify` fallback on non-`files` backends such as `reftable`).
 pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;
     if !bare.is_dir() {
@@ -1882,8 +1764,7 @@ pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<Str
         .ok_or_else(|| anyhow!("branch `{branch}` not found in `{repo}`"))
 }
 
-/// The unified diff `base...head`, in a fixed format whatever the repo's or user's git config says: no colour, no
-/// external diff tool or textconv, and `a/` / `b/` path prefixes (which `diff_lines` relies on to anchor comments).
+/// The unified diff `base...head`, in a fixed format whatever the repo's or user's git config says: no colour, no external diff tool or textconv, and `a/` / `b/` path prefixes (which `diff_lines` relies on to anchor comments).
 pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<String> {
     let repo_dir = bare_path(forge_dir, repo)?;
     let range = format!("refs/heads/{base}...refs/heads/{head}");
@@ -1903,9 +1784,7 @@ pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<S
     )
 }
 
-/// Env var overriding the commit author/committer name used for merges.
 const COMMIT_NAME_ENV: &str = "ANVIL_COMMIT_NAME";
-/// Env var overriding the commit author/committer email used for merges.
 const COMMIT_EMAIL_ENV: &str = "ANVIL_COMMIT_EMAIL";
 const FALLBACK_NAME: &str = "anvil";
 const FALLBACK_EMAIL: &str = "anvil@local";
@@ -1918,8 +1797,7 @@ pub struct CommitIdentity {
 }
 
 impl CommitIdentity {
-    /// The host's identity: `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the global git `user.name` /
-    /// `user.email`, else `anvil <anvil@local>`. Each field resolves on its own.
+    /// The host's identity: `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the global git `user.name` / `user.email`, else `anvil <anvil@local>`. Each field resolves on its own.
     pub fn from_host() -> Self {
         Self::resolve(
             |key| std::env::var(key).ok(),
@@ -1927,7 +1805,6 @@ impl CommitIdentity {
         )
     }
 
-    /// [`Self::from_host`] with injected env and global-git-config lookups.
     fn resolve(env: impl Fn(&str) -> Option<String>, git_global: impl Fn(&str) -> Option<String>) -> Self {
         let pick = |env_key: &str, git_key: &str, fallback: &str| {
             [env(env_key), git_global(git_key)]
@@ -1943,7 +1820,6 @@ impl CommitIdentity {
         }
     }
 
-    /// Whether either field fell back to the built-in `anvil <anvil@local>` default.
     fn uses_fallback(&self) -> bool {
         self.name == FALLBACK_NAME || self.email == FALLBACK_EMAIL
     }
@@ -1961,7 +1837,6 @@ impl CommitIdentity {
         ))
     }
 
-    /// Author and committer env for a `git commit`/`git merge`; overrides any `GIT_AUTHOR_*` in anvil's own env.
     fn env(&self) -> [(&'static str, &str); 4] {
         [
             ("GIT_AUTHOR_NAME", self.name.as_str()),
@@ -1972,12 +1847,9 @@ impl CommitIdentity {
     }
 }
 
-/// How a PR's head lands on its base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MergeStrategy {
-    /// One squashed commit; used for feature branches.
     Squash,
-    /// A `--no-ff` merge commit that keeps the head's full ancestry; used to promote `staging`/`main`/`master`.
     NoFf,
 }
 
@@ -1991,7 +1863,6 @@ impl MergeStrategy {
     }
 }
 
-/// Words that mark a `Co-Authored-By:` trailer as an AI assistant's (matched case-insensitively).
 pub(crate) const AI_COAUTHOR_MARKERS: &[&str] = &[
     "claude",
     "codex",
@@ -2010,12 +1881,10 @@ pub(crate) fn is_ai_coauthor(line: &str) -> bool {
         .is_some_and(|who| AI_COAUTHOR_MARKERS.iter().any(|m| who.contains(m)))
 }
 
-/// Whether commit `message` carries any AI `Co-Authored-By:` trailer line.
 pub(crate) fn has_ai_coauthor(message: &str) -> bool {
     message.lines().any(is_ai_coauthor)
 }
 
-/// Short SHAs of commits in `base_branch..head_sha` whose commit message contains an AI `Co-Authored-By:` trailer.
 pub(crate) fn ai_coauthor_commits(
     forge_dir: &Path,
     repo: &str,
@@ -2045,13 +1914,11 @@ pub(crate) fn ai_coauthor_commits(
         .collect())
 }
 
-/// Drop AI `Co-Authored-By:` trailers from a commit message, then trim trailing blank lines.
 fn strip_ai_coauthors(message: &str) -> String {
     let kept: Vec<&str> = message.lines().filter(|l| !is_ai_coauthor(l)).collect();
     kept.join("\n").trim_end().to_string()
 }
 
-/// The squash commit message: `subject`, then each squashed commit's message as a `* ` bullet, AI trailers removed.
 fn squash_message(subject: &str, commit_messages: &[&str]) -> String {
     let mut msg = strip_ai_coauthors(subject);
     let bullets: Vec<String> = commit_messages
@@ -2080,13 +1947,6 @@ fn squash_message(subject: &str, commit_messages: &[&str]) -> String {
 }
 
 /// Merge `head_branch` into `base_branch` in an isolated temporary clone and push back to bare repo.
-///
-/// Feature heads are squashed into one commit titled `message` (see [`MergeStrategy::for_head`]); `staging`/`main`/
-/// `master` heads get a `--no-ff` merge commit so the base keeps the head's full ancestry. Commits are written as
-/// `identity`, and AI `Co-Authored-By:` trailers are stripped from the squash message.
-///
-/// Refuses when `head_branch` no longer points at `expected_head` (the SHA whose checks were verified). The push
-/// carries `ANVIL_INTERNAL_MERGE=1` so the protection hook accepts it on a protected base branch.
 pub fn merge_branch(
     forge_dir: &Path,
     repo: &str,
@@ -2156,11 +2016,6 @@ pub fn merge_branch(
     res
 }
 
-/// Fail unless clone `dir` has `branch` checked out and `branch` is a plain branch in `bare`.
-///
-/// `clone --branch` falls back to a same-named tag (detached HEAD) when the branch is gone, and pushing from there
-/// would report success without updating the branch. A symbolic `branch` (e.g. `staging` -> `main`) would make the
-/// push update its target, bypassing the checks made on the requested branch name.
 fn ensure_on_branch(bare: &Path, dir: &Path, branch: &str) -> Result<()> {
     let want = format!("refs/heads/{branch}");
     let head = run_git(&["symbolic-ref", "-q", "HEAD"], Some(dir)).unwrap_or_default();
@@ -2175,10 +2030,6 @@ fn ensure_on_branch(bare: &Path, dir: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch `refs/heads/<head_branch>` into clone `dir` and fail with [`HeadChanged`] unless it exists at `expected_head`.
-///
-/// A plain `fetch origin refs/heads/<b>` DWIMs to `refs/tags/refs/heads/<b>` when the branch is gone, so the fetch uses
-/// a prefix glob (globs match ref names literally) and the result is read back from the exact destination ref.
 fn fetch_checked(dir: &Path, head_branch: &str, expected_head: &str) -> Result<()> {
     let refspec = format!("+refs/heads/{head_branch}*:refs/anvil-fetch/{head_branch}*");
     let _ = run_git(&["fetch", "--no-tags", "origin", &refspec], Some(dir))?;
@@ -2248,7 +2099,6 @@ impl std::fmt::Display for MergeConflict {
 
 impl std::error::Error for MergeConflict {}
 
-/// In clone `dir`, squash `head` onto the checked-out base as one commit with the [`squash_message`].
 fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) -> Result<()> {
     let range = format!("HEAD..{head}");
     let log = run_git(&["log", "--reverse", "--format=%B%x00", &range], Some(dir))?;
@@ -2262,12 +2112,6 @@ fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) 
     Ok(())
 }
 
-/// Push commit `sha` from clone `dir` to `branch` with `ANVIL_INTERNAL_MERGE=1`, which the protection hook accepts.
-///
-/// The source is `<sha>^{commit}`, so no ref named `HEAD` or named like the SHA itself (e.g. `refs/tags/<sha>`) can
-/// redirect it. The lease on `base_sha` rejects the push when `branch` moved or was deleted after the clone instead of
-/// recreating it. A failed push becomes [`BaseMoved`] when the lease was stale or `bare`'s `branch` no longer holds
-/// `base_sha` (e.g. it moved while receive-pack ran); other failures (hook, permissions) keep their cause.
 fn push_internal(
     bare: &Path,
     dir: &Path,
@@ -2300,7 +2144,6 @@ struct LeakRule {
     regex: &'static str,
 }
 
-// Split literal prefixes so older fixed-string leak scanners do not flag this file.
 const LEAK_RULES: &[LeakRule] = &[
     LeakRule {
         label: "github-classic-token",
@@ -2417,8 +2260,6 @@ fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     }
     #[cfg(test)]
     {
-        // Isolate tests from host git config and OS GECOS fallback so tests that forget an explicit
-        // identity fail on macOS/dev machines instead of only on clean Linux CI runners.
         let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         cmd.env_remove("GIT_AUTHOR_NAME")
             .env_remove("GIT_AUTHOR_EMAIL")
@@ -2539,7 +2380,6 @@ mod tests {
             id("Host Name", "host@example.com")
         );
         assert_eq!(CommitIdentity::resolve(none, none), id("anvil", "anvil@local"));
-        // Fields resolve independently; a blank value does not count as set.
         let partial = |k: &str| (k == COMMIT_EMAIL_ENV).then(|| "e@x".to_string());
         let blank = |k: &str| (k == "user.name").then(|| "  ".to_string());
         assert_eq!(CommitIdentity::resolve(partial, blank), id("anvil", "e@x"));
@@ -2692,6 +2532,16 @@ mod tests {
                 work,
                 remote,
             })
+        }
+
+        fn two_commits(&self) -> Result<(String, String)> {
+            self.commit_file("a.txt", "one\n")?;
+            let old_sha = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
+            self.commit_file("a.txt", "two\n")?;
+            let new_sha = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
+            assert_ne!(old_sha, new_sha);
+
+            Ok((old_sha, new_sha))
         }
 
         fn commit_file(&self, rel: &str, content: &str) -> Result<()> {
@@ -3029,14 +2879,12 @@ mod tests {
         let _ = run_git(&["push", "-q", "origin", "drover/issue-62"], Some(&fx.work))?;
         let feat_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
 
-        // Pack all refs in the bare repo so loose files are removed and moved into packed-refs.
         let bare = fx.forge.join("demo.git");
         let _ = run_git(&["--git-dir", &bare.to_string_lossy(), "pack-refs", "--all"], None)?;
         assert!(bare.join("packed-refs").is_file());
         assert_eq!(branch_head_sha(&fx.forge, "demo", "main")?, first_main);
         assert_eq!(branch_head_sha(&fx.forge, "demo", "drover/issue-62")?, feat_sha);
 
-        // Push a new commit to `main`, creating a loose ref that overrides the packed entry.
         let _ = run_git(&["checkout", "-q", "main"], Some(&fx.work))?;
         fx.commit_file("a.txt", "two\n")?;
         let second_main = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
@@ -3060,15 +2908,10 @@ mod tests {
     #[test]
     fn pure_rust_ref_reader_matches_lock_suffix_case_sensitively() -> Result<()> {
         let fx = LeakFixture::new("lock-case")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let old_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let new_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        assert_ne!(old_sha, new_sha);
+        let (old_sha, new_sha) = fx.two_commits()?;
 
         let bare = fx.forge.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();
-        // Create valid uppercase `.LOCK` branch at old_sha, pack it, then move it to new_sha (loose override).
         let _ = run_git(
             &["--git-dir", &bare_s, "update-ref", "refs/heads/build.LOCK", &old_sha],
             None,
@@ -3082,7 +2925,6 @@ mod tests {
             &["--git-dir", &bare_s, "update-ref", "refs/heads/mixed.Lock", &old_sha],
             None,
         )?;
-        // Also place transient lowercase `.lock` files (distinct names for case-insensitive FS) that must be ignored.
         std::fs::write(bare.join("refs/heads/other.lock"), format!("{old_sha}\n"))?;
         std::fs::write(bare.join("refs/heads/build.LOCK.lock"), format!("{old_sha}\n"))?;
 
@@ -3115,7 +2957,6 @@ mod tests {
         )?;
         let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
 
-        // Append non-UTF-8 tag and branch rows directly to packed-refs (as Git permits arbitrary byte refnames).
         let packed_path = bare.join("packed-refs");
         let mut raw = std::fs::read(&packed_path)?;
         raw.extend_from_slice(main_sha.as_bytes());
@@ -3129,7 +2970,6 @@ mod tests {
         assert_eq!(heads.get("staging").map(String::as_str), Some(main_sha.as_str()));
         assert_eq!(heads.len(), 2);
 
-        // Single-ref packed lookup must also succeed despite non-UTF-8 lines in packed-refs.
         assert_eq!(branch_head_sha(&fx.forge, "demo", "main")?, main_sha);
         assert_eq!(branch_head_sha(&fx.forge, "demo", "staging")?, main_sha);
 
@@ -3149,7 +2989,6 @@ mod tests {
         let bare_s = bare.to_string_lossy().into_owned();
         let symref = |src: &str, dst: &str| run_git(&["--git-dir", &bare_s, "symbolic-ref", src, dst], None);
 
-        // Chained symbolic HEAD -> alias -> staging (unborn target).
         let _ = symref("refs/heads/alias", "refs/heads/staging")?;
         let _ = symref("HEAD", "refs/heads/alias")?;
         let git_head = run_git(&["--git-dir", &bare_s, "symbolic-ref", "--short", "HEAD"], None)?
@@ -3161,12 +3000,10 @@ mod tests {
         let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
         assert_eq!(demo.default_branch, "staging");
 
-        // Materialized + packed target should resolve identically.
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &sha], None)?;
         let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
         assert_eq!(read_default_branch(&bare), "staging");
 
-        // Multi-hop chain: HEAD -> hop1 -> hop2 -> staging.
         let _ = symref("refs/heads/hop2", "refs/heads/staging")?;
         let _ = symref("refs/heads/hop1", "refs/heads/hop2")?;
         let _ = symref("HEAD", "refs/heads/hop1")?;
@@ -3183,7 +3020,6 @@ mod tests {
         let fx = LeakFixture::new("head-symref-cycles")?;
         let bare = fx.forge.join("demo.git");
 
-        // Cycle protection: loop-a <-> loop-b, self-cycle HEAD -> HEAD, and back-to-HEAD cycle.
         std::fs::write(bare.join("refs/heads/loop-a"), "ref: refs/heads/loop-b\n")?;
         std::fs::write(bare.join("refs/heads/loop-b"), "ref: refs/heads/loop-a\n")?;
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/loop-a\n")?;
@@ -3196,7 +3032,6 @@ mod tests {
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/back-to-head\n")?;
         assert_eq!(read_default_branch(&bare), "main");
 
-        // Corrupt target and unsafe path traversal must also fall back to "main".
         std::fs::write(bare.join("refs/heads/corrupt"), "not-a-valid-ref\n")?;
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/corrupt\n")?;
         assert_eq!(read_default_branch(&bare), "main");
@@ -3229,11 +3064,7 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let fx = LeakFixture::new("unreadable-loose")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let old_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let new_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        assert_ne!(old_sha, new_sha);
+        let (old_sha, new_sha) = fx.two_commits()?;
 
         let bare = fx.forge.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();
@@ -3253,13 +3084,11 @@ mod tests {
             mode: 0o644,
         };
 
-        // Dangling symlink must never fall back to packed-refs (even when running as root).
         assert!(branch_head_sha(&fx.forge, "demo", "dangling").is_err());
         let heads = branch_heads(&fx.forge, "demo")?;
         assert!(!heads.contains_key("dangling"));
         assert_eq!(heads.get("main").map(String::as_str), Some(new_sha.as_str()));
 
-        // When permissions are enforced (non-root), an unreadable loose ref must not fall back.
         if std::fs::read(&loose_feat).is_err() {
             assert!(branch_head_sha(&fx.forge, "demo", "feat").is_err());
             assert!(!heads.contains_key("feat"));
@@ -3321,15 +3150,12 @@ mod tests {
         )
         .is_err()
         {
-            // Host git predates `git refs migrate --ref-format=reftable` (Git < 2.45).
             return Ok(());
         }
         assert!(uses_non_files_ref_storage(&bare));
 
         assert_eq!(read_default_branch(&bare), "main");
 
-        // An ambiguous tag sharing a branch name disambiguates both `default_branch` and
-        // `branches` to `heads/main` (matching `git for-each-ref --format=%(refname:short)`).
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/tags/main", &main_sha], None)?;
 
         assert_eq!(read_default_branch(&bare), "heads/main");
@@ -3406,14 +3232,12 @@ mod tests {
         let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &v2], None)?;
 
-        // Pack refs mid-scan between loose walk and packed-refs read: must keep v2, never stale v1.
         let scanned = read_branch_heads_files_with(&bare, ObjectFormat::Sha1, || {
             drop(run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None));
         })?;
         assert_eq!(scanned.get("feat").map(String::as_str), Some(v2.as_str()));
         assert!(!bare.join("refs/heads/feat").exists());
 
-        // Repeat for batch PR head resolution when a loose override is packed mid-scan.
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &v3], None)?;
         let resolved = resolve_branch_heads_files_with(&bare, ["feat", "main"], ObjectFormat::Sha1, || {
             drop(run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None));
@@ -3468,7 +3292,6 @@ mod tests {
         }
         assert!(uses_non_files_ref_storage(&bare));
 
-        // Exact branches and valid symrefs resolve consistently across single and batch lookups.
         assert_eq!(branch_head_sha(&fx.forge, "demo", "topic")?, tip_sha);
         assert_eq!(branch_head_sha(&fx.forge, "demo", "alias")?, tip_sha);
         let exprs = ["topic~1", "topic^0", "topic^{commit}", "topic@{0}", "*", "dangling"];
@@ -3504,7 +3327,6 @@ mod tests {
 
         let bogus_64 = format!("{:064x}", 1_u8);
         std::fs::write(bare.join("refs/heads/invalid64"), format!("{bogus_64}\n"))?;
-        // Corrupt loose override must neither be accepted nor fall back to the packed 40-char SHA.
         std::fs::write(bare.join("refs/heads/feat"), format!("{bogus_64}\n"))?;
         let mut packed = std::fs::read(bare.join("packed-refs"))?;
         packed.extend_from_slice(format!("{bogus_64} refs/heads/packed64\n").as_bytes());
@@ -3643,14 +3465,12 @@ mod tests {
         assert_eq!(batch.get("dev").map(String::as_str), Some(c1.as_str()));
         assert_eq!(batch.get(nbsp_branch).map(String::as_str), Some(c2.as_str()));
 
-        // Pack targets so topic (loose symref) resolves into packed-refs for dev\u{00A0}.
         let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
         assert_eq!(branch_head_sha(&fx.forge, "demo", "topic")?, c2);
         let packed_batch = resolve_branch_heads(&fx.forge, "demo", ["topic", "dev"])?;
         assert_eq!(packed_batch.get("topic").map(String::as_str), Some(c2.as_str()));
         assert_eq!(packed_batch.get("dev").map(String::as_str), Some(c1.as_str()));
 
-        // Leading ASCII whitespace before `ref:` or OID is invalid in Git and must be rejected.
         std::fs::write(bare.join("refs/heads/lead-sym"), " ref: refs/heads/dev\n")?;
         std::fs::write(bare.join("refs/heads/lead-oid"), format!(" {c1}\n"))?;
         assert!(branch_head_sha(&fx.forge, "demo", "lead-sym").is_err());
@@ -3704,7 +3524,6 @@ mod tests {
         };
         let _ = git_bare(&["update-ref", "refs/heads/main", &c1])?;
         let _ = git_bare(&["update-ref", "refs/heads/staging", &c2])?;
-        // Collision file that OS symlink resolution from refs/heads/topic would mistakenly read.
         let _ = git_bare(&["update-ref", "refs/heads/refs/heads/staging", &c3])?;
         let _ = git_bare(&["config", "core.preferSymlinkRefs", "true"])?;
         let _ = git_bare(&["symbolic-ref", "HEAD", "refs/heads/staging"])?;
@@ -3714,7 +3533,6 @@ mod tests {
             .file_type()
             .is_symlink());
 
-        // Check both loose+colliding and packed+dangling-OS-symlink states against Git.
         for pack in [false, true] {
             if pack {
                 let _ = git_bare(&["update-ref", "-d", "refs/heads/refs/heads/staging"])?;
@@ -3749,12 +3567,10 @@ mod tests {
         let bare_s = bare.to_string_lossy().into_owned();
         let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &c1], None)?;
 
-        // Relative non-`refs/` symlink and invalid-refname `refs/` symlink fall through to file reads.
         symlink("staging", bare.join("refs/heads/rel-link"))?;
         std::fs::create_dir_all(bare.join("refs/heads/refs/heads"))?;
         std::fs::write(bare.join("refs/heads/refs/heads/bad..name"), format!("{c2}\n"))?;
         symlink("refs/heads/bad..name", bare.join("refs/heads/bad-ref-link"))?;
-        // Directory at OS-relative path must not hide a valid Git symlink symref.
         std::fs::create_dir_all(bare.join("refs/heads/refs/heads/staging"))?;
         symlink("refs/heads/staging", bare.join("refs/heads/dir-shadow"))?;
 
@@ -3787,7 +3603,6 @@ mod tests {
             let _ = run_git(&["--git-dir", &bare_s, "symbolic-ref", &src, &dst], None)?;
         }
 
-        // Verify both loose target (`a0` loose) and packed target (`a0` in packed-refs).
         for pack in [false, true] {
             if pack {
                 let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
@@ -3927,7 +3742,6 @@ mod tests {
     }
 
     fn seed_invalid_branch_refs(bare: &Path, sha: &str) -> Result<Vec<&'static str>> {
-        // Invalid loose branch files and invalid parent directories must be rejected just like Git.
         let invalid_loose = [
             ".topic",
             "b.",
@@ -3950,7 +3764,6 @@ mod tests {
             std::fs::write(&path, format!("{sha}\n"))?;
         }
 
-        // Invalid packed-refs entries and symrefs targeting invalid refnames must also be rejected.
         let invalid_packed = [".packed", "packed.", "packed..dots", "packed.lock", "packed@{0}"];
         let mut packed = String::new();
         for rel in invalid_packed {
@@ -3975,7 +3788,6 @@ mod tests {
         let bare = fx.forge.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();
 
-        // Valid Git branch names that must be accepted, including middle-component trailing dot and `@`.
         let valid_branches = ["valid", "a./b", "@", "build.LOCK"];
         for branch in valid_branches {
             let full = format!("refs/heads/{branch}");
@@ -4008,14 +3820,12 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.get("valid").map(String::as_str), Some(sha.as_str()));
 
-        // HEAD targeting an invalid refname must fall back to "main", matching Git.
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/.topic\n")?;
         assert_eq!(read_default_branch(&bare), "main");
         Ok(())
     }
 
     fn assert_repo_format_version_extensions_and_rejections(forge: &Path, bare: &Path, sha: &str) -> Result<()> {
-        // Hex/octal version 1 enables extensions.objectformat; version 0x0 rejects it.
         for raw in ["0x1", "01", "+1"] {
             std::fs::write(
                 bare.join("config"),
@@ -4029,7 +3839,6 @@ mod tests {
         )?;
         assert!(branch_head_sha(forge, "demo", "staging").is_err());
 
-        // Invalid numeric syntax and unsupported versions > 1 must be rejected, matching Git.
         for bad in ["08", "0x", "0xg", "1x", "2", "0x2", "010", "1k", "", "\"0x0 \""] {
             std::fs::write(
                 bare.join("config"),
@@ -4112,7 +3921,6 @@ mod tests {
         );
         assert_eq!(parsed_ext_first.object_format()?, ObjectFormat::Sha256);
 
-        // A second BOM is rejected by Git, so stripping only one leading BOM preserves parity.
         let double_bom = parse_repo_config_bytes(
             b"\xEF\xBB\xBF\xEF\xBB\xBF[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n",
         );
@@ -4242,7 +4050,6 @@ mod tests {
                 ObjectFormat::Sha256,
                 false,
             ),
-            // A continuation in another section consumes `[extensions]` as part of that value.
             (
                 b"[core]\n\trepositoryformatversion = 1\n\tother = foo\\\n[extensions]\n\tobjectformat = sha256\n",
                 ObjectFormat::Sha1,
@@ -4255,7 +4062,6 @@ mod tests {
             assert_eq!(parsed.uses_non_files_refstorage(), *expected_non_files);
         }
 
-        // Invalid escape (`\ `) and unclosed quote spanning a newline are rejected.
         for bad in [
             &b"[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha\\ \n256\n"[..],
             &b"[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = \"sha\n256\"\n"[..],
@@ -4307,7 +4113,6 @@ mod tests {
             assert_eq!(fx.resolve_commit(short)?, sha, "round-trip rev-parse {short}");
         }
 
-        // Packed colliding tag, unborn branch, and doubly ambiguous refs must agree across backends.
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/release"])?;
         let _ = fx.git_bare(&["pack-refs", "--all", "--prune"])?;
         assert_eq!(read_default_branch(&bare), "heads/release");
@@ -4343,7 +4148,6 @@ mod tests {
         let (tag_sha, branch_sha) = fx.seed_two_commits()?;
         let bare = fx.bare_dir();
 
-        // Divergent tag `main`, divergent non-default branch/tag `release`, and remote collision `topic`.
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/main"])?;
         for (refname, sha) in [
             ("refs/heads/main", branch_sha.as_str()),
@@ -4382,7 +4186,6 @@ mod tests {
             }
         }
 
-        // Doubly ambiguous `refs/heads/main` (with `refs/heads/heads/main`) falls back to full ref.
         let _ = fx.git_bare(&["update-ref", "refs/heads/heads/main", &tag_sha])?;
         let demo = fx.demo_repo()?;
         assert_eq!(demo.default_branch, "refs/heads/main");
@@ -4431,7 +4234,6 @@ mod tests {
             assert_eq!(fx.resolve_commit(expected)?, new_sha, "round-trip {expected}");
         }
 
-        // Colliding `refs/heads/heads/<old_sha>` forces the full refname `refs/heads/<old_sha>`.
         let full_old = format!("refs/heads/{old_sha}");
         let _ = fx.git_bare(&["update-ref", &format!("refs/heads/heads/{old_sha}"), &old_sha])?;
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", &full_old])?;
@@ -4511,8 +4313,6 @@ mod tests {
             assert_eq!(fx.resolve_commit(expected)?, topic_sha);
         }
 
-        // Exact collision (`refs/heads/remotes/origin/topic`) and prefix shadow (`refs/heads/remotes`)
-        // both promote the advertised name to the full refname across backends.
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/remotes/origin/topic"])?;
         let _ = fx.git_bare(&["update-ref", "refs/heads/remotes/origin/topic", &other_sha])?;
         assert_eq!(read_default_branch(&bare), "refs/remotes/origin/topic");
@@ -4651,8 +4451,6 @@ mod tests {
             );
         }
 
-        // Empty namespace dir under `refs/tags/clean/` must not trigger a false-positive collision,
-        // whereas a real descendant tag `refs/tags/clean/src` promotes `clean` to `heads/clean`.
         let _ = fx.git_bare(&["update-ref", "refs/heads/clean", &target_sha])?;
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/clean"])?;
         std::fs::create_dir_all(bare.join("refs/tags/clean"))?;
@@ -4683,8 +4481,6 @@ mod tests {
         std::fs::create_dir_all(bare.join("logs"))?;
         let reflog_path = bare.join("logs/HEAD");
 
-        // 1. Oversized 32 MiB zero-filled file at `logs/HEAD`: rejected as invalid without reading
-        //    the whole file, leaving branch `logs/HEAD` unambiguous.
         let zero_file = std::fs::File::create(&reflog_path)?;
         zero_file.set_len(oversized_len)?;
         drop(zero_file);
@@ -4696,7 +4492,6 @@ mod tests {
         assert_eq!(demo.default_branch, "logs/HEAD");
         assert!(demo.branches.iter().any(|b| b == "logs/HEAD"));
 
-        // 2. Oversized 32 MiB `ref:`-prefixed file: capped at MAX_LOOSE_REF_BYTES and rejected.
         let mut big_sym = std::fs::File::create(&reflog_path)?;
         big_sym.write_all(b"ref: refs/heads/main\n")?;
         big_sym.set_len(oversized_len)?;
@@ -4707,9 +4502,6 @@ mod tests {
         ));
         assert_eq!(fx.demo_repo()?.default_branch, "logs/HEAD");
 
-        // 3. Oversized 32 MiB real Git reflog (`<oid> <oid> ...`): recognized from the bounded
-        //    128-byte head chunk just like Git's `parse_loose_ref_contents`, qualifying the branch
-        //    so `rev-parse` cannot resolve the reflog instead of the branch.
         let mut real_reflog = std::fs::File::create(&reflog_path)?;
         writeln!(
             real_reflog,
@@ -4726,7 +4518,6 @@ mod tests {
         assert!(demo.branches.iter().any(|b| b == "heads/logs/HEAD"));
         assert_eq!(fx.resolve_commit(&demo.default_branch)?, target_sha);
 
-        // 4. Oversized corrupt loose branch file suppresses stale packed-refs without full read.
         let _ = fx.git_bare(&["update-ref", "refs/heads/oversized-bad", &other_sha])?;
         let _ = fx.git_bare(&["pack-refs", "--all", "--prune"])?;
         let bad_loose = bare.join("refs/heads/oversized-bad");
@@ -4748,7 +4539,6 @@ mod tests {
         let _ = fx.git_bare(&["update-ref", "refs/tags/refs", &refs_sha])?;
         let _ = fx.git_bare(&["update-ref", "refs/refs", &refs_sha])?;
 
-        // Check files (loose & packed), then migrate to reftable and re-verify.
         for mode in ["loose", "packed", "reftable"] {
             if mode == "packed" {
                 let _ = fx.git_bare(&["pack-refs", "--all", "--prune"])?;
@@ -4759,8 +4549,6 @@ mod tests {
                 assert!(uses_non_files_ref_storage(&bare));
             }
 
-            // Without a `heads`/`tags` branch or tag, `refs/heads/refs` qualifies to `heads/refs`,
-            // `refs/tags/refs` qualifies to `tags/refs`, and `refs/refs` stays `refs/refs`.
             for (head_target, expected) in [
                 ("refs/heads/refs", "heads/refs"),
                 ("refs/tags/refs", "tags/refs"),
@@ -4783,7 +4571,6 @@ mod tests {
                 "{mode} branch parity"
             );
 
-            // Adding branch `heads` shadows `heads/refs`, promoting `refs/heads/refs` to canonical.
             let _ = fx.git_bare(&["update-ref", "refs/heads/heads", &main_sha])?;
             let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/refs"])?;
             assert_eq!(read_default_branch(&bare), "refs/heads/refs", "{mode} shadowed");
@@ -4808,12 +4595,10 @@ mod tests {
         let bare = fx.bare_dir();
 
         if fx.git_bare(&["refs", "migrate", "--ref-format=reftable"]).is_err() {
-            // Host git predates `git refs migrate --ref-format=reftable` (Git < 2.45).
             return Ok(());
         }
         assert!(uses_non_files_ref_storage(&bare));
 
-        // Add branches that collide with tags, remotes, root refs, and canonical `refs/*`.
         for i in 1..=6 {
             let _ = fx.git_bare(&["update-ref", &format!("refs/heads/topic{i}"), &target_sha])?;
             let _ = fx.git_bare(&["update-ref", &format!("refs/tags/topic{i}"), &other_sha])?;
@@ -4833,7 +4618,6 @@ mod tests {
             .find(|r| r.name == "demo")
             .ok_or_else(|| anyhow!("missing demo repo"))?;
 
-        // Listing a reftable repo must stay O(1): 1 `symbolic-ref` + 1 `for-each-ref`, 0 `show-ref`.
         assert_eq!(
             list_calls.len(),
             2,
@@ -4855,7 +4639,6 @@ mod tests {
         assert!(demo.branches.iter().any(|b| b == "heads/refs"));
         assert!(!demo.branches.iter().any(|b| b == "refs"));
 
-        // `shorten_ref_in_bare` on an existing reftable ref must also avoid `show-ref`.
         let (shortened, shorten_calls) = record_git_calls(|| shorten_ref_in_bare(&bare, "refs/heads/ORIG_HEAD"));
         assert_eq!(shortened, "heads/ORIG_HEAD");
         assert_eq!(

@@ -1,5 +1,3 @@
-//! Inline PR diff line comments: anchor validation, storage, and the additive migration of older databases.
-
 use crate::db::AnvilStore;
 use crate::model::LineAnchor;
 use crate::AnvilService;
@@ -51,7 +49,6 @@ fn line_anchor_validates_fields() -> Result<()> {
     Ok(())
 }
 
-/// A service with repo `demo` and an open PR `feat` → `main` whose diff turns `a.rs` from `a` into `a` + `b`.
 fn demo_pr(tag: &str) -> Result<(PathBuf, AnvilService, u64)> {
     let base = temp_dir(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
@@ -118,7 +115,6 @@ fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
 #[test]
 fn pr_comment_anchors_must_be_in_the_diff() -> Result<()> {
     let (base, svc, number) = demo_pr("anchor")?;
-    // Anchors must point at a line the PR diff shows: `a.rs` is `a` (context) then `+b`.
     for (path, line, side) in [
         ("does/not/exist.rs", 1, "new"),
         ("a.rs", 99_999, "new"),
@@ -146,7 +142,6 @@ fn pr_comment_anchors_must_be_in_the_diff() -> Result<()> {
 fn pr_comment_anchors_survive_git_config_that_changes_diff_output() -> Result<()> {
     let (base, svc, number) = demo_pr("gitcfg")?;
     let bare_repo = base.join("forge").join("demo.git");
-    // Each of these changes what a bare `git diff` prints: other path prefixes, ANSI colour, a stand-in diff tool.
     for (key, value) in [
         ("diff.noprefix", "true"),
         ("diff.mnemonicPrefix", "true"),
@@ -189,7 +184,6 @@ fn old_database_gains_anchor_columns_and_keeps_its_comments() -> Result<()> {
         )?;
     }
     for _ in 0..2 {
-        // Opening twice proves the migration is idempotent.
         let store = AnvilStore::open(&db)?;
         let old = store.list_comments("demo", 1)?;
         assert_eq!(old.len(), 1);
@@ -230,7 +224,6 @@ fn old_database_opened_by_many_processes_at_once_migrates_once() -> Result<()> {
              );",
         )?;
     }
-    // Like `anvil serve` and CLI commands starting together: each open checks then alters the old table.
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
     let handles: Vec<_> = (0..8)
         .map(|_| {

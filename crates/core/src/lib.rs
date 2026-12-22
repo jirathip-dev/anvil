@@ -37,7 +37,6 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc_vector() {
-        // RFC 4231 test case 2: key = "Jefe", data = "what do ya want for nothing?"
         let mac = webhook::hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     }
@@ -66,15 +65,12 @@ mod tests {
         assert_eq!(refs("_Resolves_ `#8`"), vec![8]);
         assert_eq!(refs("Fixes demo#3"), vec![3]);
         assert_eq!(refs("Fixes owner/demo#3"), vec![3]);
-        // A reference into another repo never links a local issue.
         assert_eq!(refs("Fixes other#3"), Vec::<u64>::new());
         assert_eq!(refs("Fixes owner/other#3"), Vec::<u64>::new());
-        // Quoted text is not a closing statement.
         assert_eq!(refs("> Previously fixed #3\n\nFixes #12"), vec![12]);
         assert_eq!(refs("  > fixes #3"), Vec::<u64>::new());
     }
 
-    /// Seed a `demo` repo with `staging` and a `feat/1` branch; returns the temp base dir and the service.
     fn seed_demo(tag: &str) -> Result<(std::path::PathBuf, AnvilService)> {
         let base = std::env::temp_dir().join(format!(
             "anvil-test-{tag}-{}",
@@ -88,7 +84,6 @@ mod tests {
         let repo = svc.create_repo("demo", "staging", "test")?;
         assert_eq!(repo.name, "demo");
 
-        // Seed staging + feature branch in bare repo
         let bare_repo = forge_dir.join("demo.git");
         let run = |args: &[&str], dir: &std::path::Path| -> Result<()> {
             let st = Command::new("git").current_dir(dir).args(args).status()?;
@@ -235,7 +230,6 @@ mod tests {
         assert_eq!(issue.number, 1);
         let pr = svc.create_pr("demo", Some(1), "feat/1", "staging", "Add b.txt", "", false, "test")?;
         assert_eq!(svc.get_pr("demo", pr.number)?.issue, Some(1));
-        // Omitted `issue` falls back to a closing keyword in the body and is persisted.
         let from_body = svc.create_pr(
             "demo",
             None,
@@ -247,7 +241,6 @@ mod tests {
             "test",
         )?;
         assert_eq!(svc.get_pr("demo", from_body.number)?.issue, Some(1));
-        // An explicit `issue` wins over the body.
         let explicit = svc.create_pr(
             "demo",
             Some(1),
@@ -259,13 +252,10 @@ mod tests {
             "test",
         )?;
         assert_eq!(svc.get_pr("demo", explicit.number)?.issue, Some(1));
-        // No issue and no keyword stays unlinked.
         let unlinked = svc.create_pr("demo", None, "feat/1", "staging", "Unlinked", "see #1", false, "test")?;
         assert_eq!(svc.get_pr("demo", unlinked.number)?.issue, None);
-        // An explicit issue that does not exist is rejected, and no PR is created.
         let err = svc.create_pr("demo", Some(999), "feat/1", "staging", "Missing", "", false, "test");
         assert!(err.is_err_and(|e| e.to_string().contains("#999 not found")));
-        // A body keyword pointing at a PR number (not an issue) or a missing issue is dropped...
         let dangling = svc.create_pr(
             "demo",
             None,
@@ -277,7 +267,6 @@ mod tests {
             "test",
         )?;
         assert_eq!(svc.get_pr("demo", dangling.number)?.issue, None);
-        // ...and the first body reference that resolves wins.
         let resolved = svc.create_pr(
             "demo",
             None,
@@ -295,7 +284,6 @@ mod tests {
         Ok(())
     }
 
-    /// The `issue` carried by the `pr.opened` event for PR `number` in `demo`.
     fn opened_event_issue(svc: &AnvilService, number: u64) -> Result<Option<u64>> {
         let opened = svc
             .recent_events(Some("demo"), 50)?
@@ -311,7 +299,6 @@ mod tests {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    /// Commit `content` to `b.txt` on the checked-out branch, push it, and return the new tip.
     fn commit_and_push(work: &std::path::Path, content: &str) -> Result<String> {
         std::fs::write(work.join("b.txt"), content)?;
         git(work, &["add", "."])?;
@@ -333,7 +320,6 @@ mod tests {
         let svc = AnvilService::open_memory(forge_dir.clone())?;
         svc.create_repo("demo", "staging", "test")?;
         std::fs::create_dir_all(&work)?;
-        // Filesystem remote, like drover worktrees: no anvil code sees these pushes.
         let bare_repo = forge_dir.join("demo.git");
         for args in [
             &["init", "-b", "staging"][..],
@@ -349,7 +335,6 @@ mod tests {
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", false, "test")?;
         assert_eq!(pr.head_sha, first);
 
-        // A read resolves the live tip and fires exactly one pr.synchronize, however often it is read.
         let second = commit_and_push(&work, "v2\n")?;
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, second);
         let listed = svc.list_prs("demo", true)?;
@@ -360,7 +345,6 @@ mod tests {
         assert_eq!(data.get("before").and_then(|v| v.as_str()), Some(first.as_str()));
         assert_eq!(data.get("sha").and_then(|v| v.as_str()), Some(second.as_str()));
 
-        // The post-push sweep reports the moved PR once.
         let third = commit_and_push(&work, "v3\n")?;
         let moved = svc.sync_pr_heads("demo", "git-push")?;
         assert_eq!(moved.first().map(|p| p.head_sha.as_str()), Some(third.as_str()));
@@ -388,14 +372,12 @@ mod tests {
         std::fs::create_dir_all(forge_dir.join("beta.git/refs/heads/feat"))?;
         std::fs::write(forge_dir.join("beta.git/refs/heads/feat/one"), format!("{sha}\n"))?;
 
-        // alpha: 2 open issues, 1 closed issue, 1 open PR
         let _ = svc.create_issue("alpha", "i1", "", &[], "test")?;
         let _ = svc.create_issue("alpha", "i2", "", &[], "test")?;
         let closed_i = svc.create_issue("alpha", "i3", "", &[], "test")?;
         let _ = svc.update_issue("alpha", closed_i.number, None, None, Some("closed"), None, "test")?;
         let _ = svc.create_pr("alpha", None, "main", "main", "p1", "", false, "test")?;
 
-        // beta: 0 open issues, 2 open PRs
         let _ = svc.create_pr("beta", None, "feat/one", "staging", "p1", "", false, "test")?;
         let _ = svc.create_pr("beta", None, "feat/one", "staging", "p2", "", false, "test")?;
 
@@ -502,11 +484,9 @@ mod tests {
             "4444444444444444444444444444444444444444",
         );
 
-        // Chained symbolic HEAD: HEAD -> refs/heads/alias -> refs/heads/staging.
         std::fs::write(repo_dir.join("refs/heads/alias"), "ref: refs/heads/staging\n")?;
         std::fs::write(repo_dir.join("HEAD"), "ref: refs/heads/alias\n")?;
 
-        // packed-refs has staging, stale packed build.LOCK, and a non-UTF-8 tag row.
         let mut packed = Vec::new();
         packed.extend_from_slice(format!("# pack-refs with: peeled\n{base_sha} refs/heads/staging\n").as_bytes());
         packed.extend_from_slice(format!("{stale_packed_sha} refs/heads/build.LOCK\n").as_bytes());
@@ -514,7 +494,6 @@ mod tests {
         packed.extend_from_slice(b"\xff\n");
         std::fs::write(repo_dir.join("packed-refs"), &packed)?;
 
-        // Loose build.LOCK overrides the stale packed SHA.
         std::fs::write(repo_dir.join("refs/heads/build.LOCK"), format!("{current_sha}\n"))?;
 
         let pr = svc.create_pr(
@@ -529,7 +508,6 @@ mod tests {
         )?;
         assert_eq!(pr.head_sha, current_sha);
 
-        // list_prs must NOT revert build.LOCK to stale_packed_sha.
         let listed = svc.list_prs("demo", true)?;
         let found = listed
             .iter()
@@ -538,7 +516,6 @@ mod tests {
         assert_eq!(found.head_sha, current_sha);
         assert_eq!(sync_events(&svc)?.len(), 0);
 
-        // Advance loose build.LOCK and verify bulk refresh still works despite non-UTF-8 packed-refs.
         std::fs::write(repo_dir.join("refs/heads/build.LOCK"), format!("{newer_sha}\n"))?;
         let refreshed = svc.list_prs("demo", true)?;
         let found = refreshed
@@ -548,7 +525,6 @@ mod tests {
         assert_eq!(found.head_sha, newer_sha);
         assert_eq!(sync_events(&svc)?.len(), 1);
 
-        // list_repos must resolve chained HEAD to staging and keep all valid branches.
         let repos = svc.list_repos()?;
         let demo = repos
             .iter()
@@ -570,7 +546,6 @@ mod tests {
         let work = base.join("work");
         let repo_dir = base.join("forge/demo.git");
 
-        // Pack feat/1 at v1, then push v2 as a loose ref and open a PR at v2.
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
         git(&repo_dir, &["pack-refs", "--all"])?;
         let v2 = commit_and_push(&work, "v2\n")?;
@@ -597,7 +572,6 @@ mod tests {
         drop(std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)));
         check?;
 
-        // Once readable again, subsequent pushes still sync normally.
         let v3 = commit_and_push(&work, "v3\n")?;
         let refreshed = svc.list_prs("demo", true)?;
         assert_eq!(refreshed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
@@ -615,7 +589,6 @@ mod tests {
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
 
         if git(&repo_dir, &["refs", "migrate", "--ref-format=reftable"]).is_err() {
-            // Host git predates `git refs migrate --ref-format=reftable` (Git < 2.45).
             drop(std::fs::remove_dir_all(&base));
             return Ok(());
         }
@@ -654,7 +627,6 @@ mod tests {
 
         git(&repo_dir, &["update-ref", "refs/heads/Topic", &v1])?;
         if std::fs::read(repo_dir.join("refs/heads/topic")).is_err() {
-            // Case-sensitive filesystem: `topic` is distinct from `Topic` and must not resolve.
             assert!(svc
                 .create_pr("demo", None, "topic", "staging", "t", "", false, "test")
                 .is_err());
@@ -662,7 +634,6 @@ mod tests {
             return Ok(());
         }
 
-        // Case-insensitive FS: PR created with `topic` against loose `Topic` must sync everywhere.
         let pr = svc.create_pr("demo", None, "topic", "staging", "case", "", false, "test")?;
         assert_eq!(pr.head_sha, v1);
 
@@ -676,7 +647,6 @@ mod tests {
         );
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
 
-        // `list_prs` called before `sync_pr_heads`/`get_pr` must also pick up loose `Topic` updates.
         git(&repo_dir, &["update-ref", "refs/heads/Topic", &v3])?;
         assert_eq!(
             svc.list_prs("demo", true)?.first().map(|p| p.head_sha.as_str()),
@@ -685,7 +655,6 @@ mod tests {
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v3);
         assert_eq!(svc.sync_pr_heads("demo", "test")?.len(), 0);
 
-        // Packed `Topic` at v3 overridden by loose `topic` at v4: PR on `Topic` must see v4, not v3.
         git(&repo_dir, &["pack-refs", "--all"])?;
         let pr_upper = svc.create_pr("demo", None, "Topic", "staging", "upper", "", false, "test")?;
         git(&repo_dir, &["update-ref", "refs/heads/topic", &v4])?;
@@ -924,7 +893,6 @@ mod tests {
         let listed = svc.list_prs("demo", true)?;
         assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
 
-        // A 4-hop chain resolves; 5-hop and 6-hop chains must be rejected just like Git.
         let _ = git(&repo_dir, &["config", "core.preferSymlinkRefs", "false"])?;
         let _ = git(&repo_dir, &["symbolic-ref", "refs/heads/a1", "refs/heads/staging"])?;
         for i in 2..=6 {
@@ -959,8 +927,6 @@ mod tests {
         let v2 = commit_and_push(&work, "v2\n")?;
         assert_ne!(v1, v2);
 
-        // Finding 1: PR on `topic` must refresh from v1 to v2 when `topic` becomes a symref to a
-        // packed non-UTF-8 branch (`refs/heads/bad\xff`).
         let _ = git(&repo_dir, &["update-ref", "refs/heads/topic", &v1])?;
         let pr = svc.create_pr("demo", None, "topic", "staging", "non-utf8 symref", "", false, "test")?;
         assert_eq!(pr.head_sha, v1);
@@ -975,7 +941,6 @@ mod tests {
         assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v2.as_str()));
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
 
-        // Finding 2: invalid branch names like `.topic` must not be listed or accepted for PRs.
         std::fs::write(repo_dir.join("refs/heads/.topic"), format!("{v2}\n"))?;
         let repos = svc.list_repos()?;
         let demo = repos.first().ok_or_else(|| anyhow::anyhow!("expected demo"))?;
@@ -984,8 +949,6 @@ mod tests {
             .create_pr("demo", None, ".topic", "staging", "invalid branch", "", false, "test")
             .is_err());
 
-        // Finding 3: Git-accepted `core.repositoryformatversion = 0x0` must preserve default_branch,
-        // branch listings, and PR creation.
         let _ = git(&repo_dir, &["symbolic-ref", "HEAD", "refs/heads/staging"])?;
         std::fs::write(
             repo_dir.join("config"),

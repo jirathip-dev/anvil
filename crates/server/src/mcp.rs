@@ -324,8 +324,6 @@ fn call_pr_ops_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -
     }
 }
 
-/// Compact tool registry: `(name, description, space-separated "field[*]:type" specs)`.
-/// Type codes: `s`=string, `i`=integer, `b`=boolean, `S`=string array; `*` marks required.
 const TOOLS: &[(&str, &str, &str)] = &[
     (
         "anvil_repos_list",

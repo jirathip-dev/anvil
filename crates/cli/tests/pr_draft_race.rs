@@ -1,6 +1,3 @@
-//! Cross-process regression test: `anvil pr merge` and `anvil pr edit --draft` running in separate OS
-//! processes must serialize so a PR can never end up both `state = "merged"` and `draft = true`.
-
 #![cfg(unix)]
 
 use anyhow::{ensure, Result};
@@ -83,7 +80,6 @@ fn seed_repo_and_pr(root: &Path, bare: &Path, db: &str) -> Result<()> {
 
 type PausedSignal = (mpsc::Receiver<std::io::Result<Vec<u8>>>, std::thread::JoinHandle<()>);
 
-/// Install a `pre-receive` hook synchronized via POSIX FIFOs and return a channel that fires when paused.
 fn install_fifo_hook(bare: &Path, paused_fifo: &Path, resume_fifo: &Path) -> Result<PausedSignal> {
     let mk = Command::new("mkfifo").args([paused_fifo, resume_fifo]).output()?;
     ensure!(
@@ -219,7 +215,6 @@ fn run_cross_process_draft_race(tag: &str, variant: RaceVariant) -> Result<()> {
     .spawn()?;
     let edit_thread = std::thread::spawn(move || drop(edit_tx.send(edit_child.wait_with_output())));
 
-    // Verify `pr edit --draft` stays blocked on the PR lock while `pr merge` is paused in `pre-receive`.
     let edit_blocked = edit_rx.recv_timeout(Duration::from_millis(150)).is_err();
     std::fs::write(&resume_fifo, b"go")?;
     assert!(
@@ -337,8 +332,6 @@ fn pre_receive_hook_editing_same_pr_fails_fast_without_deadlock() -> Result<()> 
     let err_log = root.0.join("hook-edit-err.txt");
     seed_repo_and_pr(&root.0, &bare, &db)?;
 
-    // Attempt a synchronous edit of PR #1 from PR #1's own pre-receive hook: must fail fast with
-    // busy/re-entrant contention rather than deadlocking, then let the merge finish cleanly.
     let script = format!(
         "#!/bin/sh\n'{}' --forge-dir '{}' --db '{}' pr edit demo 1 --title reentrant >/dev/null 2>'{}'\n\
          if [ $? -eq 0 ]; then exit 1; fi\nexit 0\n",

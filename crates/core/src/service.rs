@@ -15,14 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// Closing keywords recognised in a PR body, matched case-insensitively (`Fixes #12`, `closes: #3`).
 const CLOSING_KEYWORDS: &[&str] = &[
     "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
 ];
 
-/// Returns every issue number in `body` named by a closing keyword (`Fixes #N`, `**Closes** #N`, `(resolves #N)`,
-/// `repo#N`, `owner/repo#N`), in order. Markdown emphasis and surrounding punctuation are ignored. Blockquote lines
-/// (`> ...`) are skipped as quoted text. References that name a different repo than `repo` are skipped.
 #[must_use]
 pub(crate) fn extract_issue_refs(body: &str, repo: &str) -> Vec<u64> {
     let words: Vec<&str> = body
@@ -45,7 +41,6 @@ pub(crate) fn extract_issue_refs(body: &str, repo: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Parses `#N`, `repo#N` or `owner/repo#N` (with surrounding markdown/punctuation) into `N` when it targets `repo`.
 fn parse_issue_token(token: &str, repo: &str) -> Option<u64> {
     let token = token.trim_start_matches(['*', '_', '~', '`', '(', '[', '"', '\'']);
     let (target, rest) = token.split_once('#')?;
@@ -57,8 +52,6 @@ fn parse_issue_token(token: &str, repo: &str) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
-/// Commit subject for merging `pr`: `<title> (#<issue or PR>)` for a squashed feature branch (left alone when the
-/// title already ends in that reference), `Merge PR #N: <title>` for a `staging`/`main`/`master` promotion.
 fn merge_message(pr: &PullRequest) -> String {
     match git::MergeStrategy::for_head(&pr.head_branch) {
         git::MergeStrategy::NoFf => format!("Merge PR #{}: {}", pr.number, pr.title),
@@ -93,8 +86,7 @@ impl std::fmt::Display for DraftMergeError {
 
 impl std::error::Error for DraftMergeError {}
 
-/// Returned by [`AnvilService::update_pr`] or [`AnvilService::merge_pr`] when a PR's lock cannot
-/// be acquired within the contention timeout or is already held by an enclosing merge hook.
+/// Returned by [`AnvilService::update_pr`] or [`AnvilService::merge_pr`] when a PR's lock cannot be acquired within the contention timeout or is already held by an enclosing merge hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrLockBusyError {
     repo: String,
@@ -110,18 +102,13 @@ impl std::fmt::Display for PrLockBusyError {
 
 impl std::error::Error for PrLockBusyError {}
 
-/// Default upper bound for waiting on a contended per-PR edit/merge lock.
 const DEFAULT_PR_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Internal env var propagated to Git hooks during `merge_pr` carrying active PR lock file paths
-/// so a synchronous hook attempting to mutate the same PR fails fast instead of waiting for timeout.
 const ACTIVE_PR_LOCK_ENV: &str = "ANVIL_ACTIVE_PR_LOCK";
 
-/// Initial and maximum polling backoff when waiting on a contended file lock.
 const FILE_LOCK_INIT_BACKOFF: Duration = Duration::from_millis(2);
 const FILE_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Commits whose stats stay cached per repo; older rows are pruned on write.
 const STATS_CACHE_PER_REPO: u32 = 32;
 
 pub struct AnvilService {
@@ -287,8 +274,7 @@ impl AnvilService {
         Ok(comment)
     }
 
-    /// Build an inline-comment anchor from optional request fields. All absent → `None` (a general comment);
-    /// otherwise `file_path` and `line` are required and `side` defaults to `"new"`.
+    /// Build an inline-comment anchor from optional request fields. All absent → `None` (a general comment); otherwise `file_path` and `line` are required and `side` defaults to `"new"`.
     pub fn line_anchor(file_path: Option<&str>, line: Option<u64>, side: Option<&str>) -> Result<Option<LineAnchor>> {
         if file_path.is_none() && line.is_none() && side.is_none() {
             return Ok(None);
@@ -324,8 +310,7 @@ impl AnvilService {
         })
     }
 
-    /// Comment on PR `number`; with `anchor`, on one line of its diff. Errors when the PR doesn't exist, or when
-    /// `anchor` names a file or line the PR's current diff (base...head) doesn't show.
+    /// Comment on PR `number`; with `anchor`, on one line of its diff. Errors when the PR doesn't exist, or when `anchor` names a file or line the PR's current diff (base...head) doesn't show.
     pub fn add_pr_comment(
         &self,
         repo: &str,
@@ -359,10 +344,6 @@ impl AnvilService {
         Ok(comment)
     }
 
-    /// Apply a known live branch tip `live_sha` to an open `pr`.
-    ///
-    /// Only writes to SQLite and emits `pr.synchronize` when `live_sha` differs from `pr.head_sha`.
-    /// Returns `true` when `pr.head_sha` changed.
     fn apply_live_pr_head(&self, pr: &mut PullRequest, live_sha: &str, actor: &str) -> Result<bool> {
         if !pr.state.eq_ignore_ascii_case("open") || live_sha.is_empty() || live_sha == pr.head_sha {
             return Ok(false);
@@ -379,11 +360,6 @@ impl AnvilService {
         Ok(true)
     }
 
-    /// Make an open PR's `head_sha` follow its head branch in the bare repo.
-    ///
-    /// Pushes can land via Smart HTTP or straight into the bare repo on disk, so the branch ref is
-    /// the source of truth. When the tip moved, persist it and emit `pr.synchronize` so consumers
-    /// re-run checks and review at the new head. A missing branch keeps the stored SHA.
     fn refresh_open_pr_head(&self, pr: &mut PullRequest, actor: &str) -> Result<()> {
         if !pr.state.eq_ignore_ascii_case("open") {
             return Ok(());
@@ -416,8 +392,7 @@ impl AnvilService {
         Ok(prs)
     }
 
-    /// Refresh `head_sha` on every open PR in `repo` (e.g. right after a push) and return the
-    /// PRs whose head moved. Each moved PR emits `pr.synchronize`.
+    /// Refresh `head_sha` on every open PR in `repo` (e.g. right after a push) and return the PRs whose head moved. Each moved PR emits `pr.synchronize`.
     pub fn sync_pr_heads(&self, repo: &str, actor: &str) -> Result<Vec<PullRequest>> {
         let prs = self.with_repo_store(repo, |s| s.list_prs(repo, true))?;
         if prs.is_empty() {
@@ -459,9 +434,7 @@ impl AnvilService {
         git::validate_repo_name(repo)?;
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
         let issue = match issue {
-            // An explicit link must name a real issue in this repo.
             Some(number) => Some(self.get_issue(repo, number)?.number),
-            // A body keyword links the first referenced issue that exists; dangling references are dropped.
             None => extract_issue_refs(body, repo)
                 .into_iter()
                 .find(|number| self.get_issue(repo, *number).is_ok()),
@@ -484,11 +457,6 @@ impl AnvilService {
         Ok(pr)
     }
 
-    /// Acquire an exclusive lock for an existing PR, scoped to the shared database.
-    ///
-    /// Taking `&PullRequest` requires callers to confirm the PR exists before touching the lock
-    /// backend so nonexistent repos or PR numbers never create orphan lock files. Callers must
-    /// still revalidate PR state under the acquired lock.
     fn lock_pr(&self, pr: &PullRequest) -> Result<PrLockGuard<'_>> {
         self.pr_locks.lock(&pr.repo, pr.number, self.pr_lock_timeout)
     }
@@ -619,8 +587,6 @@ impl AnvilService {
         Ok(updated)
     }
 
-    /// Fail unless `pr`'s head branch still exists and points at `pr.head_sha`. A deleted branch must not fall back to
-    /// the stored SHA or to a same-named tag.
     fn ensure_live_head(&self, pr: &PullRequest) -> Result<()> {
         let live = git::branch_head_sha(&self.forge_dir, &pr.repo, &pr.head_branch).map_err(|err| {
             anyhow::Error::new(git::HeadChanged)
@@ -632,8 +598,6 @@ impl AnvilService {
         Ok(())
     }
 
-    /// Fail unless every required check recorded for `pr`'s live `head_sha` is `pass`. Reads stored results only;
-    /// nothing is re-run.
     fn verify_required_checks(&self, pr: &PullRequest, required: &[String]) -> Result<()> {
         if required.is_empty() {
             return Ok(());
@@ -658,8 +622,6 @@ impl AnvilService {
         Ok(())
     }
 
-    /// Fail when any commit in `base_branch..head_sha` (or the merge message itself) carries an AI `Co-Authored-By:`
-    /// trailer.
     fn verify_no_ai_coauthors(&self, pr: &PullRequest, merge_msg: &str) -> Result<()> {
         anyhow::ensure!(
             !git::has_ai_coauthor(merge_msg),
@@ -701,8 +663,7 @@ impl AnvilService {
         checks.iter().try_for_each(|n| protect::validate_check_name(n))
     }
 
-    /// Replace `repo`'s protected branch patterns, required checks, and/or AI `Co-Authored-By:` rejection (`None`
-    /// keeps the current value), persist them, and regenerate the repo's `pre-receive` hook.
+    /// Replace `repo`'s protected branch patterns, required checks, and/or AI `Co-Authored-By:` rejection (`None` keeps the current value), persist them, and regenerate the repo's `pre-receive` hook.
     pub fn set_protection(
         &self,
         repo: &str,
@@ -735,9 +696,7 @@ impl AnvilService {
         Ok(updated)
     }
 
-    /// Mint a new owner promotion/hotfix token for `repo` (replacing any previous one) and return it. Only its
-    /// sha256 is stored; pass the token as `ANVIL_OWNER_TOKEN` or `git push -o anvil-owner-token=...`. On failure the
-    /// previous token stays valid in both the DB and the hook.
+    /// Mint a new owner promotion/hotfix token for `repo` (replacing any previous one) and return it.
     pub fn rotate_owner_token(&self, repo: &str, actor: &str) -> Result<String> {
         let token = db::mint_token("anvo_")?;
         let hash = db::sha256_hex(&token);
@@ -746,9 +705,6 @@ impl AnvilService {
         Ok(token)
     }
 
-    /// Read-modify-write `repo`'s protection under the store lock, so concurrent updates cannot resurrect a stale
-    /// row. The hook is installed from the new settings before they are stored: a failed install leaves the DB as it
-    /// was, and a failed store write puts the previous hook back.
     fn update_protection(
         &self,
         repo: &str,
@@ -787,14 +743,12 @@ impl AnvilService {
         })
     }
 
-    /// The bare repo path for `repo`, or an error when it does not exist.
     fn existing_bare(&self, repo: &str) -> Result<PathBuf> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
         anyhow::ensure!(bare.is_dir(), "repo `{repo}` not found");
         Ok(bare)
     }
 
-    /// (Re)write `repo`'s `pre-receive` hook from its stored (or default) protection settings.
     fn install_protection_hook(&self, repo: &str) -> Result<()> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
         self.with_store(|s| {
@@ -841,8 +795,7 @@ impl AnvilService {
         Ok(run)
     }
 
-    /// Code stats for `git_ref` (the repo's default branch when `None`), cached per resolved commit SHA so repeat
-    /// loads skip the tree walk; the commit's check summary is always read live.
+    /// Code stats for `git_ref` (the repo's default branch when `None`), cached per resolved commit SHA so repeat loads skip the tree walk; the commit's check summary is always read live.
     pub fn repo_stats(&self, repo: &str, git_ref: Option<&str>) -> BrowseResult<StatsReport> {
         let (git_ref, commit) = stats::resolve(&self.forge_dir, repo, git_ref)?;
         let cached = self.cached_stats(repo, &commit);
@@ -852,7 +805,6 @@ impl AnvilService {
         } else {
             let st = stats::compute(&self.forge_dir, repo, &commit)?;
             if let Ok(data) = serde_json::to_string(&st) {
-                // A failed cache write only costs a recompute on the next load.
                 drop(self.with_store(|s| s.put_repo_stats(repo, &commit, STATS_VERSION, &data, STATS_CACHE_PER_REPO)));
             }
             (st, AnvilStore::now_ts())
@@ -869,7 +821,6 @@ impl AnvilService {
         })
     }
 
-    /// Stats cached for `(repo, commit)` by the current stats version; an unreadable or outdated row is a miss.
     fn cached_stats(&self, repo: &str, commit: &str) -> Option<(RepoStats, i64)> {
         let (data, computed_at) = self
             .with_store(|s| s.get_repo_stats(repo, commit, STATS_VERSION))
@@ -929,7 +880,6 @@ impl AnvilService {
     }
 }
 
-/// `repo`'s stored protection and owner token hash, or the defaults when nothing is stored.
 fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection, Option<String>)> {
     Ok(store.get_protection(repo)?.unwrap_or_else(|| {
         let defaults = BranchProtection {
@@ -990,7 +940,6 @@ fn child_active_pr_lock_env(lock_path: &Path) -> Option<OsString> {
     std::env::join_paths(paths).ok()
 }
 
-/// Per-PR in-process lock table used by private and shared in-memory [`AnvilService`] instances.
 #[derive(Default)]
 struct MemoryPrLocks {
     held: Mutex<HashSet<(u64, String, u64)>>,
@@ -1042,20 +991,11 @@ impl Drop for MemoryLockGuard<'_> {
     }
 }
 
-/// Process-wide per-PR lock table for fileless SQLite stores opened via [`AnvilService::open`],
-/// partitioned by each database's process-local identity so distinct in-memory databases never
-/// block each other while connections to the same shared in-memory database remain serialized.
 static SHARED_MEMORY_LOCKS: LazyLock<MemoryPrLocks> = LazyLock::new(MemoryPrLocks::default);
 
-/// Backing store for per-PR locks, keyed to SQLite's resolved database file rather than `forge_dir`
-/// or the caller's raw path spelling.
 enum PrLockBackend {
-    /// Cross-process lock files under `<canonical_db>.pr-locks/<repo>/<number>.lock`.
     File(PathBuf),
-    /// Per-service in-process locks for private [`AnvilService::open_memory`] stores.
     Memory(MemoryPrLocks),
-    /// Process-wide in-process locks for fileless SQLite stores opened via [`AnvilService::open`],
-    /// keyed by the database's process-local identity.
     SharedMemory(u64),
 }
 

@@ -111,7 +111,6 @@ where
         .map_err(ApiError::internal)?
 }
 
-/// Map a PR mutation error to HTTP, keeping the whole context chain so the real cause (e.g. a hook rejection) shows.
 fn pr_error(err: &anyhow::Error) -> ApiError {
     let retryable = err.is::<DraftMergeError>()
         || err.is::<PrLockBusyError>()
@@ -325,7 +324,6 @@ async fn pr_comments_list(
 struct PrCommentBody {
     author: Option<String>,
     body: String,
-    /// With `line` (and optionally `side`, default `"new"`): anchor the comment to one diff line.
     file_path: Option<String>,
     line: Option<u64>,
     side: Option<String>,

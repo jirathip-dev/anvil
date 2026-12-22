@@ -1,12 +1,3 @@
-//! `anvil self-update`: install the newest GitHub Release build of `anvil`, and optionally of `anvil-ui`'s dist.
-//!
-//! The release workflow publishes `build-<sha7>` for `main` and the prerelease `build-staging-<sha7>` for `staging`,
-//! each with one `anvil-<target>` binary per platform and a `SHA256SUMS`. An update downloads the asset beside the
-//! live binary as `anvil.new`, checks it against `SHA256SUMS`, checks that `anvil.new --version` names the tag's
-//! sha, then renames it over the live binary (one atomic rename; the previous binary stays as `anvil.old`) and
-//! restarts `dev.anvil.serve`. Any failure removes `anvil.new` and keeps the live binary. A swap leaves
-//! `anvil.restart-pending` until the restart succeeds, so a failed or skipped restart is retried on the next pass.
-
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -17,21 +8,16 @@ use std::time::Duration;
 
 pub(crate) const SUMS: &str = "SHA256SUMS";
 pub(crate) const UI_ASSET: &str = "anvil-ui-dist.tar.gz";
-/// Marks the release an `--ui-dir` holds, so an unchanged UI is not fetched again.
 pub(crate) const UI_MARKER: &str = ".anvil-ui-release";
-/// Beside the binary while a swapped-in build still waits for its `dev.anvil.serve` restart.
 pub(crate) const RESTART_PENDING: &str = ".restart-pending";
-/// How often a just-written executable that is still busy (`ETXTBSY`) is retried.
 const BUSY_RETRIES: u32 = 6;
-/// Releases per page of the tag listing; `latest` reads pages until one holds a build of its channel.
 pub(crate) const TAGS_PAGE: usize = 100;
 
-/// Which branch's builds to follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Channel {
-    /// `build-<sha7>` releases of `main`
+    #[value(help = "`build-<sha7>` releases of `main`")]
     Main,
-    /// `build-staging-<sha7>` prereleases of `staging`
+    #[value(help = "`build-staging-<sha7>` prereleases of `staging`")]
     Staging,
 }
 
@@ -49,14 +35,12 @@ fn is_sha7(s: &str) -> bool {
     s.len() == 7 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// The sha7 in an `anvil --version` line (`anvil 0.1.0 (abc1234)`); `None` for a dev build.
 pub(crate) fn version_sha(text: &str) -> Option<String> {
     let (_, rest) = text.trim().rsplit_once('(')?;
     let sha = rest.strip_suffix(')')?;
     is_sha7(sha).then(|| sha.to_owned())
 }
 
-/// The build sha `exe --version` names, when it runs and is a release build.
 pub(crate) fn build_sha_of(exe: &Path) -> Option<String> {
     run(Command::new(exe).arg("--version"))
         .ok()
@@ -64,24 +48,17 @@ pub(crate) fn build_sha_of(exe: &Path) -> Option<String> {
         .and_then(version_sha)
 }
 
-/// The commit a `build-…-<sha7>` tag was built from.
 pub(crate) fn tag_sha(tag: &str) -> Option<&str> {
     tag.rsplit('-').next().filter(|s| is_sha7(s))
 }
 
-/// Where releases come from; `Gh` in production, a fake in tests.
 pub(crate) trait Releases {
-    /// Page `page` (from 1) of `repo`'s release tags, newest first, at most `TAGS_PAGE` long; empty past the end.
     fn tags(&self, repo: &str, page: usize) -> Result<Vec<String>>;
-    /// Downloads `assets` of release `tag` of `repo` into `dir`.
     fn download(&self, repo: &str, tag: &str, assets: &[&str], dir: &Path) -> Result<()>;
 }
 
-/// The `gh` CLI, which also reaches private repositories with the host's login.
 pub(crate) struct Gh;
 
-/// `cmd.output()`, retried while the executable is busy: a file just written can stay open for writing in a child
-/// that another thread forked before it was closed, and `exec` fails with `ETXTBSY` until that child execs.
 fn output(cmd: &mut Command) -> io::Result<Output> {
     let mut wait = Duration::from_millis(20);
     for _ in 0..BUSY_RETRIES {
@@ -107,8 +84,6 @@ fn run(cmd: &mut Command) -> Result<String> {
 impl Releases for Gh {
     fn tags(&self, repo: &str, page: usize) -> Result<Vec<String>> {
         let url = format!("repos/{repo}/releases?per_page={TAGS_PAGE}&page={page}");
-        // A draft (visible to accounts that can push) may still be uploading its assets. It stays in the page, so
-        // the page still counts as full, but under a name no channel matches.
         let jq = r#".[] | if .draft then "draft:" + .tag_name else .tag_name end"#;
         let out = run(Command::new("gh").args(["api", &url, "--jq", jq]))?;
         Ok(out
@@ -130,7 +105,6 @@ impl Releases for Gh {
     }
 }
 
-/// The newest release of `channel` on `repo`, paging past any number of the other channel's releases.
 pub(crate) fn latest(releases: &dyn Releases, repo: &str, channel: Channel) -> Result<String> {
     for page in 1.. {
         let tags = releases.tags(repo, page)?;
@@ -145,7 +119,6 @@ pub(crate) fn latest(releases: &dyn Releases, repo: &str, channel: Channel) -> R
     bail!("no {channel:?} build release on {repo} yet")
 }
 
-/// `SHA256SUMS` lines (`<hex>  <name>` or `<hex> *<name>`) as `(hex, name)`.
 pub(crate) fn parse_sums(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|l| {
@@ -162,7 +135,6 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Checks `dir/name` against the entry for `name` in `dir/SHA256SUMS`.
 pub(crate) fn verify(dir: &Path, name: &str) -> Result<PathBuf> {
     let sums = fs::read_to_string(dir.join(SUMS)).with_context(|| format!("reading {SUMS}"))?;
     let want = parse_sums(&sums)
@@ -177,7 +149,6 @@ pub(crate) fn verify(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// `path` with `suffix` appended to its last component (`dist` + `.new` → `dist.new`).
 pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.components().collect::<PathBuf>().into_os_string();
     s.push(suffix);
@@ -209,7 +180,6 @@ fn make_executable(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What one `self-update` pass is asked to do.
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     pub repo: String,
@@ -231,7 +201,6 @@ pub(crate) struct Plan {
     pub ui_repo: String,
 }
 
-/// What a pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Outcome {
     pub lines: Vec<String>,
@@ -239,18 +208,12 @@ pub(crate) struct Outcome {
     pub swapped: bool,
 }
 
-/// Runs one pass into `out`: swaps the binary, then calls `restart` (for `dev.anvil.serve`) while a swap waits for
-/// one, then syncs the UI. The restart comes before the UI so a failed UI sync never leaves the old serve running, and
-/// a failed restart still lets the UI sync run.
 pub(crate) fn run_pass(
     releases: &dyn Releases,
     plan: &Plan,
     restart: &mut dyn FnMut() -> Result<String>,
     out: &mut Outcome,
 ) -> Result<()> {
-    // Each step runs even when an earlier one fails: a failed download must not strand a restart left pending by an
-    // earlier pass, and neither may stop the UI sync. A marker this pass wrote for a swap that then failed is left for
-    // the next pass, so a swap that keeps failing does not bounce the serve job on every run.
     let pending_before = sibling(&plan.exe, RESTART_PENDING).exists();
     let binary = update_binary(releases, plan, out);
     let restarted = if binary.is_ok() || out.swapped || pending_before {
@@ -269,7 +232,6 @@ pub(crate) fn run_pass(
     ])
 }
 
-/// Joins step results: `Ok` when all passed, else the first error with the later ones attached as context.
 fn merge(steps: Vec<(&str, Result<()>)>) -> Result<()> {
     let mut first: Option<anyhow::Error> = None;
     let mut also = Vec::new();
@@ -328,8 +290,6 @@ fn update_binary(releases: &dyn Releases, plan: &Plan, out: &mut Outcome) -> Res
     let dl = sibling(&plan.exe, ".download");
     let staging = stage_binary(releases, plan, &tag, sha, &dl, &staged);
     tidy(&dl, "anvil", out);
-    // The pending marker goes down before the swap, so once the new binary is live nothing can fail before the
-    // restart it needs is recorded. A marker left by a swap that then fails only costs a restart of the same binary.
     let pending = sibling(&plan.exe, RESTART_PENDING);
     let swap = staging
         .and_then(|()| {
@@ -346,7 +306,6 @@ fn update_binary(releases: &dyn Releases, plan: &Plan, out: &mut Outcome) -> Res
     Ok(())
 }
 
-/// Keeps the live binary as `exe.old`, then renames `staged` over `exe`.
 fn swap_in_binary(staged: &Path, exe: &Path) -> Result<()> {
     let old = sibling(exe, ".old");
     if exe.exists() {
@@ -355,8 +314,6 @@ fn swap_in_binary(staged: &Path, exe: &Path) -> Result<()> {
     fs::rename(staged, exe).with_context(|| format!("swapping in {}", exe.display()))
 }
 
-/// Removes the scratch file or directory `path`. A failure is only reported, so it never hides the error or result
-/// of the step it cleans up after.
 fn tidy(path: &Path, what: &str, out: &mut Outcome) {
     if let Err(e) = remove(path) {
         out.lines
@@ -409,9 +366,6 @@ fn update_ui(releases: &dyn Releases, plan: &Plan, dir: &Path, out: &mut Outcome
 
 type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
 
-/// Moves `live` aside to `old` and `staged` into `live`: two renames, so a request between them finds no dist, but
-/// never a half-written one. When the second move fails, `old` goes back to `live`, so the
-/// previous dist keeps serving; an `old` left by an interrupted swap with no `live` is kept for that rollback.
 fn swap_dir(staged: &Path, live: &Path, old: &Path, rename: Rename<'_>, out: &mut Outcome) -> Result<()> {
     if live.exists() {
         remove(old)?;
@@ -446,8 +400,6 @@ fn stage_ui(releases: &dyn Releases, plan: &Plan, tag: &str, dl: &Path, staged: 
     Ok(())
 }
 
-/// The directory under `unpack` holding the dist: `unpack` itself when `index.html` is at the tarball root, or its
-/// single top-level `dist/` when the tarball packs that directory (`dist/index.html`).
 fn ui_root(unpack: &Path) -> Result<Option<PathBuf>> {
     if unpack.join("index.html").is_file() {
         return Ok(Some(unpack.to_path_buf()));
@@ -462,7 +414,6 @@ fn ui_root(unpack: &Path) -> Result<Option<PathBuf>> {
     Ok((single_dist && dist.join("index.html").is_file()).then_some(dist))
 }
 
-/// Unpacks `tarball` into the scratch dir `unpack` and moves its dist root (see [`ui_root`]) to `staged`.
 fn unpack_ui(tarball: &Path, tag: &str, unpack: &Path, staged: &Path) -> Result<()> {
     fresh_dir(unpack)?;
     run(Command::new("tar").arg("-xzf").arg(tarball).arg("-C").arg(unpack))?;
@@ -484,7 +435,6 @@ mod tests {
 
     type Assets = Vec<(String, Vec<u8>)>;
 
-    /// Releases served from memory: `files[(repo, tag)]` maps asset names to bytes.
     #[derive(Default)]
     struct Fake {
         tags: HashMap<String, Vec<String>>,

@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 const DAY: i64 = 24 * 60 * 60;
-/// 2026-01-01T00:00:00Z.
 const T0: i64 = 1_767_225_600;
 
 fn temp_base(tag: &str) -> PathBuf {
@@ -45,7 +44,6 @@ fn commit_all(work: &Path, time: i64, msg: &str) -> Result<()> {
 const LIB_RS: &str = "pub fn f() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        \
                       assert_eq!(super::f(), 1);\n    }\n}\n";
 
-/// `demo.git` whose `main` holds a small mixed repo, with history spread over 26 days.
 fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
     let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
@@ -112,12 +110,9 @@ fn computes_loc_languages_and_largest_files() -> Result<()> {
     let s = compute(&forge, "demo", &commit)?;
     assert_eq!(s.commit, commit);
     assert_eq!(s.commit_time, T0 + 26 * DAY);
-    // lib.rs: 3 prod lines + 2 added fns (its 7 #[cfg(test)] lines are test); 41 gen/*.rs; web/app.ts 2; run 3.
     assert_eq!(s.loc.prod_loc, 5 + 41 + 2 + 3);
-    // lib.rs tests 7, tests/it.rs 2, web/app.test.ts 1.
     assert_eq!(s.loc.test_loc, 10);
     assert_eq!(s.loc.docs_loc, 2);
-    // Cargo.toml + the three ratchet files; Cargo.lock is excluded.
     assert_eq!(s.loc.config_loc, 2 + 1 + 2 + 1);
     assert_eq!(s.loc.total_loc, 51 + 10 + 2 + 6);
     assert!((s.loc.test_pct - 16.4).abs() < f64::EPSILON, "{}", s.loc.test_pct);
@@ -237,12 +232,10 @@ fn service_caches_per_commit_and_reads_checks_live() -> Result<()> {
 fn newest_ratchet_compares_date_then_numeric_suffix() {
     let newest = |files: &[&'static str]| files.iter().copied().max_by_key(|p| ratchet_key(p));
     let d = "ci/ratchet/duplication.d/";
-    // Unequal digit counts: 10 > 9 numerically, though "9" > "10" as text.
     assert_eq!(
         newest(&["ci/r.d/2026-02-01-9.toml", "ci/r.d/2026-02-01-10.toml"]),
         Some("ci/r.d/2026-02-01-10.toml")
     );
-    // The date wins over a larger suffix on an older date.
     assert_eq!(
         newest(&["ci/r.d/2026-03-01-2.toml", "ci/r.d/2026-02-01-100.toml"]),
         Some("ci/r.d/2026-03-01-2.toml")

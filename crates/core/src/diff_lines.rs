@@ -1,16 +1,8 @@
-//! Which lines a unified diff shows, so an inline PR comment can only be anchored to a line the diff displays.
-//!
-//! The old side is the base (`---` path, context and `-` lines); the new side is the head (`+++` path, context and
-//! `+` lines). A renamed file answers to either its old or its new path. Line numbers come from the hunk headers and
-//! are counted down hunk by hunk, so diff content that looks like a header is never mistaken for one.
-
 use crate::model::LineAnchor;
 
-/// `true` when `diff` shows `anchor.line` of `anchor.file_path` on `anchor.side`.
 pub(crate) fn diff_shows(diff: &str, anchor: &LineAnchor) -> bool {
     let want_old = anchor.side == "old";
     let mut lines = diff.lines();
-    // Paths of the file section we're in: (old, new); `None` for `/dev/null`.
     let mut paths: (Option<String>, Option<String>) = (None, None);
     while let Some(line) = lines.next() {
         if line.starts_with("diff --git ") {
@@ -28,8 +20,8 @@ pub(crate) fn diff_shows(diff: &str, anchor: &LineAnchor) -> bool {
                 let (on_old, on_new) = match body.as_bytes().first() {
                     Some(b'-') => (true, false),
                     Some(b'+') => (false, true),
-                    Some(b'\\') => continue, // "\ No newline at end of file"
-                    _ => (true, true),       // context (an empty line is a context line with its space stripped)
+                    Some(b'\\') => continue,
+                    _ => (true, true),
                 };
                 if in_file {
                     let hit = if want_old {
@@ -55,9 +47,7 @@ pub(crate) fn diff_shows(diff: &str, anchor: &LineAnchor) -> bool {
     false
 }
 
-/// The repo path in a `---` / `+++` line, without its `a/` / `b/` prefix; `None` for `/dev/null`.
 fn side_path(raw: &str, prefix: &str) -> Option<String> {
-    // git ends the path with a tab when it contains spaces.
     let raw = raw.strip_suffix('\t').unwrap_or(raw);
     if raw == "/dev/null" {
         return None;
@@ -73,7 +63,6 @@ fn side_path(raw: &str, prefix: &str) -> Option<String> {
     )
 }
 
-/// Undo git's C-style path quoting (`"a/caf\303\251.rs"`), as used for non-ASCII and special characters.
 fn unquote(raw: &str) -> Option<String> {
     let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = Vec::with_capacity(inner.len());
@@ -103,7 +92,6 @@ fn unquote(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `@@ -a[,b] +c[,d] @@` → `(a, b, c, d)`, a missing count meaning 1.
 fn hunk_header(line: &str) -> Option<(u64, u64, u64, u64)> {
     let rest = line.strip_prefix("@@ -")?;
     let (ranges, _) = rest.split_once(" @@")?;
@@ -193,12 +181,12 @@ diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"
         for (path, line, side) in [
             ("does/not/exist.rs", 1, "new"),
             ("src/a.rs", 99_999, "new"),
-            ("src/a.rs", 5, "new"), // between hunks
+            ("src/a.rs", 5, "new"),
             ("src/a.rs", 11, "old"),
             ("src/a.rs", 4, "old"),
             ("gone.rs", 1, "new"),
             ("a.rs", 1, "new"),
-            ("src/a.rs", 9, "new"), // only "looks like" a hunk header inside café.rs
+            ("src/a.rs", 9, "new"),
         ] {
             assert!(!diff_shows(DIFF, &at(path, line, side)), "{path}:{line} {side}");
         }
