@@ -24,6 +24,17 @@ gate runs alone with `--gate`, e.g. `./.gatekeeper/run check --gate rust/clippy`
 them. The toolchain is the one pinned in `rust-toolchain.toml`. A merge into a protected branch needs the
 `gatekeeper` check to pass on the PR's head.
 
+## Milestone releases
+
+Every promotion to `main` is released as `build-<sha7>`. The owner also picks milestones to release as `v0.x.y`:
+
+1. In a pull request, set `version` in `Cargo.toml`, refresh `Cargo.lock`, and move the `## [Unreleased]` entries of
+   [CHANGELOG.md](CHANGELOG.md) under `## [0.x.y] - YYYY-MM-DD`. That section becomes the release notes.
+2. Promote it to `main` and mirror `main` to GitHub.
+3. Tag that commit `v0.x.y` and push the tag to GitHub.
+
+The release workflow refuses a tag that is not on `main`, does not match the crate version or has no changelog section.
+
 ## Pull requests
 
 - Only when invited (see above). Open the PR against `staging`; `main` is reached by promotion.

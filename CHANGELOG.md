@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Milestone releases: a `v0.x.y` tag on `main` publishes a release with that version's changelog section as its notes,
+  and the newest one is GitHub's Latest. `build-<sha7>` releases continue, and `anvil self-update` still follows them
+  (#96).
 - Add `merge-reviewed` to pin automated merges to a checked commit under the PR lock (#84).
 - Guard opt-in main promotions with local approval of a tested staging snapshot and its production base (#79).
 

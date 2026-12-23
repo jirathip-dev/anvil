@@ -156,7 +156,7 @@ anvil self-update [--channel main|staging] [--tag TAG] [--dry-run] [--force] [--
 ```
 
 - Finds the channel's newest published release (`build-<sha7>` for `main`, the `build-staging-<sha7>` prerelease
-  for `staging`; drafts are skipped) on `jirathip-dev/anvil`, or the release `--tag` names. It uses the `gh` CLI.
+  for `staging`; drafts and `v0.x.y` milestones are skipped) on `jirathip-dev/anvil`, or the release `--tag` names. It uses the `gh` CLI.
 - Downloads `anvil-<target>` beside the binary as `anvil.new`, checks it against the release's `SHA256SUMS` and
   against its own `--version`, keeps the old one as `anvil.old` and renames the new one into place.
 - Restarts `dev.anvil.serve` if it is loaded, unless `--no-restart`. Does nothing when the running build already

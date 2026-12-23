@@ -30,7 +30,7 @@ branch to a public remote after a secret-leak scan.
 - **Everything is an API.** A typed [`/api/v1`](docs/api.md) with a server-sent event stream, signed webhooks
   and a read-only browse API for trees, blobs, commits and compares; [anvil-ui](https://github.com/jirathip-dev/anvil-ui)
   is a client of it.
-- **Keeps itself current.** `anvil self-update` installs the newest release after checking its `SHA256SUMS`, and
+- **Keeps itself current.** `anvil self-update` installs the newest build after checking its `SHA256SUMS`, and
   restarts the background service; it can sync the web UI at the same time.
 
 ## Goals
@@ -49,16 +49,23 @@ branch to a public remote after a secret-leak scan.
 ## Install
 
 The recommended install is a [GitHub Release](https://github.com/jirathip-dev/anvil/releases) binary, checked
-against the release's `SHA256SUMS` and then kept current by `anvil self-update`. Releases are named
-`build-<sha7>` (from `main`) and `build-staging-<sha7>` (prereleases from `staging`); each carries
-`anvil-aarch64-apple-darwin`, `anvil-x86_64-unknown-linux-gnu` and `SHA256SUMS`.
+against the release's `SHA256SUMS` and then kept current by `anvil self-update`. There are two kinds:
+
+- **`v0.x.y`: a milestone.** Its notes are that version's section of the [changelog](CHANGELOG.md), so read them for
+  what changed and what may break. The newest one is GitHub's Latest release, which the commands below download;
+  until the first milestone, Latest is the newest `build-<sha7>`.
+- **`build-<sha7>`: every promotion to `main`**, named by its commit. `anvil self-update` follows these, not the
+  milestones, so it also moves a milestone install to the newest build. `build-staging-<sha7>` prereleases come from
+  `staging`.
+
+Each release carries `anvil-aarch64-apple-darwin`, `anvil-x86_64-unknown-linux-gnu` and `SHA256SUMS`.
 
 ```sh
 gh release download --repo jirathip-dev/anvil --pattern 'anvil-aarch64-apple-darwin' --pattern SHA256SUMS
 shasum -a 256 -c --ignore-missing SHA256SUMS
 install -m 755 anvil-aarch64-apple-darwin ~/.local/bin/anvil
 anvil timer install          # run `anvil serve` as a user job (launchd or systemd) on 127.0.0.1:7781
-anvil self-update            # later: fetch, check and swap in the newest release, then restart the job
+anvil self-update            # later: fetch, check and swap in the newest build, then restart the job
 ```
 
 Or build from source with the Rust toolchain pinned in `rust-toolchain.toml`:
