@@ -604,6 +604,10 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    fn parse(line: &str) -> Result<Cmd, clap::Error> {
+        Cli::try_parse_from(line.split_whitespace()).map(|cli| cli.cmd)
+    }
+
     type CreateArgs = (Option<String>, Option<String>, Option<u64>, String, bool);
 
     fn parse_create(args: &[&str]) -> Result<CreateArgs> {
@@ -640,22 +644,8 @@ mod tests {
     #[test]
     fn pr_alias_with_repo_flag_issue_body_and_draft() -> Result<()> {
         let args = [
-            "anvil",
-            "pr",
-            "create",
-            "--repo",
-            "anvil",
-            "--head",
-            "drover/issue-1",
-            "--base",
-            "staging",
-            "--title",
-            "T",
-            "--body",
-            "Fixes #1",
-            "--issue",
-            "1",
-            "--draft",
+            "anvil", "pr", "create", "--repo", "anvil", "--head", "issue-1", "--base", "staging", "--title", "T",
+            "--body", "Fixes #1", "--issue", "1", "--draft",
         ];
         let (repo, flag, issue, body, draft) = parse_create(&args)?;
         assert_eq!(
@@ -753,25 +743,14 @@ mod tests {
 
     #[test]
     fn repos_protect_parses_settings_and_backfill() -> Result<()> {
-        let cli = Cli::try_parse_from([
-            "anvil",
-            "repos",
-            "protect",
-            "anvil",
-            "--branch",
-            "main",
-            "--branch",
-            "release/*",
-            "--require-check",
-            "gatekeeper",
-        ])?;
+        let protect = |rest: &str| parse(&format!("anvil repos protect {rest}"));
         let Cmd::Repos(ReposCmd::Protect {
             repo,
             branches,
             require_checks,
             all,
             ..
-        }) = cli.cmd
+        }) = protect("anvil --branch main --branch release/* --require-check gatekeeper")?
         else {
             anyhow::bail!("expected repos protect");
         };
@@ -780,56 +759,33 @@ mod tests {
             (branches, require_checks),
             (vec!["main".into(), "release/*".into()], vec!["gatekeeper".into()])
         );
-        assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all"]).is_ok());
-        assert!(Cli::try_parse_from(["anvil", "repos", "protect"]).is_err());
-        assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all", "--branch", "x"]).is_err());
-        let clear = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--no-protected-branches"])?;
-        assert!(matches!(
-            clear.cmd,
-            Cmd::Repos(ReposCmd::Protect {
-                no_protected_branches: true,
+        assert!(protect("--all").is_ok());
+        for (line, want) in [
+            ("anvil --no-protected-branches", (true, false, false)),
+            ("anvil --reject-co-authored-by", (false, true, false)),
+            ("anvil --no-reject-co-authored-by", (false, false, true)),
+        ] {
+            let Cmd::Repos(ReposCmd::Protect {
+                no_protected_branches,
+                reject_co_authored_by,
+                no_reject_co_authored_by,
                 ..
-            })
-        ));
-        assert!(Cli::try_parse_from([
-            "anvil",
-            "repos",
-            "protect",
-            "anvil",
-            "--no-protected-branches",
-            "--branch",
-            "x"
-        ])
-        .is_err());
-
-        let reject = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--reject-co-authored-by"])?;
-        assert!(matches!(
-            reject.cmd,
-            Cmd::Repos(ReposCmd::Protect {
-                reject_co_authored_by: true,
-                no_reject_co_authored_by: false,
-                ..
-            })
-        ));
-        let allow = Cli::try_parse_from(["anvil", "repos", "protect", "anvil", "--no-reject-co-authored-by"])?;
-        assert!(matches!(
-            allow.cmd,
-            Cmd::Repos(ReposCmd::Protect {
-                reject_co_authored_by: false,
-                no_reject_co_authored_by: true,
-                ..
-            })
-        ));
-        assert!(Cli::try_parse_from([
-            "anvil",
-            "repos",
-            "protect",
-            "anvil",
-            "--reject-co-authored-by",
-            "--no-reject-co-authored-by"
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from(["anvil", "repos", "protect", "--all", "--reject-co-authored-by"]).is_err());
+            }) = protect(line)?
+            else {
+                anyhow::bail!("expected repos protect");
+            };
+            let got = (no_protected_branches, reject_co_authored_by, no_reject_co_authored_by);
+            assert_eq!(got, want, "{line}");
+        }
+        for refused in [
+            "",
+            "--all --branch x",
+            "anvil --no-protected-branches --branch x",
+            "anvil --reject-co-authored-by --no-reject-co-authored-by",
+            "--all --reject-co-authored-by",
+        ] {
+            assert!(protect(refused).is_err(), "{refused}");
+        }
         Ok(())
     }
 
@@ -860,13 +816,12 @@ mod tests {
 
     #[test]
     fn prs_create_requires_repo_and_head() {
-        let no_repo = ["anvil", "prs", "create", "--head", "h", "--base", "b", "--title", "T"];
-        assert!(Cli::try_parse_from(no_repo).is_err());
-        let both = [
-            "anvil", "prs", "create", "a", "--repo", "b", "--head", "h", "--base", "b", "--title", "T",
-        ];
-        assert!(Cli::try_parse_from(both).is_err());
-        let no_head = ["anvil", "prs", "create", "a", "--base", "b", "--title", "T"];
-        assert!(Cli::try_parse_from(no_head).is_err());
+        for refused in [
+            "--head h --base b --title T",
+            "a --repo b --head h --base b --title T",
+            "a --base b --title T",
+        ] {
+            assert!(parse(&format!("anvil prs create {refused}")).is_err(), "{refused}");
+        }
     }
 }

@@ -36,6 +36,23 @@ Every promotion to `main` is released as `build-<sha7>`. The owner also picks mi
 
 The release workflow refuses a tag that is not on `main`, does not match the crate version or has no changelog section.
 
+## macOS signing
+
+For `build-<sha7>` and `v0.x.y` releases, `scripts/release-sign.sh` signs the macOS binary with the owner's Developer ID
+Application certificate, notarizes it and verifies the result before `SHA256SUMS` is made. `build-staging-<sha7>`
+prereleases stay unsigned. The signing step reads five GitHub Actions secrets, which this repository must be given:
+
+| Name | What |
+|---|---|
+| `MACOS_CERT_P12` | the Developer ID Application certificate and key, a base64 `.p12` |
+| `MACOS_CERT_PASSWORD` | that file's password |
+| `ASC_API_KEY_P8` | the App Store Connect API key, a base64 `.p8` |
+| `ASC_API_KEY_ID` | its key id |
+| `ASC_API_ISSUER_ID` | its issuer id |
+
+If a secret is missing, or signing or notarizing fails, nothing is published and `anvil self-update` keeps the installed
+version. Fix the cause and re-run the failed jobs of that run.
+
 ## Pull requests
 
 - Only when invited (see above). Open the PR against `staging`; `main` is reached by promotion.

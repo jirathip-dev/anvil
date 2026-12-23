@@ -167,3 +167,15 @@ anvil self-update [--channel main|staging] [--tag TAG] [--dry-run] [--force] [--
   is the release's, unless `--force`.
 - `--ui-dir` also installs the newest `anvil-ui-dist.tar.gz` from `jirathip-dev/anvil-ui` into that directory
   (`index.html` at the tarball's root or under one leading `dist/`).
+
+### macOS signature
+
+The `anvil-aarch64-apple-darwin` of each `build-<sha7>` and `v0.x.y` release is signed with a Developer ID Application
+certificate (hardened runtime, identifier `anvil`) and notarized by Apple. The identity stays the same from build to
+build. Releases made before signing was added and `build-staging-<sha7>` prereleases have only an ad-hoc signature,
+which is tied to one build, so macOS may ask for a privacy permission again after an update to one of them. To check:
+
+```sh
+codesign -dvv ~/.local/bin/anvil                                   # Identifier=anvil, Authority=Developer ID Application
+codesign -v -R=notarized --check-notarization ~/.local/bin/anvil   # silent when notarized
+```

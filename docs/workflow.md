@@ -46,9 +46,9 @@ flowchart TD
 7. **Promote.** The candidate is a snapshot: one `staging` commit whose `ci.yml` and `nightly.yml` runs are green on
    GitHub. It goes to `main` through a pull request from `promotion/<sha>`, and the owner approves that exact commit
    against the current `main`. Drover prepares the snapshot. `staging` can move on in the meantime.
-8. **Release.** GitHub Actions builds the binaries and their `SHA256SUMS`. `anvil self-update` checks the sums before
-   it swaps the binary. The owner can also tag a commit on `main` as a
-   [milestone release](../CONTRIBUTING.md#milestone-releases).
+8. **Release.** GitHub Actions builds the binaries, signs and notarizes the macOS one (not for `staging` prereleases),
+   then makes `SHA256SUMS`. `anvil self-update` checks the sums before it swaps the binary. The owner can also tag a
+   commit on `main` as a [milestone release](../CONTRIBUTING.md#milestone-releases).
 
 Step 7 is the guarded promotion, which a repo opts into with a `promotion.json`; see
 [guarded staging snapshots](../README.md#guarded-staging-snapshots). Without it, anvil does not look at the GitHub runs:

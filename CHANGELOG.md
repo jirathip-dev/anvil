@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The macOS binary of `build-<sha7>` and `v0.x.y` releases is signed with a Developer ID certificate (hardened runtime,
+  identifier `anvil`) and notarized, before `SHA256SUMS` is made. `build-staging-<sha7>` prereleases stay unsigned
+  (#103).
 - Milestone releases: a `v0.x.y` tag on `main` publishes a release with that version's changelog section as its notes,
   and the newest one is GitHub's Latest. `build-<sha7>` releases continue, and `anvil self-update` still follows them
   (#96).

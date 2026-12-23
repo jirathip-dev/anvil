@@ -714,19 +714,25 @@ mod tests {
         Ok(fs::read(out)?)
     }
 
-    #[test]
-    fn ui_dist_is_swapped_in_whole_and_skipped_when_current() -> Result<()> {
-        let dir = temp("ui")?;
+    fn live_ui(name: &str, tag: &str, files: &[(&str, &str)]) -> Result<(PathBuf, PathBuf, Plan, Fake)> {
+        let dir = temp(name)?;
         let ui = dir.join("dist");
         fs::create_dir_all(&ui)?;
         fs::write(ui.join("index.html"), "old")?;
         let mut p = plan(&dir);
         p.current = Some(SHA.to_owned());
         p.ui_dir = Some(ui.clone());
-        let tgz = tarball(&dir, &[("index.html", "new"), ("app.js", "js")])?;
+        let tgz = tarball(&dir, files)?;
         let fake = Fake::default()
             .release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET])
-            .release("o/anvil-ui", "build-ddddddd", &[(UI_ASSET, tgz)], &[UI_ASSET]);
+            .release("o/anvil-ui", tag, &[(UI_ASSET, tgz)], &[UI_ASSET]);
+        Ok((dir, ui, p, fake))
+    }
+
+    #[test]
+    fn ui_dist_is_swapped_in_whole_and_skipped_when_current() -> Result<()> {
+        let files = [("index.html", "new"), ("app.js", "js")];
+        let (dir, ui, p, fake) = live_ui("ui", "build-ddddddd", &files)?;
         let out = pass(&fake, &p)?;
         assert!(!out.swapped);
         assert!(out
@@ -867,20 +873,8 @@ mod tests {
 
     #[test]
     fn ui_without_index_html_keeps_the_live_dist() -> Result<()> {
-        let dir = temp("uibad")?;
-        let ui = dir.join("dist");
-        fs::create_dir_all(&ui)?;
-        fs::write(ui.join("index.html"), "old")?;
-        let mut p = plan(&dir);
-        p.current = Some(SHA.to_owned());
-        p.ui_dir = Some(ui.clone());
-        let tgz = tarball(&dir, &[("other.html", "x")])?;
-        let fake = Fake::default().release("o/anvil", TAG, &[], &[]).release(
-            "o/anvil-ui",
-            "build-ddddddd",
-            &[(UI_ASSET, tgz)],
-            &[UI_ASSET],
-        );
+        let files = [("other.html", "x")];
+        let (dir, ui, p, fake) = live_ui("uibad", "build-ddddddd", &files)?;
         let err = pass(&fake, &p).err().context("refused")?;
         assert!(err.to_string().contains("no index.html"), "{err}");
         assert_eq!(fs::read_to_string(ui.join("index.html"))?, "old");
@@ -913,20 +907,8 @@ mod tests {
 
     #[test]
     fn a_ui_tarball_with_a_leading_dist_dir_is_unpacked_without_it() -> Result<()> {
-        let dir = temp("uidist")?;
-        let ui = dir.join("dist");
-        fs::create_dir_all(&ui)?;
-        fs::write(ui.join("index.html"), "old")?;
-        let mut p = plan(&dir);
-        p.current = Some(SHA.to_owned());
-        p.ui_dir = Some(ui.clone());
-        let tgz = tarball(&dir, &[("dist/index.html", "new"), ("dist/@/app.js", "js")])?;
-        let fake = Fake::default().release("o/anvil", TAG, &[], &[]).release(
-            "o/anvil-ui",
-            "build-66a4faf",
-            &[(UI_ASSET, tgz)],
-            &[UI_ASSET],
-        );
+        let files = [("dist/index.html", "new"), ("dist/@/app.js", "js")];
+        let (dir, ui, p, fake) = live_ui("uidist", "build-66a4faf", &files)?;
         let out = pass(&fake, &p)?;
         assert!(out
             .lines

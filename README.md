@@ -58,7 +58,9 @@ against the release's `SHA256SUMS` and then kept current by `anvil self-update`.
   milestones, so it also moves a milestone install to the newest build. `build-staging-<sha7>` prereleases come from
   `staging`.
 
-Each release carries `anvil-aarch64-apple-darwin`, `anvil-x86_64-unknown-linux-gnu` and `SHA256SUMS`.
+Each release carries `anvil-aarch64-apple-darwin`, `anvil-x86_64-unknown-linux-gnu` and `SHA256SUMS`. The macOS binary
+of a milestone or a `main` build is signed with a Developer ID certificate and notarized; `build-staging-<sha7>`
+prereleases are not. [Check a signature](docs/commands.md#macos-signature).
 
 ```sh
 gh release download --repo jirathip-dev/anvil --pattern 'anvil-aarch64-apple-darwin' --pattern SHA256SUMS

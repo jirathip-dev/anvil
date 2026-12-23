@@ -877,6 +877,17 @@ mod tests {
         Ok(())
     }
 
+    type Diverged = (PathBuf, PathBuf, PathBuf, Repo, String, String);
+
+    fn diverged(tag: &str) -> Result<Diverged> {
+        let (base, forge) = fixture(tag)?;
+        let git_dir = forge.join("demo.git");
+        let repo = Repo::open(&forge, "demo")?;
+        let (main_sha, feat_sha) = (repo.resolve_commit("main")?, repo.resolve_commit("feat/x")?);
+        assert_ne!(main_sha, feat_sha);
+        Ok((base, forge, git_dir, repo, main_sha, feat_sha))
+    }
+
     fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
         let base = temp_base(tag);
         let forge = base.join("forge");
@@ -1216,12 +1227,7 @@ mod tests {
 
     #[test]
     fn ambiguous_default_ref_round_trips_through_browse_and_peels_annotated_tags() -> Result<()> {
-        let (base, forge) = fixture("ambig-default-browse")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
-        assert_ne!(main_sha, feat_sha);
+        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("ambig-default-browse")?;
 
         git(&git_dir, &["update-ref", "refs/heads/release", &feat_sha])?;
         git(
@@ -1282,12 +1288,7 @@ mod tests {
 
     #[test]
     fn remote_and_custom_refs_do_not_hijack_branch_directory_browse_urls() -> Result<()> {
-        let (base, forge) = fixture("remote-ref-hijack")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
-        assert_ne!(main_sha, feat_sha);
+        let (base, forge, git_dir, _, main_sha, feat_sha) = diverged("remote-ref-hijack")?;
 
         let short_sha = main_sha.get(..7).ok_or_else(|| anyhow!("short sha"))?;
         git(&git_dir, &["update-ref", "refs/remotes/main/src", &feat_sha])?;
@@ -1339,12 +1340,7 @@ mod tests {
 
     #[test]
     fn sha_shaped_default_branch_round_trips_through_browse() -> Result<()> {
-        let (base, forge) = fixture("sha-default-browse")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
-        assert_ne!(main_sha, feat_sha);
+        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("sha-default-browse")?;
 
         let sha_branch = format!("refs/heads/{main_sha}");
         git(&git_dir, &["update-ref", &sha_branch, &feat_sha])?;
@@ -1404,12 +1400,7 @@ mod tests {
 
     #[test]
     fn qualified_ref_aliases_do_not_hijack_branch_paths() -> Result<()> {
-        let (base, forge) = fixture("branch-path-precedence")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
-        assert_ne!(main_sha, feat_sha);
+        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("branch-path-precedence")?;
 
         for (refname, sha) in [
             ("refs/heads/heads", main_sha.as_str()),
@@ -1485,12 +1476,7 @@ mod tests {
 
     #[test]
     fn remote_default_ref_round_trips_through_browse() -> Result<()> {
-        let (base, forge) = fixture("remote-default-browse")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
-        assert_ne!(main_sha, feat_sha);
+        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("remote-default-browse")?;
 
         for (full_ref, expected) in [
             ("refs/remotes/origin/topic", "remotes/origin/topic"),
@@ -1515,13 +1501,8 @@ mod tests {
 
     #[test]
     fn sha_browse_urls_preserve_precedence_over_custom_ref_aliases() -> Result<()> {
-        let (base, forge) = fixture("sha-custom-ref-precedence")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
+        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("sha-custom-ref-precedence")?;
         let short_sha = main_sha.get(..7).ok_or_else(|| anyhow!("short sha"))?;
-        assert_ne!(main_sha, feat_sha);
 
         let full_custom = format!("refs/{main_sha}/src");
         let short_custom = format!("refs/{short_sha}/src");
@@ -1549,12 +1530,7 @@ mod tests {
 
     #[test]
     fn advertised_full_default_ref_round_trips_when_refs_branch_exists() -> Result<()> {
-        let (base, forge) = fixture("refs-branch-shadow")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
-        assert_ne!(main_sha, feat_sha);
+        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("refs-branch-shadow")?;
 
         for (refname, sha) in [
             ("refs/heads/main", feat_sha.as_str()),
@@ -1641,12 +1617,7 @@ mod tests {
 
     #[test]
     fn descendant_collisions_promote_advertised_default_refs_and_preserve_browse_urls() -> Result<()> {
-        let (base, forge) = fixture("descendant-ref-collisions")?;
-        let git_dir = forge.join("demo.git");
-        let repo = Repo::open(&forge, "demo")?;
-        let main_sha = repo.resolve_commit("main")?;
-        let feat_sha = repo.resolve_commit("feat/x")?;
-        assert_ne!(main_sha, feat_sha);
+        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("descendant-ref-collisions")?;
 
         for (refname, sha) in [
             ("refs/heads/release", feat_sha.as_str()),
