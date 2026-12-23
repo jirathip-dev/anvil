@@ -98,37 +98,15 @@ mod tests {
 
         assert_eq!(get(&app, "/api/v1/health").await?.0, StatusCode::OK);
 
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": {}
-        });
+        let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+        let mut request = json_request("POST", "/mcp", &payload)?;
+        assert_eq!(send(&app, request).await?.0, StatusCode::UNAUTHORIZED);
 
-        let unauth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/mcp")
-                    .header("content-type", "application/json")
-                    .body(Body::from(payload.to_string()))?,
-            )
-            .await?;
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-
-        let authed = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/mcp")
-                    .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::from(payload.to_string()))?,
-            )
-            .await?;
-        assert_eq!(authed.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(authed.into_body(), 1024 * 64).await?;
+        request = json_request("POST", "/mcp", &payload)?;
+        let bearer = format!("Bearer {token}").parse()?;
+        request.headers_mut().insert("authorization", bearer);
+        let (status, _, bytes) = send(&app, request).await?;
+        assert_eq!(status, StatusCode::OK);
         let body: Value = serde_json::from_slice(&bytes)?;
         let tools = body
             .pointer("/result/tools")
@@ -330,11 +308,21 @@ mod tests {
         if let Some(tag) = if_none_match {
             req = req.header("if-none-match", tag);
         }
-        let resp = app.clone().oneshot(req.body(Body::empty())?).await?;
+        send(app, req.body(Body::empty())?).await
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
+        let resp = app.clone().oneshot(req).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
         Ok((status, headers, bytes.to_vec()))
+    }
+
+    fn json_request(method: &str, uri: &str, payload: &Value) -> Result<Request<Body>> {
+        let req = Request::builder().method(method).uri(uri);
+        let req = req.header("content-type", "application/json");
+        Ok(req.body(Body::from(payload.to_string()))?)
     }
 
     #[tokio::test]
@@ -422,18 +410,7 @@ mod tests {
     }
 
     async fn send_json(app: &axum::Router, method: &str, uri: &str, payload: &Value) -> Result<(StatusCode, Value)> {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(payload.to_string()))?,
-            )
-            .await?;
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
+        let (status, _, bytes) = send(app, json_request(method, uri, payload)?).await?;
         Ok((status, serde_json::from_slice(&bytes)?))
     }
 
@@ -441,6 +418,13 @@ mod tests {
         let (status, body) = send_json(app, method, uri, payload).await?;
         assert_eq!(status, StatusCode::OK, "{method} {uri} {payload}: {body}");
         Ok(body)
+    }
+
+    async fn open_pr(app: &axum::Router, payload: Value) -> Result<(Value, u64)> {
+        let pr = post_ok(app, "/api/v1/repos/demo/prs", &payload).await?;
+        let number = pr.get("number").and_then(Value::as_u64);
+        let number = number.ok_or_else(|| anyhow::anyhow!("expected PR number: {pr}"))?;
+        Ok((pr, number))
     }
 
     async fn post_ok(app: &axum::Router, uri: &str, payload: &Value) -> Result<Value> {
@@ -477,12 +461,8 @@ mod tests {
         ];
 
         for (payload, want) in cases {
-            let pr = post_ok(&app, "/api/v1/repos/demo/prs", &payload).await?;
+            let (pr, number) = open_pr(&app, payload).await?;
             assert_eq!(pr.get("issue").and_then(Value::as_u64), want);
-            let number = pr
-                .get("number")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| anyhow::anyhow!("expected PR number"))?;
             assert_eq!(svc.get_pr("demo", number)?.issue, want);
             svc.update_pr("demo", number, None, None, None, Some("closed"), "test")?;
         }
@@ -501,13 +481,9 @@ mod tests {
     async fn rest_pr_update_edits_title_and_body() -> Result<()> {
         let (_base, svc) = seeded_service("pr-update")?;
         let (app, _) = build_router(Arc::clone(&svc));
-        let pr = post_ok(
-            &app,
-            "/api/v1/repos/demo/prs",
-            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b", "body": "Fixes #3" }),
-        )
-        .await?;
-        let n = pr.get("number").and_then(Value::as_u64).unwrap_or_default();
+        let new_pr =
+            json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b", "body": "Fixes #3" });
+        let (_, n) = open_pr(&app, new_pr).await?;
         let uri = format!("/api/v1/repos/demo/prs/{n}");
 
         let body = "## For humans\n\nAdds b.\n";
@@ -570,22 +546,13 @@ mod tests {
         let (_base, svc) = seeded_service("pr-draft")?;
         let (app, _) = build_router(Arc::clone(&svc));
 
-        let ready_pr = post_ok(
-            &app,
-            "/api/v1/repos/demo/prs",
-            &json!({ "head_branch": "drover/issue-3", "base_branch": "staging", "title": "Ready" }),
-        )
-        .await?;
+        let ready = json!({ "head_branch": "drover/issue-3", "base_branch": "staging", "title": "Ready" });
+        let (ready_pr, _) = open_pr(&app, ready).await?;
         assert_eq!(ready_pr.get("draft"), Some(&json!(false)));
 
-        let draft_pr = post_ok(
-            &app,
-            "/api/v1/repos/demo/prs",
-            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": true }),
-        )
-        .await?;
+        let draft = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": true });
+        let (draft_pr, n) = open_pr(&app, draft).await?;
         assert_eq!(draft_pr.get("draft"), Some(&json!(true)));
-        let n = draft_pr.get("number").and_then(Value::as_u64).unwrap_or_default();
         let uri = format!("/api/v1/repos/demo/prs/{n}");
         let merge_uri = format!("{uri}/merge");
 
@@ -618,10 +585,9 @@ mod tests {
         let (app, _) = build_router(Arc::clone(&svc));
         let prs = "/api/v1/repos/demo/prs";
         let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "First" });
-        let number = |pr: &Value| pr.get("number").and_then(Value::as_u64).unwrap_or_default();
 
-        let first = post_ok(&app, prs, &new_pr).await?;
-        let first_uri = format!("{prs}/{}", number(&first));
+        let (_, first) = open_pr(&app, new_pr.clone()).await?;
+        let first_uri = format!("{prs}/{first}");
         let (s, dup) = post_json(&app, prs, &new_pr).await?;
         assert_eq!(s, StatusCode::CONFLICT, "{dup}");
         assert_eq!(
@@ -636,8 +602,8 @@ mod tests {
         assert_eq!(closed.get("merge_sha"), Some(&Value::Null));
         assert_eq!(get_json(&app, prs).await?, json!([]));
 
-        let second = post_ok(&app, prs, &new_pr).await?;
-        let second_uri = format!("{prs}/{}", number(&second));
+        let (_, second) = open_pr(&app, new_pr.clone()).await?;
+        let second_uri = format!("{prs}/{second}");
         let (s, e) = send_json(&app, "PATCH", &first_uri, &json!({ "state": "open" })).await?;
         assert_eq!(s, StatusCode::CONFLICT, "{e}");
 
@@ -720,11 +686,11 @@ mod tests {
     async fn mcp_pr_draft_create_toggle_and_block_merge() -> Result<()> {
         let (_base, svc) = seeded_service("mcp-draft")?;
 
-        let created = call_mcp_ok(
-            &svc,
-            "anvil_pr_create",
-            &json!({ "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": true }),
-        )?;
+        let draft = json!({
+            "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main",
+            "title": "WIP", "draft": true
+        });
+        let created = call_mcp_ok(&svc, "anvil_pr_create", &draft)?;
         assert_eq!(created.get("draft"), Some(&json!(true)));
         let n = created.get("number").and_then(Value::as_u64).unwrap_or_default();
         let listed = call_mcp_ok(&svc, "anvil_prs_list", &json!({ "repo": "demo" }))?;
@@ -823,27 +789,15 @@ mod tests {
         let stored_pr = svc.get_pr("demo", pr_n)?;
         assert_eq!((stored_pr.body.as_str(), stored_pr.draft), ("", false));
 
-        call_mcp_ok(
-            svc,
-            "anvil_pr_update",
-            &json!({ "repo": "demo", "number": pr_n, "body": "replacement" }),
-        )?;
+        let with_body = |body: Value| json!({ "repo": "demo", "number": pr_n, "body": body });
+        call_mcp_ok(svc, "anvil_pr_update", &with_body(json!("replacement")))?;
         assert_eq!(svc.get_pr("demo", pr_n)?.body, "replacement");
-        let cleared_only = call_mcp_ok(
-            svc,
-            "anvil_pr_update",
-            &json!({ "repo": "demo", "number": pr_n, "body": "" }),
-        )?;
+        let cleared_only = call_mcp_ok(svc, "anvil_pr_update", &with_body(json!("")))?;
         assert_eq!(cleared_only.get("body"), Some(&json!("")));
         assert_eq!(svc.get_pr("demo", pr_n)?.body, "");
 
         for bad_body in [json!(null), json!(123)] {
-            assert_mcp_err(
-                svc,
-                "anvil_pr_update",
-                &json!({ "repo": "demo", "number": pr_n, "body": bad_body }),
-                "`body` must be a string",
-            )?;
+            assert_mcp_err(svc, "anvil_pr_update", &with_body(bad_body), "`body` must be a string")?;
         }
         Ok(())
     }
@@ -923,9 +877,7 @@ mod tests {
                     let args = json!({ "repo": "demo", "number": 1, "state": sent });
                     call_mcp_ok(&svc, "anvil_issue_update", &args)?
                 } else {
-                    let (status, issue) = send_json(&app, "PATCH", uri, &json!({ "state": sent })).await?;
-                    assert_eq!(status, StatusCode::OK, "{issue}");
-                    issue
+                    send_ok(&app, "PATCH", uri, &json!({ "state": sent })).await?
                 };
                 assert_eq!(issue.get("state"), Some(&json!(stored)));
                 assert_eq!(issue.get("closed_at").is_some_and(Value::is_i64), stored == "closed");
@@ -969,23 +921,14 @@ mod tests {
     #[tokio::test]
     async fn pr_line_comments_over_http() -> Result<()> {
         let (_base, app) = seeded_app("pr-comments")?;
-        let pr = post_ok(
-            &app,
-            "/api/v1/repos/demo/prs",
-            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b" }),
-        )
-        .await?;
-        let n = pr.get("number").and_then(Value::as_u64).unwrap_or_default();
+        let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b" });
+        let (_, n) = open_pr(&app, new_pr).await?;
         let uri = format!("/api/v1/repos/demo/prs/{n}/comments");
 
         let general = post_ok(&app, &uri, &json!({ "author": "a", "body": "overall fine" })).await?;
         assert!(general.get("file_path").is_none(), "{general}");
-        let inline = post_ok(
-            &app,
-            &uri,
-            &json!({ "author": "b", "body": "why b?", "file_path": "src/a.rs", "line": 2, "side": "new" }),
-        )
-        .await?;
+        let inline = json!({ "author": "b", "body": "why b?", "file_path": "src/a.rs", "line": 2, "side": "new" });
+        let inline = post_ok(&app, &uri, &inline).await?;
         assert_eq!(inline.get("line"), Some(&json!(2)));
 
         let listed = get_json(&app, &uri).await?;
@@ -1040,6 +983,10 @@ mod tests {
         Ok((base, work, svc, server))
     }
 
+    fn assert_refused((pushed, stderr): (bool, String), want: &str) {
+        assert!(!pushed && stderr.contains(want), "expected `{want}`: {stderr}");
+    }
+
     fn git_try(dir: &std::path::Path, args: &[&str]) -> Result<(bool, String)> {
         let out = std::process::Command::new("git")
             .current_dir(dir)
@@ -1054,12 +1001,11 @@ mod tests {
     async fn smart_http_push_enforces_branch_protection() -> Result<()> {
         let (_base, work, svc, server) = serve_demo("protect").await?;
         let seeded = push_change(&work, "base")?;
-        let direct = push_change_try(&work, "direct")?;
-        assert!(!direct.0 && direct.1.contains("direct push"), "{}", direct.1);
+        assert_refused(push_change_try(&work, "direct")?, "direct push");
         git(&work, &["reset", "-q", "--hard", &seeded])?;
         git(&work, &["commit", "-q", "--amend", "-m", "rewritten"])?;
         let force = git_try(&work, &["push", "-q", "--force", "origin", "staging"])?;
-        assert!(!force.0 && force.1.contains("force-push"), "{}", force.1);
+        assert_refused(force, "force-push");
         assert_eq!(
             svc.get_protection("demo")?.protected_branches,
             ["main", "master", "staging"]
@@ -1068,15 +1014,11 @@ mod tests {
         git(&work, &["checkout", "-q", "-b", "drover/issue-9"])?;
         push_change(&work, "feature")?;
         let replace = git_try(&work, &["push", "origin", &format!("HEAD:refs/replace/{seeded}")])?;
-        assert!(
-            !replace.0 && replace.1.contains("only branches and tags"),
-            "{}",
-            replace.1
-        );
+        assert_refused(replace, "only branches and tags");
         let token = svc.rotate_owner_token("demo", "test")?;
         let opt = format!("anvil-owner-token={token}");
         let promoted = git_try(&work, &["push", "-q", "-o", &opt, "origin", "+HEAD:staging"])?;
-        assert!(!promoted.0 && promoted.1.contains("force-push"), "{}", promoted.1);
+        assert_refused(promoted, "force-push");
         git(&work, &["reset", "-q", "--hard", &seeded])?;
         std::fs::write(work.join("f.txt"), "hotfix")?;
         git(&work, &["commit", "-qam", "hotfix"])?;
@@ -1086,16 +1028,10 @@ mod tests {
         svc.set_protection("demo", None, None, Some(true), "test")?;
         git(&work, &["checkout", "-q", "-b", "drover/issue-37"])?;
         std::fs::write(work.join("f.txt"), "ai")?;
-        git(
-            &work,
-            &[
-                "commit",
-                "-qam",
-                "feat\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
-            ],
-        )?;
+        let message = "feat\n\nCo-Authored-By: Claude <noreply@anthropic.com>";
+        git(&work, &["commit", "-qam", message])?;
         let ai_push = git_try(&work, &["push", "-q", "origin", "HEAD"])?;
-        assert!(!ai_push.0 && ai_push.1.contains("AI Co-Authored-By"), "{}", ai_push.1);
+        assert_refused(ai_push, "AI Co-Authored-By");
 
         server.abort();
         Ok(())
@@ -1398,6 +1334,58 @@ mod tests {
         Ok(())
     }
 
+    fn git_traced(args: &[&str]) -> Result<String> {
+        let traces = ["GIT_TRACE_CURL", "GIT_TRACE_CURL_NO_DATA", "GIT_TRACE_PACKET"];
+        let mut cmd = std::process::Command::new("git");
+        let out = cmd.envs(traces.map(|name| (name, "1"))).args(args).output()?;
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        anyhow::ensure!(out.status.success(), "git {args:?}: {trace}");
+        Ok(trace)
+    }
+
+    fn move_branches(bare: &std::path::Path, tag: &str) -> Result<()> {
+        let identity = ["-c", "user.name=Agent", "-c", "user.email=agent@local"];
+        for n in 0..30 {
+            let message = format!("{tag} {n}");
+            let commit = ["commit-tree", "-p", "staging", "-m", &message, "staging^{tree}"];
+            let sha = git(bare, &[&identity[..], &commit].concat())?;
+            git(bare, &["update-ref", &format!("refs/heads/feat/{n}"), &sha])?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn smart_http_clones_and_fetches_many_branches_with_gzip_and_protocol_v2() -> Result<()> {
+        let (base, work, _svc, server) = serve_demo("many-branches").await?;
+        let remote = git(&work, &["remote", "get-url", "origin"])?;
+        let forge_repo = base.join("forge/demo.git");
+        push_change(&work, "base")?;
+        for round in ["clone", "fetch"] {
+            move_branches(&forge_repo, round)?;
+            let format = "--format=%(objectname) %(refname:lstrip=2)";
+            let want = git(&forge_repo, &["for-each-ref", format, "refs/heads"])?;
+            assert_eq!(want.lines().count(), 31);
+            for (version, v2) in [("0", false), ("2", true)] {
+                let config = format!("protocol.version={version}");
+                let clone = base.join(format!("clone-{version}"));
+                let path = clone.to_string_lossy();
+                let trace = match round {
+                    "clone" => git_traced(&["-c", &config, "clone", &remote, &path])?,
+                    _ => git_traced(&["-C", &path, "-c", &config, "fetch", "origin"])?,
+                };
+                assert!(trace.contains("Content-Encoding: gzip"), "not gzipped: {trace}");
+                assert_eq!(trace.contains("Git-Protocol: version=2"), v2, "{trace}");
+                assert_eq!(trace.contains("< version 2"), v2, "{trace}");
+                git(&clone, &["remote", "set-head", "origin", "--delete"])?;
+                let format = "--format=%(objectname) %(refname:lstrip=3)";
+                assert_eq!(git(&clone, &["for-each-ref", format, "refs/remotes/origin"])?, want);
+            }
+        }
+
+        server.abort();
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn seed_mergeable_pr(tag: &str, timeout: std::time::Duration) -> Result<(TempBase, Arc<AnvilService>, u64)> {
         let base = temp_base(tag);
@@ -1613,15 +1601,8 @@ mod tests {
             json!({"expected_head": null}),
             json!({"expected_head": head, "allow_main": true}),
         ] {
-            let res = app
-                .clone()
-                .oneshot(
-                    Request::post(uri)
-                        .header("content-type", "application/json")
-                        .body(Body::from(payload.to_string()))?,
-                )
-                .await?;
-            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let (status, _, _) = send(app, json_request("POST", uri, &payload)?).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         }
         for bad in ["", "abc123", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
             let (status, _) = post_json(app, uri, &json!({"expected_head": bad})).await?;

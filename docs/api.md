@@ -33,6 +33,7 @@ Requests go to `git http-backend` with the forge dir as its root, so every repo 
 and pushes run the repo's hooks, including [branch protection](commands.md#branch-protection). The daemon strips
 `ANVIL_INTERNAL_MERGE` and `ANVIL_OWNER_TOKEN` from its own environment before running git, so the only way to
 give the owner token over HTTP is `git push -o anvil-owner-token=<token>`. Request bodies are capped at 128 MiB.
+Gzipped request bodies (`Content-Encoding: gzip`) and Git protocol v2 (`Git-Protocol: version=2`) are supported.
 
 ## Repositories and protection
 

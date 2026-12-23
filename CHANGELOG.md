@@ -43,6 +43,9 @@ All notable changes to this project are documented here. The format follows
 - Serialize issue and PR creation and issue edits across processes sharing one database. Concurrent `anvil serve`, CLI
   and MCP writers could give an issue and a PR the same number, mixing their comments, fail with `UNIQUE constraint
   failed`, or overwrite each other's issue edits (#65).
+- Clone and fetch repos with many branches over Smart HTTP. Git gzips a large negotiation request, and anvil dropped the
+  `Content-Encoding` header, so the client failed with `the remote end hung up unexpectedly`. `Git-Protocol` is now
+  passed on too, so clients get protocol v2, and a large request body can no longer deadlock with git's output (#64).
 - Refuse an issue `state` other than `open` or `closed`, a blank issue `title`, and a new issue in a repo that does not
   exist (`404` over REST), so an issue cannot silently disappear. Issues already stored with another state stay
   readable and can be set to `open` or `closed` (#109).
