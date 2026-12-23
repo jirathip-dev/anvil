@@ -10,6 +10,7 @@ agents that work the issues: branches, pull requests, checks and merges all live
 [GitHub](https://github.com/jirathip-dev/anvil) is the public mirror and the release channel: `staging` and
 `main` are mirrored to it (leak-scanned by `anvil mirror`), and its release workflow publishes the binaries that
 `anvil self-update` installs. Issues opened on GitHub are read and carried over.
+The [workflow page](docs/workflow.md) shows every step in a diagram.
 
 ## Run the gates locally
 
