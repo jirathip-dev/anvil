@@ -128,7 +128,9 @@ Required checks (`--require-check`) are read from the checks recorded for the PR
 anvil mirror <repo> <remote-url> [--branch main] [--no-leak-check]
 ```
 
-Pushes `refs/heads/<branch>` to the remote. First it scans the branch for strings that look like GitHub, OpenAI,
+Pushes `refs/heads/<branch>` to the remote: an `https`, `http`, `ssh` or `file` URL, `[user@]host:path` or a local
+path. Anything else, such as an option, `ext::<command>` or a value with whitespace, is refused; write a space in a
+local path as `%20` in a `file://` URL. First it scans the branch for strings that look like GitHub, OpenAI,
 Anthropic, Slack or AWS access keys and PEM private keys, and refuses to push when any match. `--no-leak-check` skips
 the scan; use it only when you know why it matched.
 

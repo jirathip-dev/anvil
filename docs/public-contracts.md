@@ -33,6 +33,13 @@ apart, so `DEMO` would act on `demo` with default protection. Do not replace the
 `init_bare_repo` returns an existing repo of the same spelling unchanged and refuses a name that matches another entry
 when case is ignored, on every platform.
 
+**Branch names and mirror remotes**
+
+Every function here that puts a branch name in a git command calls `validate_branch_name` first. It accepts what git
+stores under `refs/heads/`, except a leading `-`, which git allows in a pushed branch but reads as an option elsewhere.
+`mirror_push` accepts only the remotes `validate_remote_url` lists, and also sets `GIT_ALLOW_PROTOCOL`, because a named
+remote or `url.<base>.insteadOf` in the git config can still turn an accepted value into an `ext::` command.
+
 **`merge_branch`**
 
 Merge `head_branch` into `base_branch` inside the bare repo, without a clone or a worktree.

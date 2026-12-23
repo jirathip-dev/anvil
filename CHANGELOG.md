@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Refuse option and command injection through mirror remotes and branch names. A mirror remote must now be an `https`,
+  `http`, `ssh` or `file` URL, `[user@]host:path` or a local path, with no whitespace: `--receive-pack=<cmd>` and
+  `ext::<cmd>` could run a command as the forge's user, over REST and MCP too. `git://` and other transports are
+  refused. Creating a repo, opening, diffing or merging a PR and mirroring refuse a branch name that starts with `-` or
+  is a revision expression such as `main^{tree}` (#63).
 - Match protected branches in any letter case. On a case-insensitive filesystem (the macOS default) a push to
   `refs/heads/MAIN` or `refs/HEADS/main` could rewrite or delete `main` without the owner token. The hook now also
   refuses a branch that differs only by case from an existing one, or that the filesystem opens as the same file (such

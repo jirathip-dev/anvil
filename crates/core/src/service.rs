@@ -451,6 +451,7 @@ impl AnvilService {
         actor: &str,
     ) -> Result<PullRequest> {
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
+        git::validate_branch_name(base_branch)?;
         let issue = match issue {
             Some(number) => Some(self.get_issue(repo, number)?.number),
             None => extract_issue_refs(body, repo)

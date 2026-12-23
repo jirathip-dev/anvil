@@ -118,7 +118,8 @@ curl -s -X POST http://127.0.0.1:7781/api/v1/repos/demo/prs \
 | --- | --- | --- | --- |
 | `POST` | `/api/v1/repos/{repo}/mirror` | `{"remote_url", "branch"?, "leak_check"?}` | `{"sha"}` |
 
-`branch` defaults to `main` and `leak_check` to `true`; see [Mirrors](commands.md#mirrors).
+`branch` defaults to `main` and `leak_check` to `true`. A `remote_url` or `branch` that git could read as an option or a
+command is refused with `400`; see [Mirrors](commands.md#mirrors).
 
 ## Browsing (read only)
 

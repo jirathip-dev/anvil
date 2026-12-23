@@ -163,6 +163,50 @@ fn is_valid_branch_name(branch: &[u8]) -> bool {
     has_valid_git_ref_chars_and_components(branch)
 }
 
+pub(crate) fn validate_branch_name(branch: &str) -> Result<()> {
+    if branch.starts_with('-') || !is_valid_branch_name(branch.as_bytes()) {
+        bail!("invalid branch name {branch:?}");
+    }
+    Ok(())
+}
+
+const REMOTE_SCHEMES: [&str; 4] = ["https", "http", "ssh", "file"];
+
+fn validate_remote_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.starts_with('-') {
+        bail!("invalid remote url: it is empty or starts with `-`");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid remote url: it contains whitespace or control characters");
+    }
+    let after_scheme = url.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if after_scheme.starts_with("::") {
+        bail!("invalid remote url: `<transport>::<address>` remotes are not allowed");
+    }
+    let host = if let Some((scheme, rest)) = url.split_once("://") {
+        if !REMOTE_SCHEMES.contains(&scheme) {
+            bail!(
+                "invalid remote url: the scheme must be one of {}",
+                REMOTE_SCHEMES.join(", ")
+            );
+        }
+        if scheme == "file" {
+            return Ok(());
+        }
+        rest.split('/').next().unwrap_or_default()
+    } else {
+        match url.split_once(':') {
+            Some((host, _)) if !host.contains('/') => host,
+            _ => return Ok(()),
+        }
+    };
+    let name = host.rsplit('@').next().unwrap_or_default();
+    if name.is_empty() || name.starts_with('-') || host.starts_with('-') {
+        bail!("invalid remote url: the host is missing or starts with `-`");
+    }
+    Ok(())
+}
+
 fn is_valid_symlink_ref_target(target: &[u8]) -> bool {
     target.starts_with(b"refs/") && is_valid_git_refname(target, false)
 }
@@ -1725,6 +1769,12 @@ pub fn list_bare_repos(forge_dir: &Path) -> Result<Vec<BareRepo>> {
 }
 
 pub fn init_bare_repo(forge_dir: &Path, name: &str, default_branch: &str) -> Result<PathBuf> {
+    let branch = if default_branch.is_empty() {
+        "main"
+    } else {
+        default_branch
+    };
+    validate_branch_name(branch)?;
     std::fs::create_dir_all(forge_dir)?;
     match bare_path(forge_dir, name) {
         Err(e) if e.is::<RepoNotFound>() => {}
@@ -1735,12 +1785,7 @@ pub fn init_bare_repo(forge_dir: &Path, name: &str, default_branch: &str) -> Res
         bail!("cannot create repo `{name}`: `{taken}` already exists and repo names must differ by more than case");
     }
     let path = forge_dir.join(dir_name);
-    let branch = if default_branch.is_empty() {
-        "main"
-    } else {
-        default_branch
-    };
-    let _ = run_git(&["init", "--bare", "-b", branch, &path.to_string_lossy()], None)?;
+    let _ = run_git(&["init", "--bare", "-b", branch, "--", &path.to_string_lossy()], None)?;
     drop(run_git(
         &[
             "--git-dir",
@@ -1782,9 +1827,7 @@ pub(crate) fn resolve_branch_heads<'a>(
 /// Resolve `refs/heads/{branch}` to its commit SHA (pure Rust on `files` repos; `git show-ref --verify` fallback on non-`files` backends such as `reftable`).
 pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;
-    if !is_valid_branch_name(branch.as_bytes()) {
-        bail!("invalid branch name `{branch}`");
-    }
+    validate_branch_name(branch)?;
     let cfg = read_repo_config(&bare)?;
     let object_format = cfg.object_format()?;
     if uses_non_files_ref_storage_with_config(&bare, &cfg) {
@@ -1798,6 +1841,8 @@ pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<Str
 /// The unified diff `base...head`, in a fixed format whatever the repo's or user's git config says: no colour, no external diff tool or textconv, and `a/` / `b/` path prefixes (which `diff_lines` relies on to anchor comments).
 pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<String> {
     let repo_dir = bare_path(forge_dir, repo)?;
+    validate_branch_name(base)?;
+    validate_branch_name(head)?;
     let range = format!("refs/heads/{base}...refs/heads/{head}");
     run_git(
         &[
@@ -1809,7 +1854,9 @@ pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<S
             "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            "--end-of-options",
             &range,
+            "--",
         ],
         None,
     )
@@ -1923,6 +1970,7 @@ pub(crate) fn ai_coauthor_commits(
     head_sha: &str,
 ) -> Result<Vec<String>> {
     let bare = bare_path(forge_dir, repo)?;
+    validate_branch_name(base_branch)?;
     let range = format!("refs/heads/{base_branch}..{head_sha}");
     let log = run_git(
         &[
@@ -1931,7 +1979,9 @@ pub(crate) fn ai_coauthor_commits(
             "log",
             "-z",
             "--format=%h%x1f%B",
+            "--end-of-options",
             &range,
+            "--",
         ],
         None,
     )?;
@@ -1989,6 +2039,8 @@ pub fn merge_branch(
     extra_push_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;
+    validate_branch_name(head_branch)?;
+    validate_branch_name(base_branch)?;
     let ident = identity.env();
     let base_sha = resolve_base(&bare, base_branch)?;
     ensure_head(&bare, head_branch, expected_head)?;
@@ -2092,27 +2144,30 @@ fn commit_squash(bare: &Path, base_sha: &str, head: &str, subject: &str, ident: 
         bail!("no changes to squash");
     }
     let range = format!("{base_sha}..{head}");
-    let log = run_git(&["log", "--reverse", "--format=%B%x00", &range], Some(bare))?;
+    let log = run_git(
+        &["log", "--reverse", "--format=%B%x00", "--end-of-options", &range, "--"],
+        Some(bare),
+    )?;
     let commits: Vec<&str> = log.split('\0').collect();
     commit_tree(bare, &tree, &[base_sha], &squash_message(subject, &commits), ident)
 }
 
 fn resolve_base(bare: &Path, branch: &str) -> Result<String> {
     let full = format!("refs/heads/{branch}");
-    if let Ok(target) = run_git(&["symbolic-ref", "-q", &full], Some(bare)) {
+    if let Ok(target) = run_git(&["symbolic-ref", "-q", "--", &full], Some(bare)) {
         bail!(
             "base branch `{branch}` is a symbolic ref to `{}`, refusing to merge",
             target.trim()
         );
     }
-    let sha = run_git(&["show-ref", "--verify", "--hash", &full], Some(bare))
+    let sha = run_git(&["show-ref", "--verify", "--hash", "--", &full], Some(bare))
         .with_context(|| format!("base branch `{branch}` does not exist"))?;
     Ok(sha.trim().to_string())
 }
 
 fn ensure_head(bare: &Path, head_branch: &str, expected_head: &str) -> Result<()> {
     let full = format!("refs/heads/{head_branch}");
-    let live = run_git(&["show-ref", "--verify", "--hash", &full], Some(bare)).map_err(|err| {
+    let live = run_git(&["show-ref", "--verify", "--hash", "--", &full], Some(bare)).map_err(|err| {
         anyhow::Error::new(HeadChanged).context(format!("head branch `{head_branch}` is unavailable: {err:#}"))
     })?;
     if live.trim() != expected_head {
@@ -2190,10 +2245,10 @@ fn push_internal(
     let target = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={target}:{base_sha}");
     let refspec = format!("{sha}^{{commit}}:{target}");
-    let Err(err) = run_git_env(&["push", "--no-verify", &lease, ".", &refspec], Some(bare), &env) else {
+    let Err(err) = run_git_env(&["push", "--no-verify", &lease, "--", ".", &refspec], Some(bare), &env) else {
         return Ok(());
     };
-    let live = run_git(&["show-ref", "--verify", "--hash", &target], Some(bare)).ok();
+    let live = run_git(&["show-ref", "--verify", "--hash", "--", &target], Some(bare)).ok();
     if format!("{err:#}").contains("(stale info)") || live.as_deref().map(str::trim) != Some(base_sha) {
         return Err(anyhow::Error::new(BaseMoved).context(format!(
             "`{branch}` moved or was deleted during the merge, retry: {err:#}"
@@ -2241,6 +2296,7 @@ const LEAK_RULES: &[LeakRule] = &[
 /// Scan a tree or branch head for obvious secret leaks before mirroring to an external remote.
 pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<String>> {
     let bare = bare_path(forge_dir, repo)?;
+    validate_branch_name(branch)?;
     let rev = format!("refs/heads/{branch}");
     let mut hits = Vec::new();
     for rule in LEAK_RULES {
@@ -2275,8 +2331,11 @@ pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<Str
     Ok(hits)
 }
 
+/// Push `branch` to `remote_url` (`https`, `http`, `ssh` or `file` URL, `[user@]host:path` or a local path), after an optional leak scan.
 pub fn mirror_push(forge_dir: &Path, repo: &str, remote_url: &str, branch: &str, leak_check: bool) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;
+    validate_remote_url(remote_url)?;
+    validate_branch_name(branch)?;
     if leak_check {
         let hits = check_leaks(forge_dir, repo, branch)?;
         if !hits.is_empty() {
@@ -2287,9 +2346,10 @@ pub fn mirror_push(forge_dir: &Path, repo: &str, remote_url: &str, branch: &str,
         }
     }
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let _ = run_git(
-        &["--git-dir", &bare.to_string_lossy(), "push", remote_url, &refspec],
+    let _ = run_git_env(
+        &["--git-dir", &bare.to_string_lossy(), "push", "--", remote_url, &refspec],
         None,
+        &[("GIT_ALLOW_PROTOCOL", REMOTE_SCHEMES.join(":"))],
     )?;
     branch_head_sha(forge_dir, repo, branch)
 }
@@ -2428,6 +2488,14 @@ mod tests {
         }
     }
 
+    fn host(key: &str) -> Option<String> {
+        match key {
+            "user.name" => Some("Host Name\n".into()),
+            "user.email" => Some("host@example.com\n".into()),
+            _ => None,
+        }
+    }
+
     #[test]
     fn identity_prefers_env_then_global_config_then_fallback() {
         let none = |_: &str| None;
@@ -2436,20 +2504,12 @@ mod tests {
             COMMIT_EMAIL_ENV => Some("env@example.com".to_string()),
             _ => None,
         };
-        let global = |k: &str| match k {
-            "user.name" => Some("Host Name\n".to_string()),
-            "user.email" => Some("host@example.com\n".to_string()),
-            _ => None,
-        };
         let id = |name: &str, email: &str| CommitIdentity {
             name: name.into(),
             email: email.into(),
         };
-        assert_eq!(CommitIdentity::resolve(env, global), id("Env Name", "env@example.com"));
-        assert_eq!(
-            CommitIdentity::resolve(none, global),
-            id("Host Name", "host@example.com")
-        );
+        assert_eq!(CommitIdentity::resolve(env, host), id("Env Name", "env@example.com"));
+        assert_eq!(CommitIdentity::resolve(none, host), id("Host Name", "host@example.com"));
         assert_eq!(CommitIdentity::resolve(none, none), id("anvil", "anvil@local"));
         let partial = |k: &str| (k == COMMIT_EMAIL_ENV).then(|| "e@x".to_string());
         let blank = |k: &str| (k == "user.name").then(|| "  ".to_string());
@@ -2459,42 +2519,22 @@ mod tests {
     #[test]
     fn identity_fallback_warning_fires_when_either_field_falls_back() {
         let none = |_: &str| None;
-        let global = |k: &str| match k {
-            "user.name" => Some("Host Name\n".to_string()),
-            "user.email" => Some("host@example.com\n".to_string()),
-            _ => None,
-        };
-        let only_name = |k: &str| (k == "user.name").then(|| "Host Name".to_string());
-        let only_email = |k: &str| (k == "user.email").then(|| "host@example.com".to_string());
+        assert_eq!(CommitIdentity::resolve(none, host).fallback_warning(), None);
 
-        assert_eq!(CommitIdentity::resolve(none, global).fallback_warning(), None);
-
-        let full_fallback = CommitIdentity::resolve(none, none);
-        let warn = full_fallback.fallback_warning();
-        assert!(
-            warn.as_deref().is_some_and(|w| {
-                w.contains("anvil <anvil@local>") && w.contains(COMMIT_NAME_ENV) && w.contains("user.name")
-            }),
-            "unexpected warning: {warn:?}"
-        );
-
-        let email_fallback = CommitIdentity::resolve(none, only_name);
-        assert!(
-            email_fallback
-                .fallback_warning()
-                .as_deref()
-                .is_some_and(|w| w.contains("Host Name <anvil@local>")),
-            "expected warning on email fallback"
-        );
-
-        let name_fallback = CommitIdentity::resolve(none, only_email);
-        assert!(
-            name_fallback
-                .fallback_warning()
-                .as_deref()
-                .is_some_and(|w| w.contains("anvil <host@example.com>")),
-            "expected warning on name fallback"
-        );
+        let warn = CommitIdentity::resolve(none, none)
+            .fallback_warning()
+            .unwrap_or_default();
+        for part in ["anvil <anvil@local>", COMMIT_NAME_ENV, "user.name"] {
+            assert!(warn.contains(part), "unexpected warning: {warn}");
+        }
+        for (key, value, want) in [
+            ("user.name", "Host Name", "Host Name <anvil@local>"),
+            ("user.email", "host@example.com", "anvil <host@example.com>"),
+        ] {
+            let partial = CommitIdentity::resolve(none, |k| (k == key).then(|| value.to_string()));
+            let warn = partial.fallback_warning();
+            assert!(warn.is_some_and(|w| w.contains(want)), "expected `{want}`");
+        }
     }
 
     #[test]
@@ -2793,6 +2833,93 @@ mod tests {
         let sha = mirror_push(&fx.forge, "demo", &fx.remote_url(), "main", false)?;
         let remote_sha = run_git(&["--git-dir", &fx.remote_url(), "rev-parse", "refs/heads/main"], None)?;
         assert_eq!(sha, remote_sha.trim());
+        Ok(())
+    }
+
+    #[test]
+    fn remote_urls_are_limited_to_known_transports() {
+        let ok =
+            "https://user@example.com/demo.git http://127.0.0.1:7781/git/demo.git ssh://git@example.com:22/demo.git \
+                  ssh://git@[::1]/demo.git git@example.com:org/demo.git example.com:demo.git file:///srv/demo.git \
+                  /srv/demo.git ../demo.git ./a:b";
+        for url in ok.split_whitespace() {
+            assert!(validate_remote_url(url).is_ok(), "{url:?} should be accepted");
+        }
+        let bad =
+            "- --receive-pack=touch --exec=touch ext::touch EXT::touch fd::7 https::https://example.com/demo.git ::x \
+                   ext://touch git://example.com/demo.git HTTPS://example.com/demo.git https:///demo.git :x \
+                   ssh://-oProxyCommand=touch/x ssh://git@-oProxyCommand=touch/x git@-oProxyCommand=touch:x";
+        let spaced = [
+            "",
+            " /srv/demo.git",
+            "/srv/a b",
+            "https://example.com/a\nb",
+            "/srv/a\0b",
+        ];
+        for url in bad.split_whitespace().chain(spaced) {
+            assert!(validate_remote_url(url).is_err(), "{url:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn mirror_push_never_runs_a_command_from_the_remote() -> Result<()> {
+        let fx = LeakFixture::new("mirror-injection")?;
+        fx.commit_file("a.txt", "a\n")?;
+        let marker = fx.base.join("marker");
+        let ext = format!("ext::touch {}", marker.display());
+        let _ = fx.git_bare(&["config", "protocol.ext.allow", "always"])?;
+        let _ = fx.git_bare(&["config", "remote.sneaky.url", &ext])?;
+        let receive_pack = format!("--receive-pack=touch {}", marker.display());
+        for (url, want) in [
+            (receive_pack.as_str(), "invalid remote url"),
+            (&ext, "invalid remote url"),
+            ("sneaky", "transport 'ext' not allowed"),
+        ] {
+            let err = mirror_push(&fx.forge, "demo", url, "main", false).err();
+            assert!(err.is_some_and(|e| e.to_string().contains(want)), "{url}");
+            assert!(!marker.exists(), "{url} ran a command");
+        }
+        let file_url = format!("file://{}", fx.remote_url());
+        let sha = mirror_push(&fx.forge, "demo", &file_url, "main", true)?;
+        assert_eq!(sha, branch_head_sha(&fx.forge, "demo", "main")?);
+        Ok(())
+    }
+
+    #[test]
+    fn branch_arguments_refuse_options_and_revision_expressions() -> Result<()> {
+        let fx = LeakFixture::new("branch-args")?;
+        fx.commit_file("a.txt", "a\n")?;
+        let option = "--upload-pack=/srv/exec.sh";
+        let _ = run_git(
+            &["push", "-q", "origin", &format!("main:refs/heads/{option}")],
+            Some(&fx.work),
+        )?;
+        let (forge, remote) = (&fx.forge, fx.remote_url());
+        let sha = branch_head_sha(forge, "demo", "main")?;
+        let svc = crate::AnvilService::open_memory(forge.clone())?;
+        let open = |head: &str, base: &str| svc.create_pr("demo", None, head, base, "t", "", false, "test");
+        let who = CommitIdentity::resolve(|_| None, |_| None);
+        let merge = |head: &str, base: &str| merge_branch(forge, "demo", head, &sha, base, "t", &who, &[]);
+        for bad in [option, "main..refs/heads/main", "main^{tree}", "main~1", "a:b", "a\nb"] {
+            let results = [
+                branch_head_sha(forge, "demo", bad).map(drop),
+                init_bare_repo(forge, "other", bad).map(drop),
+                pr_diff(forge, "demo", bad, "main").map(drop),
+                pr_diff(forge, "demo", "main", bad).map(drop),
+                ai_coauthor_commits(forge, "demo", bad, &sha).map(drop),
+                merge(bad, "main").map(drop),
+                merge("main", bad).map(drop),
+                check_leaks(forge, "demo", bad).map(drop),
+                mirror_push(forge, "demo", &remote, bad, false).map(drop),
+                open(bad, "main").map(drop),
+                open("main", bad).map(drop),
+            ];
+            for (i, result) in results.into_iter().enumerate() {
+                let refused = result.is_err_and(|e| e.to_string().contains("invalid branch name"));
+                assert!(refused, "{bad:?} call {i}");
+            }
+        }
+        assert!(!svc.repo_exists("other"));
         Ok(())
     }
 

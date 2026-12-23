@@ -1205,6 +1205,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mirror_refuses_a_git_option_as_the_remote_with_400() -> Result<()> {
+        let (base, app) = seeded_app("mirror-option")?;
+        let body = json!({ "remote_url": "--receive-pack=touch", "leak_check": false });
+        let (s, e) = post_json(&app, "/api/v1/repos/demo/mirror", &body).await?;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        assert!(e.to_string().contains("invalid remote url"), "{e}");
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn smart_http_serves_only_the_exact_repo_name() -> Result<()> {
         let (base, app) = seeded_app("git-spelling")?;
         let refs = "info/refs?service=git-receive-pack";
