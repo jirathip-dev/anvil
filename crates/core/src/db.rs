@@ -968,6 +968,39 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ForgeEvent> {
 mod tests {
     use super::*;
 
+    const LEGACY_PROTECTION: &str = "CREATE TABLE repo_protection (
+          repo TEXT PRIMARY KEY,
+          protected_branches TEXT NOT NULL,
+          require_checks TEXT NOT NULL DEFAULT '[]',
+          owner_token_hash TEXT,
+          updated_at INTEGER NOT NULL
+    );
+    INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
+    VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);";
+
+    fn failed<T>(result: Result<T>) -> Result<anyhow::Error> {
+        result.err().ok_or_else(|| anyhow!("expected an error"))
+    }
+
+    fn race<T: Send + 'static>(
+        db: &Path,
+        writers: usize,
+        job: impl Fn(usize, &AnvilStore) -> Result<T> + Copy + Send + 'static,
+    ) -> Result<Vec<T>> {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
+        let handles = (0..writers)
+            .map(|writer| {
+                let (store, barrier) = (AnvilStore::open(db)?, std::sync::Arc::clone(&barrier));
+                Ok(std::thread::spawn(move || {
+                    barrier.wait();
+                    job(writer, &store)
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let join = |h: std::thread::JoinHandle<Result<T>>| h.join().map_err(|_| anyhow!("writer thread panicked"))?;
+        handles.into_iter().map(join).collect()
+    }
+
     #[test]
     fn migrates_legacy_prs_without_draft() -> Result<()> {
         let conn = Connection::open_in_memory()?;
@@ -1010,17 +1043,7 @@ mod tests {
     #[test]
     fn migrates_legacy_repo_protection_without_reject_co_authored_by() -> Result<()> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE repo_protection (
-               repo TEXT PRIMARY KEY,
-               protected_branches TEXT NOT NULL,
-               require_checks TEXT NOT NULL DEFAULT '[]',
-               owner_token_hash TEXT,
-               updated_at INTEGER NOT NULL
-             );
-             INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
-             VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);",
-        )?;
+        conn.execute_batch(LEGACY_PROTECTION)?;
         let store = AnvilStore::init(conn)?;
         let (prot, _) = store
             .get_protection("legacy")?
@@ -1041,10 +1064,7 @@ mod tests {
         let store = AnvilStore::open_memory()?;
         let pr = store.create_pr("demo", None, "feat/1", "staging", "Draft PR", "", "abc123", true)?;
 
-        let draft_err = store
-            .mark_pr_merged("demo", pr.number, "abc123", "deadbeef")
-            .err()
-            .ok_or_else(|| anyhow!("expected draft PR merge to fail"))?;
+        let draft_err = failed(store.mark_pr_merged("demo", pr.number, "abc123", "deadbeef"))?;
         assert!(draft_err.is::<crate::service::DraftMergeError>(), "{draft_err:#}");
         let still_draft = store.get_pr("demo", pr.number)?;
         assert_eq!(still_draft.state, "open");
@@ -1054,10 +1074,7 @@ mod tests {
 
         store.update_pr("demo", pr.number, None, None, Some(false), None)?;
         store.update_pr("demo", pr.number, None, None, Some(true), None)?;
-        let re_draft_err = store
-            .mark_pr_merged("demo", pr.number, "abc123", "deadbeef")
-            .err()
-            .ok_or_else(|| anyhow!("expected re-drafted PR merge to fail"))?;
+        let re_draft_err = failed(store.mark_pr_merged("demo", pr.number, "abc123", "deadbeef"))?;
         assert!(re_draft_err.is::<crate::service::DraftMergeError>(), "{re_draft_err:#}");
 
         store.update_pr("demo", pr.number, None, None, Some(false), None)?;
@@ -1069,24 +1086,15 @@ mod tests {
         assert_eq!(merged.merge_sha.as_deref(), Some("deadbeef"));
         assert!(merged.merged_at.is_some());
 
-        let again_err = store
-            .mark_pr_merged("demo", pr.number, "abc123", "cafebabe")
-            .err()
-            .ok_or_else(|| anyhow!("expected already-merged PR mark_pr_merged to fail"))?;
+        let again_err = failed(store.mark_pr_merged("demo", pr.number, "abc123", "cafebabe"))?;
         assert!(again_err.to_string().contains("is not open"), "{again_err:#}");
         assert_eq!(store.get_pr("demo", pr.number)?.merge_sha.as_deref(), Some("deadbeef"));
 
-        let edit_err = store
-            .update_pr("demo", pr.number, None, None, Some(true), None)
-            .err()
-            .ok_or_else(|| anyhow!("expected editing merged PR to fail"))?;
+        let edit_err = failed(store.update_pr("demo", pr.number, None, None, Some(true), None))?;
         assert!(edit_err.to_string().contains("merged"), "{edit_err:#}");
         assert!(!store.get_pr("demo", pr.number)?.draft);
 
-        let missing_err = store
-            .mark_pr_merged("demo", 999, "abc123", "cafebabe")
-            .err()
-            .ok_or_else(|| anyhow!("expected missing PR mark_pr_merged to fail"))?;
+        let missing_err = failed(store.mark_pr_merged("demo", 999, "abc123", "cafebabe"))?;
         assert!(missing_err.to_string().contains("not found"), "{missing_err:#}");
         Ok(())
     }
@@ -1140,18 +1148,9 @@ mod tests {
                created_at INTEGER NOT NULL
              );
              INSERT INTO issue_comments (repo, number, author, body, created_at)
-             VALUES ('demo', 1, 'old', 'hi', 5);
-             CREATE TABLE repo_protection (
-               repo TEXT PRIMARY KEY,
-               protected_branches TEXT NOT NULL,
-               require_checks TEXT NOT NULL DEFAULT '[]',
-               owner_token_hash TEXT,
-               updated_at INTEGER NOT NULL
-             );
-             INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
-             VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);",
+             VALUES ('demo', 1, 'old', 'hi', 5);",
         )?;
-        Ok(())
+        Ok(conn.execute_batch(LEGACY_PROTECTION)?)
     }
 
     #[test]
@@ -1308,29 +1307,19 @@ mod tests {
         const PER_WRITER: usize = 25;
         let base = temp_db_dir("number-race")?;
         let db = base.join("anvil.db");
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let handles = (0..4)
-            .map(|writer| {
-                let (store, barrier) = (AnvilStore::open(&db)?, std::sync::Arc::clone(&barrier));
-                Ok(std::thread::spawn(move || -> Result<Vec<u64>> {
-                    barrier.wait();
-                    (0..PER_WRITER)
-                        .map(|i| {
-                            let name = format!("w{writer}-{i}");
-                            if writer % 2 == 0 {
-                                return Ok(store.create_issue("demo", &name, "", &[])?.number);
-                            }
-                            let pr = store.create_pr("demo", None, &name, "staging", &name, "", "abc123", false)?;
-                            Ok(pr.number)
-                        })
-                        .collect()
-                }))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut numbers = Vec::new();
-        for handle in handles {
-            numbers.extend(handle.join().map_err(|_| anyhow!("writer thread panicked"))??);
-        }
+        let taken = race(&db, 4, |writer, store| {
+            (0..PER_WRITER)
+                .map(|i| {
+                    let name = format!("w{writer}-{i}");
+                    if writer % 2 == 0 {
+                        return Ok(store.create_issue("demo", &name, "", &[])?.number);
+                    }
+                    let pr = store.create_pr("demo", None, &name, "staging", &name, "", "abc123", false)?;
+                    Ok(pr.number)
+                })
+                .collect::<Result<Vec<u64>>>()
+        })?;
+        let mut numbers = taken.concat();
         numbers.sort_unstable();
         assert_eq!(numbers, (1..=100).collect::<Vec<u64>>());
 
@@ -1347,32 +1336,22 @@ mod tests {
         let base = temp_db_dir("update-race")?;
         let db = base.join("anvil.db");
         let number = AnvilStore::open(&db)?.create_issue("demo", "0", "0", &[])?.number;
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let handles = [true, false]
-            .into_iter()
-            .map(|edits_title| {
-                let (store, barrier) = (AnvilStore::open(&db)?, std::sync::Arc::clone(&barrier));
-                Ok(std::thread::spawn(move || -> Result<()> {
-                    barrier.wait();
-                    for i in 1..=100 {
-                        let text = i.to_string();
-                        let (title, body) = if edits_title {
-                            (Some(text.as_str()), None)
-                        } else {
-                            (None, Some(text.as_str()))
-                        };
-                        let before = store.get_issue("demo", number)?;
-                        let own = if edits_title { before.title } else { before.body };
-                        anyhow::ensure!(own == (i - 1).to_string(), "edit {} was overwritten by {own}", i - 1);
-                        store.update_issue("demo", number, title, body, None, None)?;
-                    }
-                    Ok(())
-                }))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for handle in handles {
-            handle.join().map_err(|_| anyhow!("editor thread panicked"))??;
-        }
+        race(&db, 2, move |writer, store| {
+            let edits_title = writer == 0;
+            for i in 1..=100 {
+                let text = i.to_string();
+                let (title, body) = if edits_title {
+                    (Some(text.as_str()), None)
+                } else {
+                    (None, Some(text.as_str()))
+                };
+                let before = store.get_issue("demo", number)?;
+                let own = if edits_title { before.title } else { before.body };
+                anyhow::ensure!(own == (i - 1).to_string(), "edit {} was overwritten by {own}", i - 1);
+                store.update_issue("demo", number, title, body, None, None)?;
+            }
+            Ok(())
+        })?;
         let last = AnvilStore::open(&db)?.get_issue("demo", number)?;
         assert_eq!((last.title.as_str(), last.body.as_str()), ("100", "100"));
         drop(std::fs::remove_dir_all(&base));

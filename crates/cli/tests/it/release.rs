@@ -1,10 +1,12 @@
-use crate::support::{git, stdout, write_script, TempDir};
+use crate::support::{git, run_script, stdout, write_script, TempDir};
 use anyhow::{ensure, Context, Result};
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 const SCRIPT: &str = include_str!("../../../../scripts/release.sh");
+
+const WORKFLOW: &str = include_str!("../../../../.github/workflows/release.yml");
 
 const CHANGELOG: &str = "# Changelog\n\n## [Unreleased]\n\n- Not yet.\n\n## [0.2.0] - 2026-01-02\n\n### Added\n\n\
     - Second.\n\n## [0.1.0]\n\n- First.\n\n[0.1.0]: https://example.com/v0.1.0\n";
@@ -32,7 +34,6 @@ impl Fixture {
     fn new(name: &str) -> Result<Self> {
         let fx = Self(TempDir::new(&format!("release-{name}"))?);
         fs::create_dir_all(fx.path("dist"))?;
-        write_script(&fx.path("release.sh"), SCRIPT)?;
         write_script(&fx.path("gh"), FAKE_GH)?;
         fs::write(fx.path("dist/anvil-test-target"), "binary")?;
         fs::write(fx.path("CHANGELOG.md"), CHANGELOG)?;
@@ -58,10 +59,7 @@ impl Fixture {
     }
 
     fn release(&self, args: &[&str], env: &[(&str, &str)]) -> Result<Output> {
-        let path = format!("{}:{}", self.0 .0.display(), std::env::var("PATH")?);
-        let mut cmd = Command::new("sh");
-        cmd.current_dir(&self.0 .0).arg("release.sh").args(args);
-        Ok(cmd.env("PATH", path).envs(env.iter().copied()).output()?)
+        run_script(&self.0 .0, SCRIPT, args, env)
     }
 
     fn meta(&self, ref_type: &str, ref_name: &str) -> Result<Output> {
@@ -123,15 +121,29 @@ fn notes_are_only_that_versions_section() -> Result<()> {
 }
 
 #[test]
-fn the_newest_milestone_is_latest_and_builds_leave_it_there() -> Result<()> {
+fn latest_is_the_newest_milestone_or_else_the_newest_build_on_main() -> Result<()> {
     let fx = Fixture::new("latest")?;
+    let build = || {
+        anyhow::Ok(format!(
+            "build-{}",
+            fx.git(&["rev-parse", "HEAD"])?.get(..7).context("sha")?
+        ))
+    };
+    let old = &build()?;
+    fx.commit("0.3.0")?;
+    let new = &build()?;
+    fx.commit("0.4.0")?;
+    fx.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])?;
     for (tag, published, latest) in [
-        ("build-abc1234", "build-abc1234\nbuild-1111111\n", "build-abc1234"),
-        ("build-abc1234", "build-abc1234\nv0.9.0\nv0.10.0\nv1.0.0\n", "v0.10.0"),
-        ("v0.2.0", "build-1111111\nv0.1.0\n", "v0.2.0"),
-        ("v0.2.0", "v0.3.0\nv0.2.0\n", "v0.3.0"),
+        (new.as_str(), format!("{old}\n"), new.as_str()),
+        (old, format!("{old}\n{new}\n"), new),
+        (old, String::new(), old),
+        ("build-0000000", format!("{old}\n"), old),
+        (new, format!("{new}\nv0.9.0\nv0.10.0\nv1.0.0\n"), "v0.10.0"),
+        ("v0.2.0", format!("{new}\nv0.1.0\n"), "v0.2.0"),
+        ("v0.2.0", "v0.3.0\nv0.2.0\n".to_owned(), "v0.3.0"),
     ] {
-        let log = fx.publish(tag, "false", published)?;
+        let log = fx.publish(tag, "false", &published)?;
         assert!(
             log.contains("--clobber dist/anvil-test-target dist/SHA256SUMS\n"),
             "{log}"
@@ -145,5 +157,7 @@ fn the_newest_milestone_is_latest_and_builds_leave_it_there() -> Result<()> {
     }
     let log = fx.publish("build-staging-abc1234", "true", "v0.2.0\n")?;
     assert!(log.ends_with(" --prerelease\n") && !log.contains("--latest"), "{log}");
+    let (_, publish) = WORKFLOW.split_once("\n  publish:\n").context("no publish job")?;
+    assert!(publish.contains("          fetch-depth: 0\n"));
     Ok(())
 }

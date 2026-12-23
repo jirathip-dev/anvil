@@ -40,6 +40,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Retry a `ci`, `nightly` or `release` run that failed only because GitHub never gave a job a runner: after 15, 30, 60
+  and 120 minutes, on the same commit. Real failures, cancelled runs and pull request runs are not retried (#110).
+- Keep GitHub's Latest release on the newest `build-<sha7>` of `main` when the release of an older commit is re-run. It
+  went back to the older build, which the README's install command then downloaded (#110).
 - Serialize issue and PR creation and issue edits across processes sharing one database. Concurrent `anvil serve`, CLI
   and MCP writers could give an issue and a PR the same number, mixing their comments, fail with `UNIQUE constraint
   failed`, or overwrite each other's issue edits (#65).

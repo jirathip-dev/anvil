@@ -117,6 +117,11 @@ mod tests {
         Ok(())
     }
 
+    fn etag_of(headers: &axum::http::HeaderMap) -> Result<String> {
+        let etag = header(headers, "etag").ok_or_else(|| anyhow::anyhow!("missing ETag"))?;
+        Ok(etag.to_string())
+    }
+
     async fn get(app: &Router, uri: &str) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
         get_with_if_none_match(app, "GET", uri, None).await
     }
@@ -333,9 +338,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(1)");
         assert_eq!(header(&h, "cache-control"), Some("public, max-age=0, must-revalidate"));
-        let etag = header(&h, "etag")
-            .ok_or_else(|| anyhow::anyhow!("missing ETag on /@/bundle.js"))?
-            .to_string();
+        let etag = etag_of(&h)?;
 
         for header_val in [etag.clone(), format!("W/{etag}"), format!("\"old\", {etag}")] {
             let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&header_val)).await?;
@@ -363,9 +366,7 @@ mod tests {
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"stale\"")).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(1)");
-        let etag = header(&h, "etag")
-            .ok_or_else(|| anyhow::anyhow!("missing ETag"))?
-            .to_string();
+        let etag = etag_of(&h)?;
 
         std::fs::write(ui_dir.join("@/bundle.js"), "console.log(2)")?;
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&etag)).await?;
@@ -376,9 +377,7 @@ mod tests {
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/demo/pulls/3", None).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"<!doctype html><div id=app>v1</div>");
-        let html_etag = header(&h, "etag")
-            .ok_or_else(|| anyhow::anyhow!("missing ETag on SPA shell"))?
-            .to_string();
+        let html_etag = etag_of(&h)?;
         let (s, _, b) = get_with_if_none_match(&app, "GET", "/", Some(&html_etag)).await?;
         assert_eq!(s, StatusCode::NOT_MODIFIED);
         assert_eq!(b, b"");
@@ -393,9 +392,7 @@ mod tests {
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"a,*,b\"")).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(1)");
-        let etag = header(&h, "etag")
-            .ok_or_else(|| anyhow::anyhow!("missing ETag"))?
-            .to_string();
+        let etag = etag_of(&h)?;
 
         let (s, _, b) =
             get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&format!("\"a,*,b\", {etag}"))).await?;

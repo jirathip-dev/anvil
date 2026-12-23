@@ -522,6 +522,14 @@ mod tests {
         Ok((dir, p))
     }
 
+    fn refused(fake: &Fake, p: &Plan, why: &str) -> Result<()> {
+        let err = pass(fake, p).err().context("refused")?;
+        assert!(format!("{err:#}").contains(why), "{err:#}");
+        assert_eq!(fs::read_to_string(&p.exe)?, "old");
+        assert!(!sibling(&p.exe, ".new").exists() && !sibling(&p.exe, ".download").exists());
+        Ok(())
+    }
+
     fn failing_pass(releases: &dyn Releases, plan: &Plan) -> Result<(anyhow::Error, Outcome, u32)> {
         let (mut out, mut restarts) = (Outcome::default(), 0);
         let mut restart = || {
@@ -631,10 +639,7 @@ mod tests {
         let (dir, p) = installed("marker")?;
         fs::create_dir_all(dir.join("anvil.restart-pending").join("blocker"))?;
         let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
-        let err = pass(&fake, &p).err().context("refused")?;
-        assert!(format!("{err:#}").contains("restart-pending"), "{err:#}");
-        assert_eq!(fs::read_to_string(&p.exe)?, "old");
-        assert!(!dir.join("anvil.new").exists() && !dir.join("anvil.download").exists());
+        refused(&fake, &p, "restart-pending")?;
         remove(&dir)
     }
 
@@ -643,10 +648,7 @@ mod tests {
         let (dir, p) = installed("swapfail")?;
         fs::create_dir_all(dir.join("anvil.old").join("blocker"))?;
         let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
-        let err = pass(&fake, &p).err().context("refused")?;
-        assert!(format!("{err:#}").contains("keeping"), "{err:#}");
-        assert_eq!(fs::read_to_string(&p.exe)?, "old");
-        assert!(!dir.join("anvil.new").exists());
+        refused(&fake, &p, "keeping")?;
         assert!(dir.join("anvil.restart-pending").is_file());
         remove(&dir)
     }
@@ -660,10 +662,7 @@ mod tests {
                 bytes.extend_from_slice(b"# tampered\n");
             }
         }
-        let err = pass(&fake, &p).err().context("refused")?;
-        assert!(err.to_string().contains("differs from SHA256SUMS"), "{err}");
-        assert_eq!(fs::read_to_string(&p.exe)?, "old");
-        assert!(!dir.join("anvil.new").exists());
+        refused(&fake, &p, "differs from SHA256SUMS")?;
         remove(&dir)
     }
 
@@ -671,13 +670,9 @@ mod tests {
     fn a_missing_sum_or_wrong_version_is_refused() -> Result<()> {
         let (dir, p) = installed("refuse")?;
         let unsummed = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[]);
-        let err = pass(&unsummed, &p).err().context("no sum")?;
-        assert!(err.to_string().contains("has no entry"), "{err}");
+        refused(&unsummed, &p, "has no entry")?;
         let liar = Fake::default().release("o/anvil", TAG, &[(ASSET, script("fffffff"))], &[ASSET]);
-        let err = pass(&liar, &p).err().context("wrong version")?;
-        assert!(err.to_string().contains("not abc1234"), "{err}");
-        assert_eq!(fs::read_to_string(&p.exe)?, "old");
-        assert!(!dir.join("anvil.new").exists());
+        refused(&liar, &p, "not abc1234")?;
         remove(&dir)
     }
 
@@ -770,15 +765,9 @@ mod tests {
 
     #[test]
     fn a_failed_restart_is_retried_on_the_next_pass_and_the_ui_still_syncs() -> Result<()> {
-        let dir = temp("restartfail")?;
-        let ui = dir.join("dist");
-        let mut p = plan(&dir);
-        p.ui_dir = Some(ui.clone());
+        let (dir, ui, mut p, fake) = live_ui("restartfail", "build-ddddddd", &[("index.html", "new")])?;
+        p.current = None;
         fs::write(&p.exe, "old")?;
-        let tgz = tarball(&dir, &[("index.html", "new")])?;
-        let fake = Fake::default()
-            .release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET])
-            .release("o/anvil-ui", "build-ddddddd", &[(UI_ASSET, tgz)], &[UI_ASSET]);
         let mut out = Outcome::default();
         let err = run_pass(&fake, &p, &mut || anyhow::bail!("launchctl down"), &mut out)
             .err()

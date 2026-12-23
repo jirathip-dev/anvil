@@ -185,9 +185,7 @@ mod tests {
 
     fn temp(name: &str) -> Result<PathBuf> {
         let dir = std::env::temp_dir().join(format!("anvil-timer-{name}-{}", std::process::id()));
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -230,6 +228,13 @@ mod tests {
             bind: DEFAULT_BIND.to_owned(),
             ..ServeArgs::default()
         }
+    }
+
+    fn service(home: &Path, a: &ServeArgs, calls: &Calls) -> Result<Service> {
+        Ok(Service::new(
+            serve_job(Path::new("/bin/anvil"), a, home)?,
+            &env(home, calls),
+        ))
     }
 
     #[test]
@@ -310,7 +315,7 @@ mod tests {
     fn install_is_idempotent_and_status_reads_back() -> Result<()> {
         let home = temp("install")?;
         let calls = Calls::default();
-        let svc = Service::new(serve_job(Path::new("/bin/anvil"), &args(), &home)?, &env(&home, &calls));
+        let svc = service(&home, &args(), &calls)?;
         assert_eq!(svc.status()?.files, Files::Missing);
         assert_eq!(install(&svc, false)?, "dev.anvil.serve: written");
         let st = svc.status()?;
@@ -320,8 +325,7 @@ mod tests {
         let json = status_json(&svc, &st);
         assert_eq!(json.get("state"), Some(&serde_json::json!("same")));
         assert_eq!(json.get("pid"), Some(&serde_json::json!(42)));
-        std::fs::remove_dir_all(&home)?;
-        Ok(())
+        Ok(std::fs::remove_dir_all(&home)?)
     }
 
     #[test]
@@ -333,31 +337,21 @@ mod tests {
             forge_dir: Some(PathBuf::from("/srv/my forge")),
             db: Some(PathBuf::from("/srv/anvil.db")),
         };
-        let svc = Service::new(
-            serve_job(Path::new("/bin/anvil"), &a, &home)?,
-            &env(&home, &Calls::default()),
-        );
+        let svc = service(&home, &a, &Calls::default())?;
         let st = svc.status()?;
         assert_eq!(st.files, Files::Missing);
         let fix = "fix: anvil --forge-dir '/srv/my forge' --db /srv/anvil.db timer install --bind 0.0.0.0:9000 \
                    --allowed-host forge.lan --allowed-host '[fd00::1]:9000'"
             .to_owned();
-        assert!(
-            status_lines(&svc, &st, &a).contains(&fix),
-            "{:?}",
-            status_lines(&svc, &st, &a)
-        );
-        std::fs::remove_dir_all(&home)?;
-        Ok(())
+        let lines = status_lines(&svc, &st, &a);
+        assert!(lines.contains(&fix), "{lines:?}");
+        Ok(std::fs::remove_dir_all(&home)?)
     }
 
     #[test]
     fn install_refuses_other_contents_without_force() -> Result<()> {
         let home = temp("force")?;
-        let svc = Service::new(
-            serve_job(Path::new("/bin/anvil"), &args(), &home)?,
-            &env(&home, &Calls::default()),
-        );
+        let svc = service(&home, &args(), &Calls::default())?;
         let (path, _) = svc.files().into_iter().next().context("one plist")?;
         std::fs::create_dir_all(path.parent().context("parent")?)?;
         std::fs::write(&path, "<plist>hand-written</plist>")?;
@@ -370,22 +364,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path)?, "<plist>hand-written</plist>");
         install(&svc, true)?;
         assert_eq!(svc.status()?.files, Files::Same);
-        std::fs::remove_dir_all(&home)?;
-        Ok(())
+        Ok(std::fs::remove_dir_all(&home)?)
     }
 
     #[test]
     fn restart_only_touches_a_loaded_job() -> Result<()> {
         let home = temp("restart")?;
         let calls = Calls::default();
-        let svc = Service::new(serve_job(Path::new("/bin/anvil"), &args(), &home)?, &env(&home, &calls));
+        let svc = service(&home, &args(), &calls)?;
         assert_eq!(restart_if_loaded(&svc)?, "dev.anvil.serve: not loaded; not restarted");
         let kicked = |c: &Calls| c.lock().is_ok_and(|c| c.iter().any(|l| l.contains("kickstart")));
         assert!(!kicked(&calls));
         install(&svc, false)?;
         assert_eq!(restart_if_loaded(&svc)?, "dev.anvil.serve: restarted (pid 42)");
         assert!(kicked(&calls));
-        std::fs::remove_dir_all(&home)?;
-        Ok(())
+        Ok(std::fs::remove_dir_all(&home)?)
     }
 }

@@ -41,3 +41,10 @@ pub fn write_script(path: &Path, text: &str) -> Result<()> {
     fs::write(path, text)?;
     Ok(fs::set_permissions(path, fs::Permissions::from_mode(0o755))?)
 }
+
+pub fn run_script(dir: &Path, script: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Output> {
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH")?);
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(dir).args(["-c", script, "script.sh"]).args(args);
+    Ok(cmd.env("PATH", path).envs(env.iter().copied()).output()?)
+}
