@@ -34,7 +34,7 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
         Err(e) => return (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response(),
     };
 
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::from(anvil_core::git::git_command());
     cmd.arg("http-backend")
         .env("GIT_PROJECT_ROOT", &st.service.forge_dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")

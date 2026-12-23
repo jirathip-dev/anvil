@@ -1,5 +1,5 @@
 use super::fixture::{init_work_repo, push_env, push_with, Fixture};
-use super::support::{git, temp_base};
+use super::support::{commit, git, temp_base};
 use anvil_core::git::{self, CommitIdentity};
 use anvil_core::AnvilService;
 use anyhow::{ensure, Context, Result};
@@ -23,13 +23,6 @@ fn fixture(tag: &str) -> Result<Fixture> {
     commit(&work, "d.txt", &format!("add d\n\n{AI_TRAILERS}"))?;
     git(&work, &["push", "-q", "-u", "origin", "feat/1"])?;
     Ok(Fixture { base, forge, work, svc })
-}
-
-fn commit(work: &Path, file: &str, message: &str) -> Result<()> {
-    std::fs::write(work.join(file), message)?;
-    git(work, &["add", "-A"])?;
-    git(work, &["commit", "-qm", message])?;
-    Ok(())
 }
 
 fn push_internal(work: &Path, refspec: &str) -> Result<()> {
@@ -642,9 +635,7 @@ fn shared_memory_uri_serializes_merge_and_draft_edit() -> Result<()> {
     let (merge_res, edit_res) = race_draft_edit(&mut hook, merge, move || {
         AnvilService::open(forge, &uri)?.update_pr("demo", pr, None, None, Some(true), "editor")
     })?;
-    let outcome = assert_merge_won_over_draft_edit(&svc, pr, merge_res, edit_res);
-    drop(std::fs::remove_dir_all(&base));
-    outcome
+    assert_merge_won_over_draft_edit(&svc, pr, merge_res, edit_res)
 }
 
 #[cfg(unix)]
@@ -846,8 +837,7 @@ fn independent_in_memory_databases_do_not_share_pr_locks() -> Result<()> {
     use std::time::Duration;
 
     let pid = std::process::id();
-    let base = std::env::temp_dir().join(format!("anvil-merge-mem-iso-{pid}"));
-    drop(std::fs::remove_dir_all(&base));
+    let base = temp_base("merge-mem-iso");
 
     let uri_a = PathBuf::from(format!("file:anvil_iso_a_{pid}?mode=memory&cache=shared"));
     let uri_a_alt = PathBuf::from(format!("file:anvil_iso_a_{pid}?cache=shared&mode=memory"));
@@ -866,7 +856,6 @@ fn independent_in_memory_databases_do_not_share_pr_locks() -> Result<()> {
 
     finish_merge(&mut hook, merge_thread)?;
     assert_eq!(db_a.svc.get_pr("demo", db_a.pr)?.state, "merged");
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
@@ -1101,7 +1090,7 @@ fn feature_reverted_on_main_after_a_squashed_release_stays_reverted() -> Result<
 
 fn branch_hotfix(fx: &Fixture) -> Result<()> {
     checkout(fx, "hotfix", "main")?;
-    commit(&fx.work, "hotfix.txt", "urgent hotfix")
+    commit(&fx.work, "hotfix.txt", "urgent hotfix").map(drop)
 }
 
 fn merge_hotfix_into_both(fx: &Fixture) -> Result<()> {

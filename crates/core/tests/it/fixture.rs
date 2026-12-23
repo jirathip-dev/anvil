@@ -1,13 +1,13 @@
-use super::support::init_work;
+use super::support::{init_work, TempBase};
 use anvil_core::model::PullRequest;
 use anvil_core::AnvilService;
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A forge with a `demo` repo and a clone of it, removed on drop.
+/// A forge with a `demo` repo and a clone of it, removed with `base`.
 pub struct Fixture {
-    pub base: PathBuf,
+    pub base: TempBase,
     pub forge: PathBuf,
     pub work: PathBuf,
     pub svc: AnvilService,
@@ -23,12 +23,6 @@ impl Fixture {
     pub fn merge_err(&self, repo: &str, number: u64, allow_main: bool) -> Result<anyhow::Error> {
         let err = self.svc.merge_pr(repo, number, allow_main, "test").err();
         err.with_context(|| format!("merge of {repo} #{number} must fail"))
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.base));
     }
 }
 

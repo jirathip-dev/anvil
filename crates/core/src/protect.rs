@@ -224,10 +224,13 @@ while read -r old new ref; do
     fi
     case "$ref" in
     refs/heads/*) branch=${ref#refs/heads/} ;;
+    refs/tags/*) continue ;;
     *)
         case "$folded" in refs/heads/*)
-            reject "refusing push to '$ref': it differs only by case from a ref under refs/heads/" ;;
+            reject "refusing push to '$ref': it differs only by case from a ref under refs/heads/"
+            continue ;;
         esac
+        is_zero "$new" || reject "refusing push to '$ref'; only branches and tags can be created or updated"
         continue ;;
     esac
     folded=${folded#refs/heads/}
@@ -285,6 +288,8 @@ pub(crate) fn render_hook(
     Ok(format!(
         r#"#!/bin/sh
 {MARKER}
+GIT_NO_REPLACE_OBJECTS=1
+export GIT_NO_REPLACE_OBJECTS
 owner_hash='{owner_hash}'
 {is_protected}
 {helpers}
@@ -331,7 +336,7 @@ pub(crate) fn install_hook(
     std::fs::write(&tmp, script).with_context(|| format!("writing {}", tmp.display()))?;
     set_executable(&tmp)?;
     std::fs::rename(&tmp, &hook).with_context(|| format!("installing {}", hook.display()))?;
-    let status = std::process::Command::new("git")
+    let status = crate::git::git_command()
         .arg("--git-dir")
         .arg(bare)
         .args(["config", "receive.advertisePushOptions", "true"])

@@ -28,11 +28,35 @@ pub fn init_work(work: &Path, branch: &str, origin: &str) -> Result<()> {
     Ok(())
 }
 
-/// A fresh temp path for one test, unique across calls and processes; the caller creates and removes it.
-pub fn temp_base(tag: &str) -> PathBuf {
+/// Commit `content` to `file` in `work`, with the content as the message; returns the new HEAD.
+pub fn commit(work: &Path, file: &str, content: &str) -> Result<String> {
+    std::fs::write(work.join(file), content)?;
+    git(work, &["add", "-A"])?;
+    git(work, &["commit", "-qm", content])?;
+    git(work, &["rev-parse", "HEAD"])
+}
+
+/// A temp path for one test, removed with everything under it on drop.
+pub struct TempBase(PathBuf);
+
+impl std::ops::Deref for TempBase {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempBase {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+/// A fresh temp path for one test, unique across calls and processes; the caller creates it.
+pub fn temp_base(tag: &str) -> TempBase {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("anvil-core-{tag}-{}-{n}", std::process::id()));
     drop(std::fs::remove_dir_all(&base));
-    base
+    TempBase(base)
 }

@@ -5,6 +5,9 @@
 - Git runs the protection hook for both filesystem and HTTP pushes. Preserve
   the existing chained hook so installing protection cannot silently drop a
   repository's earlier checks.
+- Start git only through `git_command`. It sets `GIT_NO_REPLACE_OBJECTS=1`, so
+  a stored `refs/replace/*` cannot make a review or leak scan read other
+  objects than a merge or mirror push sends.
 - A branch or tag can contain slashes. Resolve the full reference first, then
   try the longest matching branch or tag before treating the first segment as
   a commit. A directory can have the same name as part of a ref.

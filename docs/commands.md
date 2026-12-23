@@ -108,6 +108,12 @@ When `--reject-co-authored-by` is enabled on a repo, the hook also rejects any b
 AI `Co-Authored-By:` trailer (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini), and `anvil pr merge`
 refuses PRs whose commits carry one.
 
+On every repo, protected branches or not, the hook lets a push create or update only branches (`refs/heads/*`) and tags
+(`refs/tags/*`). Other refs, such as `refs/notes/*` or `refs/pull/*`, can only be deleted, so import a repo with
+`git push --all` and `git push --tags`, not `git push --mirror`. This keeps out `refs/replace/*`, which would make git
+show a different commit than the one that gets merged; anvil also ignores any that a repo already holds. List them with
+`git for-each-ref refs/replace` and remove one with `git push origin :refs/replace/<sha>`.
+
 Other pushes to feature branches pass, unless `reject_co_authored_by` is on and finds a trailer. A `pre-receive` hook
 that was there before anvil's is kept as `pre-receive.chained` and runs after anvil's checks pass. `anvil serve`
 reinstalls the hook on every repo at start.

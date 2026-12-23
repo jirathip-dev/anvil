@@ -2300,7 +2300,7 @@ pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<Str
     let rev = format!("refs/heads/{branch}");
     let mut hits = Vec::new();
     for rule in LEAK_RULES {
-        let out = Command::new("git")
+        let out = git_command()
             .env("LC_ALL", "C")
             .args([
                 "--git-dir",
@@ -2359,6 +2359,14 @@ std::thread_local! {
     static TEST_GIT_CALLS: std::cell::RefCell<Option<Vec<Vec<String>>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Start every `git` process from here: it ignores `refs/replace/*`, so reads always show the objects a push or merge sends.
+#[must_use]
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd
+}
+
 fn run_git_bytes(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Result<Vec<u8>> {
     run_git_bytes_env(args, dir, env)
 }
@@ -2392,7 +2400,7 @@ fn git_output<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
             log.push(args.iter().map(|s| (*s).to_string()).collect());
         }
     });
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
@@ -2413,8 +2421,7 @@ fn git_output<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
-        .args(args)
+    cmd.args(args)
         .output()
         .with_context(|| format!("spawning git {}", args.join(" ")))
 }
@@ -2422,7 +2429,7 @@ fn git_output<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{init_work, temp_base};
+    use crate::test_support::{init_work, temp_base, TempBase};
 
     fn list_branch_names_via_git(bare_dir: &Path, object_format: ObjectFormat) -> Result<Vec<String>> {
         let inventory = read_git_ref_inventory(bare_dir, object_format)?;
@@ -2603,16 +2610,10 @@ mod tests {
     }
 
     struct LeakFixture {
-        base: PathBuf,
+        base: TempBase,
         forge: PathBuf,
         work: PathBuf,
         remote: PathBuf,
-    }
-
-    impl Drop for LeakFixture {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.base));
-        }
     }
 
     impl LeakFixture {
@@ -2984,7 +2985,6 @@ mod tests {
         std::fs::write(repo_dir.join("HEAD"), format!("{sha_loose_main}\n"))?;
         assert_eq!(read_default_branch(&repo_dir), "main");
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -3029,7 +3029,6 @@ mod tests {
         assert!(branch_head_sha(&forge, "demo", "broken-override").is_err());
         assert!(branch_head_sha(&forge, "demo", "loop-a").is_err());
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -3265,7 +3264,6 @@ mod tests {
         std::fs::create_dir_all(repo.join("reftable"))?;
         assert!(uses_non_files_ref_storage(&repo));
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -3439,7 +3437,6 @@ mod tests {
         std::fs::create_dir_all(&forge)?;
         let bare_s = bare.to_string_lossy().into_owned();
         if run_git(&["init", "--bare", "-q", "--object-format=sha256", &bare_s], None).is_err() {
-            drop(std::fs::remove_dir_all(&root));
             return Ok(());
         }
         let tree = run_git(&["--git-dir", &bare_s, "hash-object", "-t", "tree", "/dev/null"], None)?;
@@ -3469,7 +3466,6 @@ mod tests {
         assert!(!heads.contains_key("bad40"));
         assert!(!heads.contains_key("packed40"));
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -3500,7 +3496,6 @@ mod tests {
         )?;
         assert_eq!(branch_head_sha(&forge, "demo", "main")?, sha1);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -4038,7 +4033,6 @@ mod tests {
             out
         })?;
         assert_sha256_repo_reads(&forge, &bare, "bom", &staging_sha, &topic_sha)?;
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -4104,7 +4098,6 @@ mod tests {
                 .into_bytes()
         })?;
         assert_sha256_repo_reads(&forge, &bare, "multiline", &staging_sha, &topic_sha)?;
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -4308,7 +4301,6 @@ mod tests {
         assert!(demo.branches.contains(&forty_hex));
         assert_eq!(list_branch_names_via_git(&bare, ObjectFormat::Sha256)?, demo.branches);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -4707,7 +4699,6 @@ mod tests {
         for banned in ["clone", "worktree", "checkout", "fetch", "reset", "read-tree"] {
             assert!(!used(banned), "`git {banned}` used by a merge: {calls:?}");
         }
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
     #[test]
@@ -4720,7 +4711,6 @@ mod tests {
             .trim()
             .to_string();
         let err = run_git(&["--git-dir", &bare_s, "commit-tree", &tree, "-m", "no-ident"], None);
-        drop(std::fs::remove_dir_all(&root));
         assert!(
             err.is_err(),
             "commit-tree without explicit identity must fail in tests instead of inheriting host config or GECOS"

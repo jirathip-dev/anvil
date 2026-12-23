@@ -1,12 +1,12 @@
 use super::fixture::{init_work_repo, push_env, push_with, Fixture};
-use super::support::{git, temp_base};
+use super::support::{self, git, temp_base};
 use anvil_core::AnvilService;
 use anyhow::{ensure, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-fn fixture(tag: &str) -> Result<Fixture> {
+pub(super) fn fixture(tag: &str) -> Result<Fixture> {
     let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?;
@@ -19,14 +19,11 @@ fn fixture(tag: &str) -> Result<Fixture> {
     Ok(Fixture { base, forge, work, svc })
 }
 
-fn commit(work: &Path, content: &str) -> Result<String> {
-    std::fs::write(work.join("f.txt"), content)?;
-    git(work, &["add", "-A"])?;
-    git(work, &["commit", "-qm", content])?;
-    git(work, &["rev-parse", "HEAD"])
+pub(super) fn commit(work: &Path, content: &str) -> Result<String> {
+    support::commit(work, "f.txt", content)
 }
 
-fn push(work: &Path, args: &[&str]) -> Result<()> {
+pub(super) fn push(work: &Path, args: &[&str]) -> Result<()> {
     push_with(work, args, &[])
 }
 
@@ -36,7 +33,7 @@ fn bare_repo(fx: &Fixture, name: &str) -> Result<PathBuf> {
     Ok(bare)
 }
 
-fn assert_rejected(out: &Output, why: &str) {
+pub(super) fn assert_rejected(out: &Output, why: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "push should be rejected ({why})");
     assert!(stderr.contains(why), "expected `{why}` in: {stderr}");

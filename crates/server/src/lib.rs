@@ -61,8 +61,13 @@ pub async fn serve(service: Arc<AnvilService>, bind: &str, ui_dir: Option<PathBu
 }
 
 #[cfg(test)]
+#[path = "../../core/tests/it/support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{commit, git, init_work, temp_base, TempBase};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use serde_json::{json, Value};
@@ -122,23 +127,14 @@ mod tests {
         get_with_if_none_match(app, "GET", uri, None).await
     }
 
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn unique_dir(tag: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("anvil-srv-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        dir
-    }
-
-    fn seeded_app(tag: &str) -> Result<(PathBuf, Router)> {
+    fn seeded_app(tag: &str) -> Result<(TempBase, Router)> {
         let (base, svc) = seeded_service(tag)?;
         let (app, _) = build_router(svc);
         Ok((base, app))
     }
 
-    fn seeded_service(tag: &str) -> Result<(PathBuf, Arc<AnvilService>)> {
-        let base = unique_dir(tag);
+    fn seeded_service(tag: &str) -> Result<(TempBase, Arc<AnvilService>)> {
+        let base = temp_base(tag);
         let forge = base.join("forge");
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(forge.clone())?);
@@ -164,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn browse_branches_tree_blob_over_http() -> Result<()> {
-        let (base, app) = seeded_app("browse-tree")?;
+        let (_base, app) = seeded_app("browse-tree")?;
         let br = get_json(&app, "/api/v1/repos/demo/branches").await?;
         assert_eq!(br.pointer("/0/name"), Some(&json!("main")));
         assert_eq!(br.pointer("/0/default"), Some(&json!(true)));
@@ -180,13 +176,12 @@ mod tests {
         let bl = get_json(&app, "/api/v1/repos/demo/blob/drover%2Fissue-3/src/a.rs").await?;
         assert_eq!(bl.pointer("/lines"), Some(&json!(2)));
         assert_eq!(bl.pointer("/binary"), Some(&json!(false)));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn browse_commits_commit_compare_over_http() -> Result<()> {
-        let (base, app) = seeded_app("browse-log")?;
+        let (_base, app) = seeded_app("browse-log")?;
         let log = get_json(&app, "/api/v1/repos/demo/commits/drover/issue-3?limit=1").await?;
         assert_eq!(log.pointer("/commits/0/summary"), Some(&json!("more")));
         assert_eq!(log.pointer("/has_more"), Some(&json!(true)));
@@ -207,13 +202,12 @@ mod tests {
         let cmp = get_json(&app, "/api/v1/repos/demo/compare/main...drover/issue-3").await?;
         assert_eq!(cmp.pointer("/ahead_by"), Some(&json!(1)));
         assert_eq!(cmp.pointer("/stats/files_changed"), Some(&json!(1)));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn repo_stats_over_http_default_ref_and_cache() -> Result<()> {
-        let (base, app) = seeded_app("stats")?;
+        let (_base, app) = seeded_app("stats")?;
         let s = get_json(&app, "/api/v1/repos/demo/stats").await?;
         assert_eq!(s.pointer("/ref"), Some(&json!("main")));
         assert_eq!(s.pointer("/cached"), Some(&json!(false)));
@@ -232,13 +226,12 @@ mod tests {
         assert_eq!(missing, StatusCode::NOT_FOUND);
         let (no_repo, _, _) = get(&app, "/api/v1/repos/ghost/stats").await?;
         assert_eq!(no_repo, StatusCode::NOT_FOUND);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn browse_errors_map_to_status_codes() -> Result<()> {
-        let (base, app) = seeded_app("browse-err")?;
+        let (_base, app) = seeded_app("browse-err")?;
         for (uri, want) in [
             ("/api/v1/repos/demo/tree/main/nope", StatusCode::NOT_FOUND),
             ("/api/v1/repos/nope/branches", StatusCode::NOT_FOUND),
@@ -250,13 +243,12 @@ mod tests {
             let (s, _, _) = get(&app, uri).await?;
             assert_eq!(s, want, "{uri}");
         }
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn ui_dir_serves_assets_with_spa_fallback() -> Result<()> {
-        let base = unique_dir("ui");
+        let base = temp_base("ui");
         let ui_dir = base.join("ui");
         std::fs::create_dir_all(ui_dir.join("assets"))?;
         std::fs::write(ui_dir.join("index.html"), "<!doctype html><div id=app></div>")?;
@@ -294,7 +286,6 @@ mod tests {
         assert!(!b.starts_with(b"<!doctype html>"));
         let (s, _, _) = get(&app, "/git").await?;
         assert_eq!(s, StatusCode::NOT_FOUND);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -302,8 +293,8 @@ mod tests {
         headers.get(name).and_then(|v| v.to_str().ok())
     }
 
-    fn ui_app(tag: &str) -> Result<(std::path::PathBuf, std::path::PathBuf, Router)> {
-        let base = unique_dir(tag);
+    fn ui_app(tag: &str) -> Result<(TempBase, std::path::PathBuf, Router)> {
+        let base = temp_base(tag);
         let ui_dir = base.join("ui");
         std::fs::create_dir_all(ui_dir.join("@"))?;
         std::fs::write(ui_dir.join("index.html"), "<!doctype html><div id=app>v1</div>")?;
@@ -332,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn ui_assets_support_etag_conditional_304() -> Result<()> {
-        let (base, _, app) = ui_app("ui-etag")?;
+        let (_base, _, app) = ui_app("ui-etag")?;
 
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", None).await?;
         assert_eq!(s, StatusCode::OK);
@@ -358,13 +349,12 @@ mod tests {
         assert_eq!(b, b"");
         assert_eq!(header(&h, "content-length"), Some("14"));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn ui_etag_invalidates_on_change_and_covers_spa_shell() -> Result<()> {
-        let (base, ui_dir, app) = ui_app("ui-etag-bust")?;
+        let (_base, ui_dir, app) = ui_app("ui-etag-bust")?;
 
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"stale\"")).await?;
         assert_eq!(s, StatusCode::OK);
@@ -389,13 +379,12 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_MODIFIED);
         assert_eq!(b, b"");
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn ui_etag_does_not_split_quoted_commas_into_wildcard() -> Result<()> {
-        let (base, _, app) = ui_app("ui-etag-quoted-comma")?;
+        let (_base, _, app) = ui_app("ui-etag-quoted-comma")?;
 
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"a,*,b\"")).await?;
         assert_eq!(s, StatusCode::OK);
@@ -409,7 +398,6 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_MODIFIED);
         assert_eq!(b, b"");
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -435,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn rest_pr_create_persists_issue_link() -> Result<()> {
-        let base = unique_dir("pr");
+        let base = temp_base("pr");
         let forge_dir = base.join("forge");
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(forge_dir.clone())?);
@@ -480,13 +468,12 @@ mod tests {
         );
         assert!(err.to_string().contains("#999 not found"), "{err}");
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn rest_pr_update_edits_title_and_body() -> Result<()> {
-        let (base, svc) = seeded_service("pr-update")?;
+        let (_base, svc) = seeded_service("pr-update")?;
         let (app, _) = build_router(Arc::clone(&svc));
         let (s, pr) = post_json(
             &app,
@@ -528,13 +515,12 @@ mod tests {
             assert_mcp_err(&svc, "anvil_pr_update", &bad, "error: ")?;
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn rest_endpoints_ignore_unrelated_fields() -> Result<()> {
-        let (base, svc) = seeded_service("ignored-fields")?;
+        let (_base, svc) = seeded_service("ignored-fields")?;
         let (app, _) = build_router(Arc::clone(&svc));
         let issue = svc.create_issue("demo", "Old issue", "", &[], "test")?;
         let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Old PR", "", false, "test")?;
@@ -568,13 +554,12 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "{comment}");
         assert_eq!(comment.get("body"), Some(&json!("ok")));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn rest_pr_draft_create_toggle_and_block_merge() -> Result<()> {
-        let (base, svc) = seeded_service("pr-draft")?;
+        let (_base, svc) = seeded_service("pr-draft")?;
         let (app, _) = build_router(Arc::clone(&svc));
 
         let (s, ready_pr) = post_json(
@@ -622,7 +607,6 @@ mod tests {
         assert_eq!(merged.get("state"), Some(&json!("merged")));
         assert_eq!(merged.get("draft"), Some(&json!(false)));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -663,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_pr_draft_create_toggle_and_block_merge() -> Result<()> {
-        let (base, svc) = seeded_service("mcp-draft")?;
+        let (_base, svc) = seeded_service("mcp-draft")?;
 
         let created = call_mcp_ok(
             &svc,
@@ -698,13 +682,12 @@ mod tests {
         )?;
         assert_eq!(merged.get("state"), Some(&json!("merged")));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn mcp_pr_rejects_malformed_draft_and_typed_args() -> Result<()> {
-        let (base, svc) = seeded_service("mcp-draft-invalid")?;
+        let (_base, svc) = seeded_service("mcp-draft-invalid")?;
 
         for bad_draft in [json!("true"), json!("false"), json!(1), json!(null)] {
             assert_mcp_err(
@@ -753,7 +736,6 @@ mod tests {
             "`open` must be a boolean",
         )?;
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -812,7 +794,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_updates_preserve_explicit_empty_strings() -> Result<()> {
-        let (base, svc) = seeded_service("mcp-empty-body")?;
+        let (_base, svc) = seeded_service("mcp-empty-body")?;
         assert_mcp_pr_empty_body_updates(&svc)?;
 
         let issue = svc.create_issue("demo", "Issue title", "old issue body", &[], "test")?;
@@ -825,7 +807,6 @@ mod tests {
         assert_eq!(updated_issue.get("title"), Some(&json!("Issue title")));
         assert_eq!(svc.get_issue("demo", issue.number)?.body, "");
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -844,7 +825,7 @@ mod tests {
 
     #[tokio::test]
     async fn issue_writes_refuse_unknown_repos_states_and_blank_titles() -> Result<()> {
-        let (base, svc) = seeded_service("issue-refused")?;
+        let (_base, svc) = seeded_service("issue-refused")?;
         let bad = StatusCode::BAD_REQUEST;
         let lost = json!({ "repo": "ghost", "title": "lost" });
         assert_issue_refused(&svc, lost, StatusCode::NOT_FOUND, "repo `ghost` not found").await?;
@@ -864,13 +845,12 @@ mod tests {
         }
         assert_eq!(serde_json::to_value(svc.list_issues("demo", false)?)?, json!([before]));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn issues_with_a_legacy_state_stay_readable_and_can_be_repaired() -> Result<()> {
-        let base = unique_dir("issue-legacy-state");
+        let base = temp_base("issue-legacy-state");
         let db = base.join("anvil.db");
         let svc = Arc::new(AnvilService::open(base.join("forge"), &db)?);
         svc.create_repo("demo", "main", "test")?;
@@ -897,13 +877,12 @@ mod tests {
             }
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn search_api_over_http() -> Result<()> {
-        let (base, app) = seeded_app("search")?;
+        let (_base, app) = seeded_app("search")?;
         let r = get_json(&app, "/api/v1/repos/demo/search?q=B&ref=drover/issue-3").await?;
         assert_eq!(r.pointer("/ref"), Some(&json!("drover/issue-3")));
         assert_eq!(r.pointer("/matches/0/path"), Some(&json!("src/a.rs")));
@@ -928,13 +907,12 @@ mod tests {
             let (s, _, b) = get(&app, uri).await?;
             assert_eq!(s, want, "{uri}: {}", String::from_utf8_lossy(&b));
         }
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn pr_line_comments_over_http() -> Result<()> {
-        let (base, app) = seeded_app("pr-comments")?;
+        let (_base, app) = seeded_app("pr-comments")?;
         let (s, pr) = post_json(
             &app,
             "/api/v1/repos/demo/prs",
@@ -980,51 +958,24 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
         let (s, _, _) = get(&app, "/api/v1/repos/nope/prs/1/comments").await?;
         assert_eq!(s, StatusCode::NOT_FOUND);
-        drop(std::fs::remove_dir_all(&base));
-        Ok(())
-    }
-
-    fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
-        let out = std::process::Command::new("git").current_dir(dir).args(args).output()?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::ensure!(out.status.success(), "git {args:?}: {stderr}");
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-
-    fn init_work(work: &std::path::Path, branch: &str, origin: &str) -> Result<()> {
-        std::fs::create_dir_all(work)?;
-        for args in [
-            &["init", "-q", "-b", branch][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@local"],
-            &["remote", "add", "origin", origin],
-        ] {
-            git(work, args)?;
-        }
         Ok(())
     }
 
     fn push_change(work: &std::path::Path, content: &str) -> Result<String> {
-        std::fs::write(work.join("f.txt"), content)?;
-        for args in [
-            &["add", "-A"][..],
-            &["commit", "-qm", content],
-            &["push", "-q", "-u", "origin", "HEAD"],
-        ] {
-            git(work, args)?;
-        }
-        git(work, &["rev-parse", "HEAD"])
+        let sha = commit(work, "f.txt", content)?;
+        git(work, &["push", "-q", "-u", "origin", "HEAD"])?;
+        Ok(sha)
     }
 
     type Served = (
-        std::path::PathBuf,
+        TempBase,
         std::path::PathBuf,
         Arc<AnvilService>,
         tokio::task::JoinHandle<std::io::Result<()>>,
     );
 
     async fn serve_demo(tag: &str) -> Result<Served> {
-        let base = unique_dir(tag);
+        let base = temp_base(tag);
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
         svc.create_repo("demo", "staging", "test")?;
@@ -1048,7 +999,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn smart_http_push_enforces_branch_protection() -> Result<()> {
-        let (base, work, svc, server) = serve_demo("protect").await?;
+        let (_base, work, svc, server) = serve_demo("protect").await?;
         let seeded = push_change(&work, "base")?;
         let direct = push_change_try(&work, "direct")?;
         assert!(!direct.0 && direct.1.contains("direct push"), "{}", direct.1);
@@ -1063,6 +1014,12 @@ mod tests {
 
         git(&work, &["checkout", "-q", "-b", "drover/issue-9"])?;
         push_change(&work, "feature")?;
+        let replace = git_try(&work, &["push", "origin", &format!("HEAD:refs/replace/{seeded}")])?;
+        assert!(
+            !replace.0 && replace.1.contains("only branches and tags"),
+            "{}",
+            replace.1
+        );
         let token = svc.rotate_owner_token("demo", "test")?;
         let opt = format!("anvil-owner-token={token}");
         let promoted = git_try(&work, &["push", "-q", "-o", &opt, "origin", "+HEAD:staging"])?;
@@ -1088,7 +1045,6 @@ mod tests {
         assert!(!ai_push.0 && ai_push.1.contains("AI Co-Authored-By"), "{}", ai_push.1);
 
         server.abort();
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -1100,7 +1056,7 @@ mod tests {
 
     #[tokio::test]
     async fn protection_api_reads_and_patches_settings() -> Result<()> {
-        let base = unique_dir("protect-api");
+        let base = temp_base("protect-api");
         let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
         svc.create_repo("demo", "staging", "test")?;
         let (app, _) = build_router(Arc::clone(&svc));
@@ -1134,7 +1090,6 @@ mod tests {
         let (s, e) = send_json(&app, "PATCH", missing, &json!({ "require_checks": [] })).await?;
         assert_eq!(s, StatusCode::NOT_FOUND, "{e}");
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -1200,24 +1155,22 @@ mod tests {
         assert_eq!(std::fs::read(&hook)?, before);
         assert_eq!(svc.get_pr("demo", 1)?.state, "open");
         assert_eq!(svc.get_protection("demo")?.require_checks, ["ci"]);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn mirror_refuses_a_git_option_as_the_remote_with_400() -> Result<()> {
-        let (base, app) = seeded_app("mirror-option")?;
+        let (_base, app) = seeded_app("mirror-option")?;
         let body = json!({ "remote_url": "--receive-pack=touch", "leak_check": false });
         let (s, e) = post_json(&app, "/api/v1/repos/demo/mirror", &body).await?;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
         assert!(e.to_string().contains("invalid remote url"), "{e}");
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test]
     async fn smart_http_serves_only_the_exact_repo_name() -> Result<()> {
-        let (base, app) = seeded_app("git-spelling")?;
+        let (_base, app) = seeded_app("git-spelling")?;
         let refs = "info/refs?service=git-receive-pack";
         for (repo, want) in [
             ("demo.git", StatusCode::OK),
@@ -1233,13 +1186,12 @@ mod tests {
             let (s, _, b) = get(&app, &format!("/git/{repo}/{refs}")).await?;
             assert_eq!(s, want, "{repo}: {}", String::from_utf8_lossy(&b));
         }
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn smart_http_push_updates_pr_head_and_emits_synchronize() -> Result<()> {
-        let (base, work, svc, server) = serve_demo("push").await?;
+        let (_base, work, svc, server) = serve_demo("push").await?;
         push_change(&work, "base")?;
         git(&work, &["checkout", "-q", "-b", "feat/1"])?;
         let first = push_change(&work, "one")?;
@@ -1257,13 +1209,12 @@ mod tests {
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, second);
 
         server.abort();
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[cfg(unix)]
-    fn seed_mergeable_pr(tag: &str, timeout: std::time::Duration) -> Result<(PathBuf, Arc<AnvilService>, u64)> {
-        let base = unique_dir(tag);
+    fn seed_mergeable_pr(tag: &str, timeout: std::time::Duration) -> Result<(TempBase, Arc<AnvilService>, u64)> {
+        let base = temp_base(tag);
         let (forge, work) = (base.join("forge"), base.join("work"));
         let svc = Arc::new(AnvilService::open_memory(forge.clone())?.with_pr_lock_timeout(timeout));
         svc.create_repo("demo", "staging", "test")?;
@@ -1286,20 +1237,13 @@ mod tests {
 
     #[cfg(unix)]
     struct Reviewed {
-        base: PathBuf,
+        base: TempBase,
         repo: PathBuf,
         svc: Arc<AnvilService>,
         app: Router,
         uri: String,
         n: u64,
         head: String,
-    }
-
-    #[cfg(unix)]
-    impl Drop for Reviewed {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.base));
-        }
     }
 
     #[cfg(unix)]
@@ -1568,7 +1512,6 @@ mod tests {
 
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(merged.state, "merged");
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 }

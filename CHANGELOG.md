@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Ignore `refs/replace/*` in every git process anvil starts, so a pushed replace ref can no longer fake a PR diff, hide
+  an AI trailer or get a secret past the mirror leak scan. The `pre-receive` hook now lets a push create or update only
+  branches and tags; other refs can still be deleted. `anvil serve` installs the new hook at start; without a restart,
+  run `anvil repos protect --all` (#108).
 - Refuse option and command injection through mirror remotes and branch names. A mirror remote must now be an `https`,
   `http`, `ssh` or `file` URL, `[user@]host:path` or a local path, with no whitespace: `--receive-pack=<cmd>` and
   `ext::<cmd>` could run a command as the forge's user, over REST and MCP too. `git://` and other transports are
