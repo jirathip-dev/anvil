@@ -88,11 +88,27 @@ filesystem pushes and Git Smart HTTP alike. On a protected branch it:
 - refuses creating the branch by direct push, except while the repo has no branches yet (so a fresh repo can be
   seeded) or with the owner token.
 
+Branch names and patterns match in any letter case, because `main` and `MAIN` are the same file on a case-insensitive
+filesystem such as the macOS default. On every branch, protected or not, the hook refuses a push whose name differs only
+by case from an existing branch, even with the owner token. To rename `Foo` to `foo`, delete `Foo` in one push and
+create `foo` in the next. The same goes for any other spelling the forge's filesystem opens as an existing branch, such
+as `É` for `é`, and for names that differ only by zero-width characters, which HFS+ ignores. A name git
+does not allow, such as one containing `..`, is refused before the hook writes to disk. After upgrading anvil,
+`anvil repos protect --all` gives existing repos the current hook.
+
+A repo that already has two such branches, say `main` and `Main`, refuses pushes and merges to both. Remove the extra one
+on the forge host. Pack the refs first, or on macOS the delete can take `main` with it:
+
+```sh
+git --git-dir ~/forge/<repo>.git pack-refs --all
+git --git-dir ~/forge/<repo>.git update-ref -d refs/heads/Main
+```
+
 When `--reject-co-authored-by` is enabled on a repo, the hook also rejects any branch push introducing a commit with an
 AI `Co-Authored-By:` trailer (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini), and `anvil pr merge`
 refuses PRs whose commits carry one.
 
-Feature branches match no pattern and, with `reject_co_authored_by` off, the hook exits at once. A `pre-receive` hook
+Other pushes to feature branches pass, unless `reject_co_authored_by` is on and finds a trailer. A `pre-receive` hook
 that was there before anvil's is kept as `pre-receive.chained` and runs after anvil's checks pass. `anvil serve`
 reinstalls the hook on every repo at start.
 

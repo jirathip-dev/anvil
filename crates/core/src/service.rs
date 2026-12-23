@@ -894,7 +894,7 @@ fn validate_pr_mergeable(pr: &PullRequest, allow_main: bool) -> Result<()> {
     if pr.draft {
         return Err(anyhow::Error::new(DraftMergeError));
     }
-    if !allow_main && matches!(pr.base_branch.as_str(), "main" | "master") {
+    if !allow_main && protect::is_production_branch(&pr.base_branch) {
         bail!(
             "refusing to merge PR #{} directly into `{}` without allow_main",
             pr.number,

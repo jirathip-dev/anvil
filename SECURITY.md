@@ -24,12 +24,12 @@ anvil is a forge for one owner and their agents on machines they control. Know w
 
 - Each repo's `pre-receive` hook runs inside `git receive-pack`, so it holds for Smart HTTP and for local pushes
   alike. On a protected branch (by default `main`, `master` and `staging`) it refuses deletion, force-pushes and
-  direct pushes.
+  direct pushes. Names match in any letter case, and a branch that differs only by case from an existing one is refused.
 - The only ways past it are anvil's own merge, which sets `ANVIL_INTERNAL_MERGE=1` on its push, and the repo's
   owner token. The daemon strips both variables before it runs git for a client, so over HTTP the token must be
   sent as `git push -o anvil-owner-token=<token>`. The token is random, shown once, and stored only as its sha256.
 - A merge also needs every required check (`anvil repos protect --require-check`) to be `pass` on the pull
-  request's live head commit, and refuses a `main` or `master` base unless `allow_main` is given.
+  request's live head commit, and refuses a `main` or `master` base (in any letter case) unless `allow_main` is given.
 - Protection guards against mistakes and misbehaving agents on the network path. It does not guard against someone
   with a shell as the forge's user: they can edit the hooks or the database directly.
 

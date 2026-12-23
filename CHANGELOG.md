@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Match protected branches in any letter case. On a case-insensitive filesystem (the macOS default) a push to
+  `refs/heads/MAIN` or `refs/HEADS/main` could rewrite or delete `main` without the owner token. The hook now also
+  refuses a branch that differs only by case from an existing one, or that the filesystem opens as the same file (such
+  as `main` with a zero-width character on HFS+), and a PR into `Main` or `MASTER` needs `allow_main`.
+  **After upgrading, run `anvil repos protect --all`** (or restart `anvil serve`) to give existing repos the new hook
+  (#106).
 - Require the exact repo name everywhere. On a case-insensitive filesystem (the macOS default), `DEMO` reached the repo
   `demo` with default protection, so a PR could merge without its required checks and creating `DEMO` reset `demo`'s
   hook. Another spelling is now `404` over REST and git, and a new repo name must differ from existing ones by more than

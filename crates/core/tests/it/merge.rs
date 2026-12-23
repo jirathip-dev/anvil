@@ -1,46 +1,21 @@
-use super::support::{git, init_work, temp_base};
+use super::fixture::{init_work_repo, push_env, push_with, Fixture};
+use super::support::{git, temp_base};
 use anvil_core::git::{self, CommitIdentity};
 use anvil_core::AnvilService;
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct Fixture {
-    base: PathBuf,
-    forge: PathBuf,
-    work: PathBuf,
-    svc: AnvilService,
-}
-
-impl Fixture {
-    fn open_pr(&self, head: &str, base: &str, title: &str) -> Result<anvil_core::model::PullRequest> {
-        self.svc.create_pr("demo", None, head, base, title, "", false, "test")
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.base));
-    }
-}
-
 const AI_TRAILERS: &str = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\
                            Co-authored-by: Codex <codex@openai.com>";
-
-fn init_work_repo(svc: &AnvilService, forge: &Path, work: &Path) -> Result<()> {
-    svc.create_repo("demo", "staging", "test")?;
-    let origin = forge.join("demo.git").to_string_lossy().into_owned();
-    init_work(work, "staging", &origin)?;
-    commit(work, "a.txt", "base")?;
-    git(work, &["push", "-q", "origin", "staging"])?;
-    Ok(())
-}
 
 fn fixture(tag: &str) -> Result<Fixture> {
     let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?;
     init_work_repo(&svc, &forge, &work)?;
+    commit(&work, "a.txt", "base")?;
+    git(&work, &["push", "-q", "origin", "staging"])?;
     push_internal(&work, "staging:main")?;
     git(&work, &["checkout", "-q", "-b", "feat/1"])?;
     commit(&work, "b.txt", &format!("add b\n\nwhy b\n\n{AI_TRAILERS}"))?;
@@ -58,13 +33,7 @@ fn commit(work: &Path, file: &str, message: &str) -> Result<()> {
 }
 
 fn push_internal(work: &Path, refspec: &str) -> Result<()> {
-    let out = Command::new("git")
-        .current_dir(work)
-        .env("ANVIL_INTERNAL_MERGE", "1")
-        .args(["push", "-q", "origin", refspec])
-        .output()?;
-    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    Ok(())
+    push_with(work, &["-q", "origin", refspec], &[("ANVIL_INTERNAL_MERGE", "1")])
 }
 
 fn show(fx: &Fixture, format: &str, rev: &str) -> Result<String> {
@@ -205,18 +174,14 @@ fn merge_into_a_symbolic_base_leaves_production_and_the_pr_untouched() -> Result
     let before = main()?;
     let pr = fx.open_pr("feat/1", "staging", "Feature")?;
     git(&bare, &["symbolic-ref", "refs/heads/staging", "refs/heads/main"])?;
-    let err = fx.svc.merge_pr("demo", pr.number, false, "test").err();
-    let err = err.map_or_default(|e| format!("{e:#}"));
+    let err = format!("{:#}", fx.merge_err("demo", pr.number, false)?);
     assert!(err.contains("symbolic ref"), "{err}");
     assert_eq!(main()?, before);
     let open = fx.svc.get_pr("demo", pr.number)?;
     assert_eq!(open.state, "open");
     assert!(open.merge_sha.is_none());
-    let out = Command::new("git")
-        .current_dir(&fx.work)
-        .env("ANVIL_INTERNAL_MERGE", "1")
-        .args(["push", "origin", "feat/1:refs/heads/staging"])
-        .output()?;
+    let refspec = ["origin", "feat/1:refs/heads/staging"];
+    let out = push_env(&fx.work, &refspec, &[("ANVIL_INTERNAL_MERGE", "1")])?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success() && stderr.contains("symbolic branch 'staging'"),
@@ -486,6 +451,8 @@ impl Drop for PauseHook {
 #[cfg(unix)]
 fn init_feature_repo(svc: &AnvilService, forge: &Path, work: &Path) -> Result<()> {
     init_work_repo(svc, forge, work)?;
+    commit(work, "a.txt", "base")?;
+    git(work, &["push", "-q", "origin", "staging"])?;
     git(work, &["checkout", "-q", "-b", "feat/1"])?;
     commit(work, "b.txt", "add b")?;
     git(work, &["push", "-q", "-u", "origin", "feat/1"])?;
@@ -780,45 +747,35 @@ fn failed_pr_merge_and_edit_do_not_create_lock_files() -> Result<()> {
     let lock_dir = PathBuf::from(lock_dir);
 
     for (repo, number) in [("absent", 123_u64), ("demo", 999_u64)] {
-        let merge_err = fx
-            .svc
-            .merge_pr(repo, number, false, "test")
-            .err()
-            .with_context(|| format!("expected merge of {repo} #{number} to fail"))?;
+        let merge_err = fx.merge_err(repo, number, false)?;
         assert!(merge_err.to_string().contains("not found"), "{merge_err:#}");
 
-        let edit_err = fx
-            .svc
-            .update_pr(repo, number, Some("x"), None, Some(true), "test")
+        let edit = fx.svc.update_pr(repo, number, Some("x"), None, Some(true), "test");
+        let edit_err = edit
             .err()
-            .ok_or_else(|| anyhow::anyhow!("expected edit of {repo} #{number} to fail"))?;
+            .with_context(|| format!("edit of {repo} #{number} must fail"))?;
         assert!(edit_err.to_string().contains("not found"), "{edit_err:#}");
         assert!(
             !lock_dir.exists(),
-            "missing PR {repo} #{number} must not create {}",
-            lock_dir.display()
+            "missing PR {repo} #{number} must not create lock dir"
         );
     }
 
     let draft_pr = fx
         .svc
         .create_pr("demo", None, "feat/1", "staging", "Draft", "", true, "test")?;
-    let draft_err = fx
-        .svc
-        .merge_pr("demo", draft_pr.number, false, "test")
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected draft PR merge to fail"))?;
+    let draft_err = fx.merge_err("demo", draft_pr.number, false)?;
     assert!(draft_err.is::<anvil_core::DraftMergeError>(), "{draft_err:#}");
     assert!(!lock_dir.exists(), "rejected draft merge must not create lock dir");
 
-    let main_pr = fx.open_pr("feat/1", "main", "Main PR")?;
-    let main_err = fx
-        .svc
-        .merge_pr("demo", main_pr.number, false, "test")
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected main PR merge without allow_main to fail"))?;
-    assert!(main_err.to_string().contains("allow_main"), "{main_err:#}");
-    assert!(!lock_dir.exists(), "rejected main merge must not create lock dir");
+    let mut main_prs = Vec::new();
+    for base in ["main", "Main", "MASTER"] {
+        let pr = fx.open_pr("feat/1", base, "Main PR")?.number;
+        let err = fx.merge_err("demo", pr, false)?;
+        assert!(err.to_string().contains("allow_main"), "{base}: {err:#}");
+        assert!(!lock_dir.exists(), "rejected {base} merge must not create lock dir");
+        main_prs.push(pr);
+    }
 
     fx.svc
         .update_pr("demo", draft_pr.number, None, None, Some(false), "test")?;
@@ -827,7 +784,9 @@ fn failed_pr_merge_and_edit_do_not_create_lock_files() -> Result<()> {
     assert!(lock_dir.join("demo").join(format!("{}.lock", draft_pr.number)).exists());
     assert!(!lock_dir.join("absent").exists());
     assert!(!lock_dir.join("demo/999.lock").exists());
-    assert!(!lock_dir.join("demo").join(format!("{}.lock", main_pr.number)).exists());
+    for pr in main_prs {
+        assert!(!lock_dir.join(format!("demo/{pr}.lock")).exists());
+    }
     Ok(())
 }
 
@@ -970,6 +929,14 @@ fn land_tree_on_main(fx: &Fixture, tree_of: &str, message: &str) -> Result<()> {
     push_internal(&fx.work, &format!("{sha}:refs/heads/main"))
 }
 
+fn release(fx: &Fixture, versions: &[&str]) -> Result<()> {
+    for version in versions {
+        let staged = stage(fx, "a.txt", version)?;
+        land_tree_on_main(fx, &staged, &format!("release {version}"))?;
+    }
+    Ok(())
+}
+
 fn normal_merge(fx: &Fixture, head: &str) -> Result<String> {
     git(&fx.work, &["merge-tree", "--write-tree", "origin/main", head])
 }
@@ -1024,10 +991,7 @@ fn promote_err(fx: &Fixture, head: &str) -> Result<String> {
 fn squashed_promotions_do_not_block_the_next_snapshots() -> Result<()> {
     for (content, conflicts) in [("v3", true), ("base", false)] {
         let fx = fixture(&format!("squashed-{conflicts}"))?;
-        for version in ["v1", "v2"] {
-            let staged = stage(&fx, "a.txt", version)?;
-            land_tree_on_main(&fx, &staged, &format!("release {version}"))?;
-        }
+        release(&fx, &["v1", "v2"])?;
         let head = stage(&fx, "a.txt", content)?;
         let normal = normal_merge(&fx, &head).ok();
         assert_eq!(normal.is_none(), conflicts);
@@ -1045,8 +1009,7 @@ fn squashed_promotions_do_not_block_the_next_snapshots() -> Result<()> {
 #[test]
 fn main_only_change_is_refused_by_name_until_staging_merges_it() -> Result<()> {
     let fx = fixture("main-only")?;
-    let staged = stage(&fx, "a.txt", "v1")?;
-    land_tree_on_main(&fx, &staged, "release v1")?;
+    release(&fx, &["v1"])?;
     advance(&fx, "main", "hotfix.txt", "urgent hotfix")?;
     let head = stage(&fx, "a.txt", "v2")?;
     let err = promote_err(&fx, &head)?;
@@ -1097,18 +1060,14 @@ fn assert_undo_after_sync_is_kept(fx: &Fixture) -> Result<()> {
 #[test]
 fn rollback_after_main_was_merged_into_staging_is_refused() -> Result<()> {
     let fx = fixture("rollback-after-sync")?;
-    for version in ["v1", "v2"] {
-        let staged = stage(&fx, "a.txt", version)?;
-        land_tree_on_main(&fx, &staged, &format!("release {version}"))?;
-    }
+    release(&fx, &["v1", "v2"])?;
     assert_undo_after_sync_is_kept(&fx)
 }
 
 #[test]
 fn hotfix_reverted_after_main_was_merged_into_staging_stays_reverted() -> Result<()> {
     let fx = fixture("hotfix-reverted-after-sync")?;
-    let staged = stage(&fx, "a.txt", "v1")?;
-    land_tree_on_main(&fx, &staged, "release v1")?;
+    release(&fx, &["v1"])?;
     advance(&fx, "main", "hotfix.txt", "urgent hotfix")?;
     assert_undo_after_sync_is_kept(&fx)
 }
@@ -1132,8 +1091,7 @@ fn assert_undone_work_is_refused(fx: &Fixture, revert: &[&str]) -> Result<()> {
 #[test]
 fn feature_reverted_on_main_after_a_squashed_release_stays_reverted() -> Result<()> {
     let fx = fixture("feature-reverted")?;
-    let staged = stage(&fx, "a.txt", "v1")?;
-    land_tree_on_main(&fx, &staged, "release v1")?;
+    release(&fx, &["v1"])?;
     stage(&fx, "other.txt", "other")?;
     let feature = stage(&fx, "feature.txt", "risky feature")?;
     checkout(&fx, "main", "main")?;
@@ -1160,8 +1118,7 @@ fn hotfix_merged_into_both_branches_then_reverted_on_main_is_refused() -> Result
     for synced in [false, true] {
         let fx = fixture(&format!("hotfix-both-{synced}"))?;
         if synced {
-            let staged = stage(&fx, "a.txt", "v1")?;
-            land_tree_on_main(&fx, &staged, "release v1")?;
+            release(&fx, &["v1"])?;
             sync_main_into_staging(&fx)?;
         }
         branch_hotfix(&fx)?;
@@ -1229,10 +1186,7 @@ fn hotfix_reverted_on_main_is_refused_after_a_later_release() -> Result<()> {
 #[test]
 fn rollback_on_main_is_refused_when_staging_undid_and_restored_the_release() -> Result<()> {
     let fx = fixture("rollback-restored")?;
-    for version in ["v1", "v2"] {
-        let staged = stage(&fx, "a.txt", version)?;
-        land_tree_on_main(&fx, &staged, &format!("release {version}"))?;
-    }
+    release(&fx, &["v1", "v2"])?;
     for version in ["v1", "v2"] {
         stage(&fx, "a.txt", version)?;
     }
@@ -1271,4 +1225,16 @@ fn hotfix_reverted_on_main_is_refused_when_its_file_has_other_changes() -> Resul
     )?;
     let named: Vec<String> = named.lines().map(str::to_owned).collect();
     assert_only_named(&fx, &stage(&fx, "later.txt", "later")?, &named)
+}
+
+#[test]
+fn promotion_guard_covers_case_variants_of_main() -> Result<()> {
+    let fx = fixture("guard-case")?;
+    let before = show(&fx, "%H", "origin/main")?;
+    std::fs::write(fx.forge.join("demo.git/promotion.json"), policy().to_string())?;
+    let pr = fx.open_pr("feat/1", "Main", "Case PR")?;
+    let err = fx.merge_err("demo", pr.number, true)?;
+    assert!(err.to_string().contains("accepts no merges"), "{err:#}");
+    assert_eq!(show(&fx, "%H", "origin/main")?, before);
+    Ok(())
 }

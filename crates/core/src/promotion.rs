@@ -19,7 +19,7 @@ struct Receipt {
 
 pub(crate) fn authorize(dir: &Path, pr: &PullRequest, approval: Option<(&str, &str)>) -> Result<()> {
     let path = dir.join("promotion.json");
-    let guarded = matches!(pr.base_branch.as_str(), "main" | "master") && (path.try_exists()? || path.is_symlink());
+    let guarded = crate::protect::is_production_branch(&pr.base_branch) && (path.try_exists()? || path.is_symlink());
     if !guarded {
         ensure!(approval.is_none(), "snapshot approval requires a guarded target");
         return Ok(());
