@@ -213,7 +213,7 @@ impl AnvilService {
         })
         .to_string();
         for (url, secret) in subs {
-            webhook::deliver_async(url, &secret, kind.to_string(), payload.clone());
+            webhook::deliver_async(&url, &secret, kind, payload.clone());
         }
     }
 
@@ -946,6 +946,7 @@ impl AnvilService {
     }
 
     pub fn add_webhook(&self, url: &str, repo: Option<&str>, events: &[String], secret: &str) -> Result<WebhookSub> {
+        webhook::validate_webhook_url(url)?;
         self.with_store(|s| s.add_webhook(url, repo, events, secret))
     }
 

@@ -41,5 +41,7 @@ anvil is a forge for one owner and their agents on machines they control. Know w
 - `anvil mirror` scans the branch for strings that look like access tokens and private keys before it pushes to a
   remote, and refuses on a hit. It pushes only over `https`, `http`, `ssh` and local paths, so a remote cannot name a
   command to run (`--receive-pack=`, `ext::`). The scan is a safety net, not a secret scanner: keep secrets out of the repo.
+- Webhooks are delivered only to `http` and `https` URLs. Other schemes and values that `curl` would read as an option are
+  refused when the webhook is added and again before each delivery.
 - Webhooks are signed with HMAC-SHA256 over the raw body (`X-Anvil-Signature-256`) when given a secret; verify the
   signature before acting on a payload.

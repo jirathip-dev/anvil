@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Refuse a webhook `url` that is not `http://` or `https://` with a host, or that contains whitespace or control
+  characters (`400` over REST). Any string was stored and handed to `curl`, so `file://` or `gopher://` URLs and `curl`
+  options such as `-o` could run on every event. `curl` now also gets `--proto =http,https` and `--` before the URL.
+  Webhooks already stored with such a URL stay listed but are no longer delivered; remove them with
+  `anvil webhook rm <id>` (#66).
 - Ignore `refs/replace/*` in every git process anvil starts, so a pushed replace ref can no longer fake a PR diff, hide
   an AI trailer or get a secret past the mirror leak scan. The `pre-receive` hook now lets a push create or update only
   branches and tags; other refs can still be deleted. `anvil serve` installs the new hook at start; without a restart,

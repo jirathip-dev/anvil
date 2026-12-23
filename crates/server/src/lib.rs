@@ -1202,6 +1202,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_add_refuses_a_non_http_url_with_400_and_stores_nothing() -> Result<()> {
+        let (_base, app) = seeded_app("webhook-url")?;
+        for url in ["file:///etc/passwd", "-o/tmp/x", "http://"] {
+            let (s, e) = post_json(&app, "/api/v1/webhooks", &json!({ "url": url })).await?;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+            assert!(e.to_string().contains("invalid webhook url"), "{e}");
+        }
+        let hooks = get_json(&app, "/api/v1/webhooks").await?;
+        assert_eq!(hooks, json!([]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn smart_http_serves_only_the_exact_repo_name() -> Result<()> {
         let (_base, app) = seeded_app("git-spelling")?;
         let refs = "info/refs?service=git-receive-pack";

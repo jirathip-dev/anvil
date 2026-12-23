@@ -164,6 +164,9 @@ Event kinds: `repo.created`, `repo.protection`, `repo.owner_token_rotated`, `rep
 | `POST` | `/api/v1/webhooks` | `{"url", "repo"?, "events"?, "secret"?}` | the subscription |
 | `DELETE` | `/api/v1/webhooks/{id}` | | `{"removed": true\|false}` |
 
+`url` must start with `http://` or `https://`, name a host, and contain no whitespace or control characters; anything
+else is `400`.
+
 Each matching event is `POST`ed as JSON, fire and forget, with an 8 second timeout:
 
 ```json

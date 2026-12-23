@@ -169,3 +169,10 @@ fetched and merged, even if a concurrent read refreshed the branch tip.
 Mint a new owner promotion/hotfix token for `repo` (replacing any previous one) and return it. Only its
 sha256 is stored. Pass the token as `ANVIL_OWNER_TOKEN` or `git push -o anvil-owner-token=...`. On failure the
 previous token stays valid in both the DB and the hook.
+
+## [`crates/core/src/webhook.rs`](../crates/core/src/webhook.rs)
+
+A webhook URL is an argument to `curl`, which supports many protocols and reads a leading `-` as an option.
+`validate_webhook_url` accepts only `http` and `https` URLs with a host. `add_webhook` calls it before storing, and
+`curl_command` calls it again because the database can hold URLs stored before the check existed. Such a subscription is
+skipped without an error. Validation errors do not repeat the URL, which can contain credentials.
