@@ -15,6 +15,9 @@ The REST API and git routes have **no authentication**: bind anvil to `127.0.0.1
 trust, never to a public interface ([SECURITY.md](../SECURITY.md)). Writes accept an optional `"actor"` field that
 is recorded on the event log (default `http`). Errors come back as `{"error": "..."}` with a 4xx or 5xx status.
 
+`{repo}` must be the repo's exact name: another spelling (`DEMO` for `demo`) is `404 Not Found` on every route, git
+included, even on a case-insensitive filesystem.
+
 ## Git Smart HTTP
 
 ```sh
@@ -22,8 +25,8 @@ git clone http://127.0.0.1:7781/git/<repo>.git
 git push http://127.0.0.1:7781/git/<repo>.git <branch>
 ```
 
-Requests go to `git http-backend` with the forge dir as its root, so every repo under it is served, and pushes
-run the repo's hooks, including [branch protection](commands.md#branch-protection). The daemon strips
+Requests go to `git http-backend` with the forge dir as its root, so every repo under it is served by its exact name,
+and pushes run the repo's hooks, including [branch protection](commands.md#branch-protection). The daemon strips
 `ANVIL_INTERNAL_MERGE` and `ANVIL_OWNER_TOKEN` from its own environment before running git, so the only way to
 give the owner token over HTTP is `git push -o anvil-owner-token=<token>`. Request bodies are capped at 128 MiB.
 
@@ -49,6 +52,9 @@ Protection settings look like this; `PATCH` replaces each field it is given and 
   "updated_at": 1766102400
 }
 ```
+
+Creating a repo that already exists keeps its settings. A name that differs from an existing repo only by case is
+refused with `400 Bad Request` on every platform.
 
 The owner token is set only from the CLI (`anvil repos protect <repo> --rotate-owner-token`).
 

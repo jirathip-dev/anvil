@@ -44,9 +44,10 @@ fn race_args(root: &Path, db_abs: &str, variant: RaceVariant) -> Result<(Option<
     Ok(match variant {
         RaceVariant::SameForge => (None, db.clone(), forge, db),
         RaceVariant::SeparateForge => {
-            let empty = root.join("empty");
-            std::fs::create_dir_all(&empty)?;
-            (None, db.clone(), empty, db)
+            let other = root.join("other");
+            std::fs::create_dir_all(&other)?;
+            git(&other, &["init", "-q", "--bare", "demo.git"])?;
+            (None, db.clone(), other, db)
         }
         RaceVariant::RelativeUriAlias => (Some(forge.clone()), "db".to_string(), forge, "file:db".to_string()),
         RaceVariant::AbsoluteUriAlias => (Some(forge.clone()), db, forge, format!("file://{db_abs}?mode=rwc")),

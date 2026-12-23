@@ -259,6 +259,52 @@ fn reconcile_backfills_hooks_and_chains_existing_hooks() -> Result<()> {
 }
 
 #[test]
+fn another_spelling_never_reaches_the_repo_or_its_hook() -> Result<()> {
+    let fx = fixture("spelling")?;
+    let (branches, checks) = (["release/*".to_string()], ["ci".to_string()]);
+    fx.svc
+        .set_protection("demo", Some(&branches), Some(&checks), Some(true), "test")?;
+    fx.svc.rotate_owner_token("demo", "test")?;
+    let hook = fx.base.join("forge/demo.git/hooks/pre-receive");
+    let before = std::fs::read(&hook)?;
+    let pr = fx
+        .svc
+        .create_pr("demo", None, "feat/1", "staging", "t", "", false, "test")?;
+
+    for other in ["DEMO", "Demo"] {
+        let refused = fx.svc.create_repo(other, "main", "test");
+        assert!(refused.is_err_and(|e| e.to_string().contains("`demo.git` already exists")));
+        assert!(!fx.svc.repo_exists(other));
+        let missing = [
+            fx.svc.get_protection(other).map(drop),
+            fx.svc.set_protection(other, None, Some(&[]), None, "test").map(drop),
+            fx.svc.rotate_owner_token(other, "test").map(drop),
+            fx.svc.list_issues(other, true).map(drop),
+            fx.svc.list_prs(other, true).map(drop),
+            fx.svc
+                .create_pr(other, None, "feat/1", "staging", "t", "", false, "test")
+                .map(drop),
+            fx.svc.merge_pr(other, pr.number, false, "test").map(drop),
+            fx.svc.mirror_push(other, "unused", "staging", true, "test").map(drop),
+        ];
+        for (i, res) in missing.into_iter().enumerate() {
+            assert!(
+                res.is_err_and(|e| e.is::<anvil_core::git::RepoNotFound>()),
+                "{other} call {i}"
+            );
+        }
+        assert_eq!(std::fs::read(&hook)?, before);
+    }
+
+    let stored = fx.svc.get_protection("demo")?;
+    fx.svc.create_repo("demo", "main", "test")?;
+    assert_eq!(std::fs::read(&hook)?, before);
+    assert_eq!(fx.svc.get_protection("demo")?, stored);
+    assert!(stored.owner_token_set && stored.reject_co_authored_by);
+    Ok(())
+}
+
+#[test]
 fn owner_tokens_are_random_and_rotation_replaces_the_old_one() -> Result<()> {
     let fx = fixture("tokens")?;
     let first = fx.svc.rotate_owner_token("demo", "test")?;

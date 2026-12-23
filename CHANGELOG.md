@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Require the exact repo name everywhere. On a case-insensitive filesystem (the macOS default), `DEMO` reached the repo
+  `demo` with default protection, so a PR could merge without its required checks and creating `DEMO` reset `demo`'s
+  hook. Another spelling is now `404` over REST and git, and a new repo name must differ from existing ones by more than
+  case. Issue, PR and check calls for a repo that is not in the forge dir are refused too (#107).
+
 ### Fixed
 
 - Merge pull requests inside the bare repo instead of a full clone and checkout, so a merge or a conflict answers in

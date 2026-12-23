@@ -86,18 +86,25 @@ pub(crate) fn router() -> Router<AppState> {
     )
 }
 
+fn missing_repo(err: &anyhow::Error) -> Option<ApiError> {
+    err.is::<anvil_core::git::RepoNotFound>()
+        .then(|| ApiError::not_found(err))
+}
+
 fn ok_json<T>(res: anyhow::Result<T>) -> ApiJson<T> {
-    res.map(Json).map_err(ApiError::bad_request)
+    res.map(Json)
+        .map_err(|err| missing_repo(&err).unwrap_or_else(|| ApiError::bad_request(err)))
 }
 
 fn ok_internal<T>(res: anyhow::Result<T>) -> ApiJson<T> {
-    res.map(Json).map_err(ApiError::internal)
+    res.map(Json)
+        .map_err(|err| missing_repo(&err).unwrap_or_else(|| ApiError::internal(err)))
 }
 
 fn notify_json<T>(st: &AppState, res: anyhow::Result<T>) -> ApiJson<T> {
-    let out = res.map_err(ApiError::bad_request)?;
+    let out = ok_json(res)?;
     st.notify();
-    Ok(Json(out))
+    Ok(out)
 }
 
 async fn blocking<T, F>(st: &AppState, f: F) -> Result<T, ApiError>
@@ -112,6 +119,9 @@ where
 }
 
 fn pr_error(err: &anyhow::Error) -> ApiError {
+    if let Some(missing) = missing_repo(err) {
+        return missing;
+    }
     let retryable = err.is::<DraftMergeError>()
         || err.is::<PrLockBusyError>()
         || err.is::<anvil_core::git::HeadChanged>()
@@ -418,7 +428,7 @@ async fn pr_update(
 }
 
 async fn pr_diff(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)>) -> ApiJson<Value> {
-    let diff = blocking(&st, move |svc| svc.pr_diff(&repo, n).map_err(ApiError::bad_request)).await?;
+    let diff = blocking(&st, move |svc| svc.pr_diff(&repo, n).map_err(|err| pr_error(&err))).await?;
     Ok(Json(json!({ "diff": diff })))
 }
 

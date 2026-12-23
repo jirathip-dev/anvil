@@ -22,6 +22,17 @@
 
 ## [`crates/core/src/git.rs`](../crates/core/src/git.rs)
 
+**`bare_path`**
+
+The only way from a repo name to its directory. It lists the forge dir and needs an entry that equals `{repo}.git` byte
+for byte, because a case-insensitive filesystem opens `demo.git` for `DEMO` while the database keeps the two names
+apart, so `DEMO` would act on `demo` with default protection. Do not replace the listing with an existence check.
+
+- `RepoNotFound` — No repo has exactly this name. The HTTP API returns it as `404`.
+
+`init_bare_repo` returns an existing repo of the same spelling unchanged and refuses a name that matches another entry
+when case is ignored, on every platform.
+
 **`merge_branch`**
 
 Merge `head_branch` into `base_branch` inside the bare repo, without a clone or a worktree.

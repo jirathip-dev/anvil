@@ -559,11 +559,12 @@ fn edit_target(fx: &Fixture, db: &Path, handle: EditHandle) -> Result<(PathBuf, 
     match handle {
         EditHandle::SameDb => Ok((fx.forge.clone(), db.to_path_buf())),
         EditHandle::SeparateForgeSymlink => {
-            let empty_forge = fx.base.join("empty-forge");
-            std::fs::create_dir_all(&empty_forge)?;
+            let other_forge = fx.base.join("other-forge");
+            std::fs::create_dir_all(&other_forge)?;
+            git(&other_forge, &["init", "-q", "--bare", "demo.git"])?;
             let db_link = fx.base.join("anvil-link.db");
             std::os::unix::fs::symlink(db, &db_link)?;
-            Ok((empty_forge, db_link))
+            Ok((other_forge, db_link))
         }
         EditHandle::SqliteUri => Ok((
             fx.forge.clone(),

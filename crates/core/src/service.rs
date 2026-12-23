@@ -153,7 +153,7 @@ impl AnvilService {
     }
 
     fn with_repo_store<R>(&self, repo: &str, f: impl FnOnce(&mut AnvilStore) -> Result<R>) -> Result<R> {
-        git::validate_repo_name(repo)?;
+        let _ = git::bare_path(&self.forge_dir, repo)?;
         self.with_store(f)
     }
 
@@ -319,7 +319,7 @@ impl AnvilService {
         body: &str,
         anchor: Option<&LineAnchor>,
     ) -> Result<IssueComment> {
-        git::validate_repo_name(repo)?;
+        let _ = git::bare_path(&self.forge_dir, repo)?;
         anyhow::ensure!(!body.trim().is_empty(), "comment body is empty");
         if let Some(a) = anchor {
             let diff = self.pr_diff(repo, number)?;
@@ -431,7 +431,6 @@ impl AnvilService {
         draft: bool,
         actor: &str,
     ) -> Result<PullRequest> {
-        git::validate_repo_name(repo)?;
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
         let issue = match issue {
             Some(number) => Some(self.get_issue(repo, number)?.number),
@@ -642,7 +641,7 @@ impl AnvilService {
 
     /// Protection settings for `repo`, falling back to the defaults when none are stored. Fails for an unknown repo.
     pub fn get_protection(&self, repo: &str) -> Result<BranchProtection> {
-        let _ = self.existing_bare(repo)?;
+        let _ = git::bare_path(&self.forge_dir, repo)?;
         Ok(self.with_store(|s| stored_protection(s, repo))?.0)
     }
 
@@ -654,7 +653,7 @@ impl AnvilService {
     /// Whether `repo` names an existing bare repo in the forge dir.
     #[must_use]
     pub fn repo_exists(&self, repo: &str) -> bool {
-        self.existing_bare(repo).is_ok()
+        git::bare_path(&self.forge_dir, repo).is_ok()
     }
 
     /// Validate protected branch patterns and required check names without touching anything.
@@ -710,7 +709,7 @@ impl AnvilService {
         repo: &str,
         change: impl FnOnce(&mut BranchProtection, &mut Option<String>),
     ) -> Result<BranchProtection> {
-        let bare = self.existing_bare(repo)?;
+        let bare = git::bare_path(&self.forge_dir, repo)?;
         self.with_store(|s| {
             let (prev, prev_owner) = stored_protection(s, repo)?;
             let (mut next, mut owner) = (prev.clone(), prev_owner.clone());
@@ -741,12 +740,6 @@ impl AnvilService {
             }
             Ok(stored_protection(s, repo)?.0)
         })
-    }
-
-    fn existing_bare(&self, repo: &str) -> Result<PathBuf> {
-        let bare = git::bare_path(&self.forge_dir, repo)?;
-        anyhow::ensure!(bare.is_dir(), "repo `{repo}` not found");
-        Ok(bare)
     }
 
     fn install_protection_hook(&self, repo: &str) -> Result<()> {

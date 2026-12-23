@@ -1120,6 +1120,94 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn another_spelling_of_a_repo_is_not_found_over_http() -> Result<()> {
+        let (base, svc) = seeded_service("spelling")?;
+        svc.set_protection("demo", None, Some(&["ci".to_string()]), None, "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let hook = base.join("forge/demo.git/hooks/pre-receive");
+        let before = std::fs::read(&hook)?;
+        let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "dev", "title": "t" });
+        let (s, pr) = post_json(&app, "/api/v1/repos/demo/prs", &new_pr).await?;
+        assert_eq!(s, StatusCode::OK, "{pr}");
+        let sha = pr.get("head_sha").and_then(Value::as_str).unwrap_or_default();
+
+        for path in [
+            "protection",
+            "issues",
+            "issues/1",
+            "issues/1/comments",
+            "prs",
+            "prs/1",
+            "prs/1/diff",
+            "prs/1/comments",
+            &format!("checks/{sha}"),
+            "branches",
+            "tree/main",
+            "blob/main/README.md",
+            "commits/main",
+            &format!("commit/{sha}"),
+            "compare/main...drover/issue-3",
+            "search?q=a",
+            "stats",
+            "stats/main",
+        ] {
+            let (s, _, b) = get(&app, &format!("/api/v1/repos/DEMO/{path}")).await?;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {}", String::from_utf8_lossy(&b));
+        }
+        for (method, path, payload) in [
+            ("PATCH", "protection", json!({ "require_checks": [] })),
+            ("POST", "issues", json!({ "title": "t" })),
+            ("PATCH", "issues/1", json!({ "title": "t" })),
+            ("POST", "issues/1/comments", json!({ "body": "b" })),
+            ("POST", "prs", new_pr),
+            ("PATCH", "prs/1", json!({ "title": "t" })),
+            ("POST", "prs/1/comments", json!({ "body": "b" })),
+            ("POST", "prs/1/merge", json!({})),
+            ("POST", "prs/1/merge-reviewed", json!({ "expected_head": sha })),
+            (
+                "POST",
+                &format!("checks/{sha}"),
+                json!({ "name": "ci", "state": "pass" }),
+            ),
+            ("POST", "mirror", json!({ "remote_url": "unused" })),
+        ] {
+            let (s, e) = send_json(&app, method, &format!("/api/v1/repos/DEMO/{path}"), &payload).await?;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{method} {path}: {e}");
+        }
+
+        let (s, e) = post_json(&app, "/api/v1/repos", &json!({ "name": "DEMO" })).await?;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        assert!(e.to_string().contains("`demo.git` already exists"), "{e}");
+        assert_eq!(std::fs::read(&hook)?, before);
+        assert_eq!(svc.get_pr("demo", 1)?.state, "open");
+        assert_eq!(svc.get_protection("demo")?.require_checks, ["ci"]);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn smart_http_serves_only_the_exact_repo_name() -> Result<()> {
+        let (base, app) = seeded_app("git-spelling")?;
+        let refs = "info/refs?service=git-receive-pack";
+        for (repo, want) in [
+            ("demo.git", StatusCode::OK),
+            ("demo", StatusCode::OK),
+            ("DEMO.git", StatusCode::NOT_FOUND),
+            ("DEMO", StatusCode::NOT_FOUND),
+            ("demo.GIT", StatusCode::NOT_FOUND),
+            ("/DEMO.git", StatusCode::NOT_FOUND),
+            ("./DEMO.git", StatusCode::NOT_FOUND),
+            ("%44EMO.git", StatusCode::NOT_FOUND),
+            ("missing.git", StatusCode::NOT_FOUND),
+        ] {
+            let (s, _, b) = get(&app, &format!("/git/{repo}/{refs}")).await?;
+            assert_eq!(s, want, "{repo}: {}", String::from_utf8_lossy(&b));
+        }
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn smart_http_push_updates_pr_head_and_emits_synchronize() -> Result<()> {
         let (base, work, svc, server) = serve_demo("push").await?;

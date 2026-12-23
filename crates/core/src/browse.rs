@@ -1,4 +1,4 @@
-use crate::git::bare_path;
+use crate::git::{bare_path, validate_repo_name, RepoNotFound};
 use serde::Serialize;
 use std::fmt;
 use std::io::Read;
@@ -203,10 +203,14 @@ pub(crate) struct Repo {
 
 impl Repo {
     pub(crate) fn open(forge_dir: &Path, name: &str) -> BrowseResult<Self> {
-        let git_dir = bare_path(forge_dir, name).map_err(|e| BrowseError::Invalid(e.to_string()))?;
-        if !git_dir.is_dir() {
-            return Err(BrowseError::NotFound(format!("repo `{name}` not found")));
-        }
+        validate_repo_name(name).map_err(|e| BrowseError::Invalid(e.to_string()))?;
+        let git_dir = bare_path(forge_dir, name).map_err(|e| {
+            if e.is::<RepoNotFound>() {
+                BrowseError::NotFound(e.to_string())
+            } else {
+                BrowseError::Git(format!("{e:#}"))
+            }
+        })?;
         Ok(Self {
             name: name.to_string(),
             git_dir,

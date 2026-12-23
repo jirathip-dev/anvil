@@ -17,6 +17,9 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
     if rest.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
+    let Some((repo, tail)) = split_repo(&rest).filter(|(repo, _)| st.service.repo_exists(repo)) else {
+        return (StatusCode::NOT_FOUND, "repository not found").into_response();
+    };
     let method = req.method().as_str().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let content_type = req
@@ -39,7 +42,7 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
         .env_remove(anvil_core::protect::INTERNAL_MERGE_ENV)
         .env_remove(anvil_core::protect::OWNER_TOKEN_ENV)
         .env("REQUEST_METHOD", &method)
-        .env("PATH_INFO", format!("/{rest}"))
+        .env("PATH_INFO", format!("/{repo}.git/{tail}"))
         .env("QUERY_STRING", &query)
         .env("CONTENT_TYPE", &content_type)
         .env("CONTENT_LENGTH", body_bytes.len().to_string())
@@ -103,10 +106,9 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
     }
 
     if method == "POST" && rest.ends_with("git-receive-pack") && status.is_success() {
-        if let Some(repo) = pushed_repo(&rest) {
-            let service = std::sync::Arc::clone(&st.service);
-            drop(tokio::task::spawn_blocking(move || service.sync_pr_heads(&repo, "git-push")).await);
-        }
+        let service = std::sync::Arc::clone(&st.service);
+        let repo = repo.to_string();
+        drop(tokio::task::spawn_blocking(move || service.sync_pr_heads(&repo, "git-push")).await);
         st.notify();
     }
 
@@ -116,20 +118,25 @@ async fn git_smart_http(State(st): State<AppState>, Path(rest): Path<String>, re
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn pushed_repo(rest: &str) -> Option<String> {
-    let (repo_dir, _) = rest.trim_start_matches('/').split_once('/')?;
-    repo_dir.strip_suffix(".git").map(str::to_string)
+fn split_repo(rest: &str) -> Option<(&str, &str)> {
+    let (repo_dir, tail) = rest.trim_start_matches('/').split_once('/')?;
+    Some((repo_dir.strip_suffix(".git").unwrap_or(repo_dir), tail))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pushed_repo;
+    use super::split_repo;
 
     #[test]
-    fn pushed_repo_parses_receive_pack_path() {
-        assert_eq!(pushed_repo("drover.git/git-receive-pack").as_deref(), Some("drover"));
-        assert_eq!(pushed_repo("/anvil.git/git-receive-pack").as_deref(), Some("anvil"));
-        assert_eq!(pushed_repo("git-receive-pack"), None);
-        assert_eq!(pushed_repo("drover/git-receive-pack"), None);
+    fn split_repo_names_the_repo_with_or_without_the_git_suffix() {
+        let tail = "git-receive-pack";
+        assert_eq!(split_repo("drover.git/git-receive-pack"), Some(("drover", tail)));
+        assert_eq!(split_repo("/anvil.git/git-receive-pack"), Some(("anvil", tail)));
+        assert_eq!(split_repo("drover/git-receive-pack"), Some(("drover", tail)));
+        assert_eq!(
+            split_repo("./drover.git/info/refs"),
+            Some((".", "drover.git/info/refs"))
+        );
+        assert_eq!(split_repo("git-receive-pack"), None);
     }
 }
