@@ -463,7 +463,7 @@ async fn pr_merge_reviewed(
         }
         Err(err) if err.is::<anvil_core::git::MergeConflict>() => Ok((
             StatusCode::CONFLICT,
-            Json(json!({"code": "merge_conflict", "error": err.to_string()})),
+            Json(json!({"code": "merge_conflict", "error": format!("{err:#}")})),
         )
             .into_response()),
         Err(err) => Err(pr_error(&err)),

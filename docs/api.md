@@ -80,7 +80,7 @@ Issues and pull requests share one number sequence per repo, so comments on a PR
 | `POST` | `/api/v1/repos/{repo}/checks/{sha}` | `{"name", "state", "summary"?}` | the check run |
 
 For automated landing, post the full hexadecimal commit ID to `merge-reviewed`. Anvil compares it with the live
-head under the PR lock and verifies the fetched commit before merging. This route requires `drover/checks` plus
+head under the PR lock and verifies the branch again before merging. This route requires `drover/checks` plus
 the repo's required checks at that same commit. It rejects drafts and never permits `main` or `master`.
 Unknown fields (including `allow_main`) and missing IDs are rejected. A changed head, or a base branch that moved
 or was deleted during the merge, returns `409 Conflict`; other push failures (e.g. a hook rejection) return

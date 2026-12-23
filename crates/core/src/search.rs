@@ -314,23 +314,13 @@ fn read_field(reader: &mut impl BufRead, delim: u8, max: usize) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{git, init_work, temp_base};
     use anyhow::Result;
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    fn git(dir: &Path, args: &[&str]) -> Result<()> {
-        let st = Command::new("git").current_dir(dir).args(args).status()?;
-        anyhow::ensure!(st.success(), "git {args:?} failed");
-        Ok(())
-    }
 
     fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("anvil-search-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
+        let base = temp_base(tag);
         let forge = base.join("forge");
         std::fs::create_dir_all(&forge)?;
         git(&forge, &["init", "-q", "--bare", "-b", "main", "empty.git"])?;
@@ -355,22 +345,20 @@ mod tests {
             let work = base.join(format!("work-{name}"));
             std::fs::create_dir_all(work.join("src"))?;
             git(&forge, &["init", "-q", "--bare", "-b", "main", &format!("{name}.git")])?;
-            git(&work, &["init", "-q", "-b", "main"])?;
-            git(&work, &["config", "user.name", "t"])?;
-            git(&work, &["config", "user.email", "t@local"])?;
+            let origin = forge.join(format!("{name}.git")).to_string_lossy().into_owned();
+            init_work(&work, "main", &origin)?;
             for (path, body) in files {
                 std::fs::write(work.join(path), body)?;
             }
             git(&work, &["add", "."])?;
             git(&work, &["commit", "-q", "-m", "init"])?;
-            let origin = forge.join(format!("{name}.git"));
-            git(&work, &["push", "-q", &origin.to_string_lossy(), "main"])?;
+            git(&work, &["push", "-q", "origin", "main"])?;
             if name == "alpha" {
                 git(&work, &["checkout", "-q", "-b", "feat"])?;
                 std::fs::write(work.join("feat_only.rs"), "needle on feat\n")?;
                 git(&work, &["add", "."])?;
                 git(&work, &["commit", "-q", "-m", "feat"])?;
-                git(&work, &["push", "-q", &origin.to_string_lossy(), "feat"])?;
+                git(&work, &["push", "-q", &origin, "feat"])?;
             }
         }
         Ok((base, forge))
@@ -577,13 +565,10 @@ mod tests {
         let forge = root.join("forge");
         let work = root.join("work");
         std::fs::create_dir_all(&forge)?;
-        std::fs::create_dir_all(&work)?;
 
         let bare = forge.join("tagged.git");
         git(&forge, &["init", "-q", "--bare", "-b", "release", "tagged.git"])?;
-        git(&work, &["init", "-q", "-b", "release"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
+        init_work(&work, "release", &bare.to_string_lossy())?;
 
         std::fs::write(work.join("tag_only.txt"), "divergent_marker from tag\n")?;
         git(&work, &["add", "."])?;
@@ -601,9 +586,7 @@ mod tests {
 
     #[test]
     fn global_search_resolves_default_branch_when_tag_shares_name() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-ambig-tag-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("ambig-tag");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
 
         let tag_sha = rev_parse(&bare, "refs/tags/release")?;
@@ -644,9 +627,7 @@ mod tests {
 
     #[test]
     fn global_search_preserves_tag_head_namespace_over_divergent_branch() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-head-tag-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("head-tag");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         git(&bare, &["symbolic-ref", "HEAD", "refs/tags/release"])?;
 
@@ -682,9 +663,7 @@ mod tests {
 
     #[test]
     fn global_search_preserves_custom_head_ref_namespace() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-head-custom-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("head-custom");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         let tag_sha = rev_parse(&bare, "refs/tags/release")?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
@@ -716,9 +695,7 @@ mod tests {
 
     #[test]
     fn unborn_default_ref_never_falls_back_to_nested_refs_heads_branch() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-unborn-nested-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("unborn-nested");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
 
@@ -747,9 +724,7 @@ mod tests {
 
     #[test]
     fn sha_shaped_default_branch_round_trips_in_search_repo() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-sha-branch-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("sha-branch");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         let tag_sha = rev_parse(&bare, "refs/tags/release")?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;

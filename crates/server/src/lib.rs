@@ -154,10 +154,8 @@ mod tests {
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(forge.clone())?);
         svc.create_repo("demo", "main", "test")?;
+        init_work(&work, "main", &forge.join("demo.git").to_string_lossy())?;
         std::fs::create_dir_all(work.join("src"))?;
-        git(&work, &["init", "-b", "main"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
         std::fs::write(work.join("README.md"), "# hi\n")?;
         std::fs::write(work.join("src/a.rs"), "a\n")?;
         git(&work, &["add", "."])?;
@@ -165,15 +163,7 @@ mod tests {
         git(&work, &["checkout", "-b", "drover/issue-3"])?;
         std::fs::write(work.join("src/a.rs"), "a\nb\n")?;
         git(&work, &["commit", "-am", "more"])?;
-        git(
-            &work,
-            &[
-                "push",
-                &forge.join("demo.git").to_string_lossy(),
-                "main",
-                "drover/issue-3",
-            ],
-        )?;
+        git(&work, &["push", "origin", "main", "drover/issue-3"])?;
         Ok((base, svc))
     }
 
@@ -456,22 +446,13 @@ mod tests {
 
     #[tokio::test]
     async fn rest_pr_create_persists_issue_link() -> Result<()> {
-        let base = std::env::temp_dir().join(format!("anvil-srv-pr-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
+        let base = unique_dir("pr");
         let forge_dir = base.join("forge");
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(forge_dir.clone())?);
         svc.create_repo("demo", "staging", "test")?;
-        std::fs::create_dir_all(&work)?;
         let origin = forge_dir.join("demo.git").to_string_lossy().into_owned();
-        for args in [
-            &["init", "-q", "-b", "staging"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@local"],
-            &["remote", "add", "origin", &origin],
-        ] {
-            git(&work, args)?;
-        }
+        init_work(&work, "staging", &origin)?;
         push_change(&work, "base")?;
         git(&work, &["checkout", "-q", "-b", "feat/1"])?;
         push_change(&work, "one")?;
@@ -968,6 +949,19 @@ mod tests {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    fn init_work(work: &std::path::Path, branch: &str, origin: &str) -> Result<()> {
+        std::fs::create_dir_all(work)?;
+        for args in [
+            &["init", "-q", "-b", branch][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@local"],
+            &["remote", "add", "origin", origin],
+        ] {
+            git(work, args)?;
+        }
+        Ok(())
+    }
+
     fn push_change(work: &std::path::Path, content: &str) -> Result<String> {
         std::fs::write(work.join("f.txt"), content)?;
         for args in [
@@ -988,8 +982,7 @@ mod tests {
     );
 
     async fn serve_demo(tag: &str) -> Result<Served> {
-        let base = std::env::temp_dir().join(format!("anvil-srv-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
+        let base = unique_dir(tag);
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
         svc.create_repo("demo", "staging", "test")?;
@@ -997,15 +990,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let remote = format!("http://{}/git/demo.git", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        std::fs::create_dir_all(&work)?;
-        for args in [
-            &["init", "-q", "-b", "staging"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@local"],
-            &["remote", "add", "origin", &remote],
-        ] {
-            git(&work, args)?;
-        }
+        init_work(&work, "staging", &remote)?;
         Ok((base, work, svc, server))
     }
 
@@ -1165,15 +1150,7 @@ mod tests {
         let (forge, work) = (base.join("forge"), base.join("work"));
         let svc = Arc::new(AnvilService::open_memory(forge.clone())?.with_pr_lock_timeout(timeout));
         svc.create_repo("demo", "staging", "test")?;
-        std::fs::create_dir_all(&work)?;
-        for args in [
-            &["init", "-q", "-b", "staging"][..],
-            &["remote", "add", "origin", &forge.join("demo.git").to_string_lossy()],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@local"],
-        ] {
-            git(&work, args)?;
-        }
+        init_work(&work, "staging", &forge.join("demo.git").to_string_lossy())?;
         push_change(&work, "base")?;
         git(&work, &["checkout", "-qb", "feat/1"])?;
         push_change(&work, "feat")?;
@@ -1376,6 +1353,7 @@ mod tests {
         let (status, body) = r.post(&json!({"expected_head": head})).await?;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body.get("code").and_then(Value::as_str), Some("merge_conflict"));
+        assert!(body.to_string().contains("conflicts in f.txt"), "{body}");
         assert_eq!(r.staging(), before);
         assert_eq!(r.svc.get_pr("demo", r.n)?.state, "open");
         Ok(())

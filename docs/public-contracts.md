@@ -24,7 +24,14 @@
 
 **`merge_branch`**
 
-Merge `head_branch` into `base_branch` in an isolated temporary clone and push back to bare repo.
+Merge `head_branch` into `base_branch` inside the bare repo, without a clone or a worktree.
+
+The tree comes from `git merge-tree --write-tree` and the commit from `git commit-tree`, so the cost does not grow with
+the number of files in the repo. `.gitattributes` is read from the base commit (`--attr-source`), so rules such as
+`merge=union` apply as they do in a checkout. This needs Git 2.41 or newer. Host settings that tune `git merge`
+(`merge.*`, `diff.*`) are not used, and neither are `refs/replace/*` refs in the bare repo (`GIT_NO_REPLACE_OBJECTS=1`),
+so what lands is the content of the checked SHA. `commit.gpgSign` still signs the merge. A refused merge can leave
+unreferenced objects in the bare repo, which Git's normal garbage collection removes.
 
 Feature heads are squashed into one commit titled `message` (see `MergeStrategy::for_head`). `staging`/`main`/
 `master` heads get a `--no-ff` merge commit so the base keeps the head's full ancestry. Commits are written as
@@ -40,21 +47,24 @@ Two exceptions apply to guarded production branches and approved snapshots:
   `guarded promotion requires approved base`.
 - When the push environment carries `ANVIL_PROMOTION_BASE`, the merge is an approved snapshot: the snapshot is
   verified against that base and always lands as a merge commit with both parents and the snapshot's exact tree,
-  whatever the head branch is called. A normal `--no-ff` merge is tried first. If it fails or gives another tree, the
-  commit is written directly with the snapshot's tree, but only when the base is proven to hold nothing of its own
-  (see `ensure_base_contained`).
+  whatever the head branch is called. A normal merge is computed first. If it fails or gives another tree, the
+  snapshot's tree still lands, but only when the base is proven to hold nothing of its own (see
+  `ensure_base_contained`).
 
-The head is fetched as `refs/heads/<head_branch>` and must exist at `expected_head`, otherwise `HeadChanged`; a
-same-named tag never stands in for a deleted branch. The clone must be on `refs/heads/<base_branch>` and the base must
-be a plain (non-symbolic) branch, so a symbolic `staging` -> `main` cannot advance production. The exact merge SHA is
-pushed as `<sha>^{commit}` with a lease on the cloned base SHA: a stale lease or a base that moved during receive-pack
-is `BaseMoved` (retryable); other push failures such as hook rejections keep Git's message.
+The head is read as `refs/heads/<head_branch>` and must exist at `expected_head`, otherwise `HeadChanged`; a
+same-named tag never stands in for a deleted branch. The base must be a plain
+(non-symbolic) `refs/heads/<base_branch>`, so a symbolic `staging` -> `main` cannot advance production. The bare repo
+then pushes the exact merge SHA to itself as `<sha>^{commit}`, so the receive hooks run as for any push, with a lease
+on the base SHA the merge was computed from: a stale lease or a base that moved during receive-pack is `BaseMoved`
+(retryable); other push failures such as hook rejections keep Git's message. A client-side `pre-push` hook in the bare
+repo does not run.
 
 - `HeadChanged` — The live or fetched head differs from the commit approved for this merge.
 
-- `BaseMoved` — The base branch moved or was deleted between the merge clone and the push.
+- `BaseMoved` — The base branch moved or was deleted while the merge was computed (the push lease failed).
 
-- `MergeConflict` — Git left unresolved index entries. Only this failure warrants a rebase.
+- `MergeConflict` — Git could not merge the contents cleanly; the message names the conflicting files. Only this failure
+  warrants a rebase.
 
 The protection hook rejects every push to a symbolic branch ref, protected or not.
 

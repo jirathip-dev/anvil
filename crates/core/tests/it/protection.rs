@@ -1,4 +1,4 @@
-use super::support::git;
+use super::support::{git, init_work, temp_base};
 use anvil_core::AnvilService;
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
@@ -17,21 +17,12 @@ impl Drop for Fixture {
 }
 
 fn fixture(tag: &str) -> Result<Fixture> {
-    let base = std::env::temp_dir().join(format!("anvil-protect-{tag}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&base));
+    let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?;
     svc.create_repo("demo", "staging", "test")?;
-    std::fs::create_dir_all(&work)?;
     let origin = forge.join("demo.git").to_string_lossy().into_owned();
-    for args in [
-        &["init", "-q", "-b", "staging"][..],
-        &["config", "user.name", "t"],
-        &["config", "user.email", "t@local"],
-        &["remote", "add", "origin", &origin],
-    ] {
-        git(&work, args)?;
-    }
+    init_work(&work, "staging", &origin)?;
     commit(&work, "base")?;
     push(&work, &["origin", "staging"])?;
     git(&work, &["checkout", "-q", "-b", "feat/1"])?;

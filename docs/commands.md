@@ -57,7 +57,8 @@ anvil pr merge <repo> <number> [--allow-main]
   exists in the repo. Pass `--draft` to open the PR as a draft.
 - `edit` updates the title, body, and/or draft state (`--draft` / `--ready`) on an open PR; give at least one.
   `--body-file -` reads the body from stdin.
-- `merge` merges in a scratch clone and pushes the result to the base branch:
+- `merge` merges inside the bare repo, with no clone or checkout (Git 2.41 or newer), and pushes the result to the base
+  branch through its hooks:
   - a feature head (anything but `staging`, `main` or `master`) is squashed into one commit titled
     `<title> (#<issue>)`, or `(#<pr>)` with no linked issue; its body lists the squashed commits, with AI
     `Co-Authored-By:` trailers (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini) removed;

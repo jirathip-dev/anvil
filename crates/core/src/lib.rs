@@ -29,11 +29,15 @@ fn home_dir() -> std::path::PathBuf {
 }
 
 #[cfg(test)]
+#[path = "../tests/it/support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::service::extract_issue_refs;
+    use crate::test_support::{git, init_work};
     use anyhow::Result;
-    use std::process::Command;
 
     #[test]
     fn hmac_sha256_matches_rfc_vector() {
@@ -85,25 +89,10 @@ mod tests {
         assert_eq!(repo.name, "demo");
 
         let bare_repo = forge_dir.join("demo.git");
-        let run = |args: &[&str], dir: &std::path::Path| -> Result<()> {
-            let st = Command::new("git").current_dir(dir).args(args).status()?;
-            anyhow::ensure!(st.success(), "git {args:?} failed");
-            Ok(())
-        };
-        std::fs::create_dir_all(&work)?;
-        run(&["init", "-b", "staging"], &work)?;
-        run(&["config", "user.name", "t"], &work)?;
-        run(&["config", "user.email", "t@local"], &work)?;
-        std::fs::write(work.join("a.txt"), "hello\n")?;
-        run(&["add", "."], &work)?;
-        run(&["commit", "-m", "init"], &work)?;
-        run(&["remote", "add", "origin", &bare_repo.to_string_lossy()], &work)?;
-        run(&["push", "-u", "origin", "staging"], &work)?;
-        run(&["checkout", "-b", "feat/1"], &work)?;
-        std::fs::write(work.join("b.txt"), "world\n")?;
-        run(&["add", "."], &work)?;
-        run(&["commit", "-m", "feat"], &work)?;
-        run(&["push", "-u", "origin", "feat/1"], &work)?;
+        init_work(&work, "staging", &bare_repo.to_string_lossy())?;
+        commit_and_push(&work, "a.txt", "hello\n")?;
+        git(&work, &["checkout", "-b", "feat/1"])?;
+        commit_and_push(&work, "b.txt", "world\n")?;
         Ok((base, svc))
     }
 
@@ -293,14 +282,8 @@ mod tests {
         Ok(opened.data.get("issue").and_then(serde_json::Value::as_u64))
     }
 
-    fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git").current_dir(dir).args(args).output()?;
-        anyhow::ensure!(out.status.success(), "git {args:?} failed");
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-
-    fn commit_and_push(work: &std::path::Path, content: &str) -> Result<String> {
-        std::fs::write(work.join("b.txt"), content)?;
+    fn commit_and_push(work: &std::path::Path, file: &str, content: &str) -> Result<String> {
+        std::fs::write(work.join(file), content)?;
         git(work, &["add", "."])?;
         git(work, &["commit", "-m", content.trim()])?;
         git(work, &["push", "-u", "origin", "HEAD"])?;
@@ -319,23 +302,15 @@ mod tests {
         let (forge_dir, work) = (base.join("forge"), base.join("work"));
         let svc = AnvilService::open_memory(forge_dir.clone())?;
         svc.create_repo("demo", "staging", "test")?;
-        std::fs::create_dir_all(&work)?;
         let bare_repo = forge_dir.join("demo.git");
-        for args in [
-            &["init", "-b", "staging"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@local"],
-            &["remote", "add", "origin", &bare_repo.to_string_lossy()],
-        ] {
-            git(&work, args)?;
-        }
-        commit_and_push(&work, "base\n")?;
+        init_work(&work, "staging", &bare_repo.to_string_lossy())?;
+        commit_and_push(&work, "b.txt", "base\n")?;
         git(&work, &["checkout", "-b", "feat/1"])?;
-        let first = commit_and_push(&work, "v1\n")?;
+        let first = commit_and_push(&work, "b.txt", "v1\n")?;
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", false, "test")?;
         assert_eq!(pr.head_sha, first);
 
-        let second = commit_and_push(&work, "v2\n")?;
+        let second = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, second);
         let listed = svc.list_prs("demo", true)?;
         assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(second.as_str()));
@@ -345,7 +320,7 @@ mod tests {
         assert_eq!(data.get("before").and_then(|v| v.as_str()), Some(first.as_str()));
         assert_eq!(data.get("sha").and_then(|v| v.as_str()), Some(second.as_str()));
 
-        let third = commit_and_push(&work, "v3\n")?;
+        let third = commit_and_push(&work, "b.txt", "v3\n")?;
         let moved = svc.sync_pr_heads("demo", "git-push")?;
         assert_eq!(moved.first().map(|p| p.head_sha.as_str()), Some(third.as_str()));
         assert_eq!(svc.sync_pr_heads("demo", "git-push")?.len(), 0);
@@ -548,7 +523,7 @@ mod tests {
 
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
         git(&repo_dir, &["pack-refs", "--all"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", false, "test")?;
         assert_eq!(pr.head_sha, v2);
@@ -572,7 +547,7 @@ mod tests {
         drop(std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)));
         check?;
 
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
         let refreshed = svc.list_prs("demo", true)?;
         assert_eq!(refreshed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
         assert_eq!(sync_events(&svc)?.len(), 1);
@@ -604,7 +579,7 @@ mod tests {
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "reftable PR", "", false, "test")?;
         assert_eq!(pr.head_sha, v1);
 
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
         let listed = svc.list_prs("demo", true)?;
         assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v2.as_str()));
@@ -621,9 +596,9 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
-        let v3 = commit_and_push(&work, "v3\n")?;
-        let v4 = commit_and_push(&work, "v4\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
+        let v4 = commit_and_push(&work, "b.txt", "v4\n")?;
 
         git(&repo_dir, &["update-ref", "refs/heads/Topic", &v1])?;
         if std::fs::read(repo_dir.join("refs/heads/topic")).is_err() {
@@ -755,7 +730,7 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
 
         if git(&repo_dir, &["refs", "migrate", "--ref-format=reftable"]).is_err() {
@@ -770,7 +745,7 @@ mod tests {
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "exact", "", false, "test")?;
         assert_eq!(pr.head_sha, v2);
 
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
         let listed = svc.list_prs("demo", true)?;
         assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v3);
@@ -814,7 +789,7 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         let nbsp_ref = "refs/heads/dev\u{00A0}";
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/dev", &v1])?;
@@ -825,7 +800,7 @@ mod tests {
         assert_eq!(pr.head_sha, v2);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
 
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
         let _ = git(&repo_dir, &["update-ref", nbsp_ref, &v3])?;
         let listed = svc.list_prs("demo", true)?;
         assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
@@ -840,8 +815,8 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/feature", &v1])?;
         let _ = git(&repo_dir, &["update-ref", "refs/heads/other", &v1])?;
@@ -876,8 +851,8 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/staging", &v2])?;
         let _ = git(&repo_dir, &["update-ref", "refs/heads/refs/heads/staging", &v1])?;
@@ -924,7 +899,7 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/topic", &v1])?;

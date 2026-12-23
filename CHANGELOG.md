@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Merge pull requests inside the bare repo instead of a full clone and checkout, so a merge or a conflict answers in
+  about a second on a large repo. Conflict errors name the files. A pushed `refs/replace/*` ref cannot change what
+  lands. Needs Git 2.41 or newer (#105).
 - Land an approved snapshot when earlier promotions were squashed onto `main`, joining both histories with the tested
   tree. Work that exists only on `main` is refused by name, and guard refusals now say what to do (#100).
 

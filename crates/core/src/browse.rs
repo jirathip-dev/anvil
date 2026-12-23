@@ -854,17 +854,8 @@ pub fn compare(forge_dir: &Path, repo: &str, spec: &str, limit: usize) -> Browse
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{init_work, temp_base};
     use anyhow::{anyhow, Result};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_base(tag: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("anvil-browse-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
-        base
-    }
 
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let st = Command::new("git")
@@ -895,9 +886,7 @@ mod tests {
         std::fs::create_dir_all(&forge)?;
         std::fs::create_dir_all(work.join("src"))?;
         git(&forge, &["init", "--bare", "-b", "main", "demo.git"])?;
-        git(&work, &["init", "-b", "main"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
+        init_work(&work, "main", &forge.join("demo.git").to_string_lossy())?;
         std::fs::write(work.join("README.md"), "# Demo\n\nhello\n")?;
         std::fs::write(work.join("src/lib.rs"), "fn a() {}\nfn b() {}\n")?;
         std::fs::write(
@@ -907,10 +896,6 @@ mod tests {
         std::fs::write(work.join("bin.dat"), [0u8, 1, 2, 3, 0, 255])?;
         git(&work, &["add", "."])?;
         git(&work, &["commit", "-m", "init", "-m", "first body"])?;
-        git(
-            &work,
-            &["remote", "add", "origin", &forge.join("demo.git").to_string_lossy()],
-        )?;
         git(&work, &["checkout", "-b", "feat/x"])?;
         std::fs::write(work.join("src/lib.rs"), "fn a() {}\nfn b2() {}\nfn c() {}\n")?;
         std::fs::create_dir_all(work.join("docs"))?;
@@ -1736,20 +1721,13 @@ mod tests {
 
     #[test]
     fn branch_named_refs_browses_paths_overlapping_canonical_refs() -> Result<()> {
-        let base = std::env::temp_dir().join(format!(
-            "anvil-browse-refs-branch-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let base = temp_base("refs-branch");
         let forge = base.join("forge");
         let work = base.join("work");
-        std::fs::create_dir_all(&work)?;
         crate::git::init_bare_repo(&forge, "demo", "main")?;
         let git_dir = forge.join("demo.git");
 
-        git(&work, &["init", "-b", "main"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
+        init_work(&work, "main", &git_dir.to_string_lossy())?;
         std::fs::write(work.join("file"), "from-main\n")?;
         git(&work, &["add", "."])?;
         git(&work, &["commit", "-m", "main commit"])?;
@@ -1758,7 +1736,6 @@ mod tests {
         std::fs::write(work.join("heads/main/file"), "from-refs-branch\n")?;
         git(&work, &["add", "."])?;
         git(&work, &["commit", "-m", "refs commit"])?;
-        git(&work, &["remote", "add", "origin", &git_dir.to_string_lossy()])?;
         git(&work, &["push", "origin", "main", "refs"])?;
         git(&git_dir, &["symbolic-ref", "HEAD", "refs/heads/refs"])?;
 

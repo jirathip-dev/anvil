@@ -1,19 +1,11 @@
 use super::*;
+use crate::test_support::temp_base;
 use anyhow::Result;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
 const DAY: i64 = 24 * 60 * 60;
 const T0: i64 = 1_767_225_600;
-
-fn temp_base(tag: &str) -> PathBuf {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!("anvil-stats-{tag}-{}-{n}", std::process::id()));
-    drop(std::fs::remove_dir_all(&base));
-    base
-}
 
 fn git_at(dir: &Path, time: i64, args: &[&str]) -> Result<()> {
     let date = format!("@{time} +0000");
@@ -48,11 +40,8 @@ fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
     let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     std::fs::create_dir_all(&forge)?;
-    std::fs::create_dir_all(&work)?;
     git_at(&forge, T0, &["init", "-q", "--bare", "-b", "main", "demo.git"])?;
-    git_at(&work, T0, &["init", "-q", "-b", "main"])?;
-    git_at(&work, T0, &["config", "user.name", "t"])?;
-    git_at(&work, T0, &["config", "user.email", "t@local"])?;
+    crate::test_support::init_work(&work, "main", &forge.join("demo.git").to_string_lossy())?;
     for (path, content) in [
         ("src/lib.rs", LIB_RS),
         ("tests/it.rs", "#[test]\nfn it() {}\n"),

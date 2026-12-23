@@ -1,20 +1,14 @@
 use crate::db::AnvilStore;
 use crate::model::LineAnchor;
+use crate::test_support::{git, init_work};
 use crate::AnvilService;
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use std::path::PathBuf;
-use std::process::Command;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("anvil-comments-{tag}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
     dir
-}
-
-fn git(dir: &std::path::Path, args: &[&str]) -> Result<()> {
-    let st = Command::new("git").current_dir(dir).args(args).status()?;
-    ensure!(st.success(), "git {args:?} failed");
-    Ok(())
 }
 
 #[test]
@@ -54,11 +48,8 @@ fn demo_pr(tag: &str) -> Result<(PathBuf, AnvilService, u64)> {
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?;
     svc.create_repo("demo", "main", "test")?;
-    std::fs::create_dir_all(&work)?;
     let origin = forge.join("demo.git").to_string_lossy().into_owned();
-    git(&work, &["init", "-q", "-b", "main"])?;
-    git(&work, &["config", "user.name", "t"])?;
-    git(&work, &["config", "user.email", "t@local"])?;
+    init_work(&work, "main", &origin)?;
     std::fs::write(work.join("a.rs"), "a\n")?;
     git(&work, &["add", "."])?;
     git(&work, &["commit", "-q", "-m", "init"])?;

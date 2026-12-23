@@ -1946,7 +1946,7 @@ fn squash_message(subject: &str, commit_messages: &[&str]) -> String {
     msg
 }
 
-/// Merge `head_branch` into `base_branch` in an isolated temporary clone and push back to bare repo.
+/// Merge `head_branch` into `base_branch` inside the bare repo, without a clone or a worktree.
 pub fn merge_branch(
     forge_dir: &Path,
     repo: &str,
@@ -1957,131 +1957,153 @@ pub fn merge_branch(
     identity: &CommitIdentity,
     extra_push_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<String> {
-    static MERGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let bare = bare_path(forge_dir, repo)?;
     if !bare.exists() {
         bail!("bare repo `{repo}` does not exist");
     }
-    let seq = MERGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "anvil-merge-{repo}-{}-{}-{seq}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let cleanup = || {
-        drop(std::fs::remove_dir_all(&tmp));
-    };
-    let res = (|| -> Result<String> {
-        let bare_s = bare.to_string_lossy().to_string();
-        let tmp_s = tmp.to_string_lossy().to_string();
-        let ident = identity.env();
-        let _ = run_git(&["clone", "--branch", base_branch, &bare_s, &tmp_s], None)?;
-        ensure_on_branch(&bare, &tmp, base_branch)?;
-        let base_sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        let _ = run_git(&["config", "user.name", &identity.name], Some(&tmp))?;
-        let _ = run_git(&["config", "user.email", &identity.email], Some(&tmp))?;
-        fetch_checked(&tmp, head_branch, expected_head)?;
-        let snapshot = extra_push_env.iter().find(|(k, _)| *k == "ANVIL_PROMOTION_BASE");
-        let strategy = if let Some((_, base)) = snapshot {
-            verify_snapshot(&tmp, expected_head, base)?;
-            MergeStrategy::NoFf
-        } else {
-            MergeStrategy::for_head(head_branch)
-        };
-        match strategy {
-            MergeStrategy::NoFf if snapshot.is_some() => {
-                merge_snapshot(&tmp, &base_sha, expected_head, message, &ident)?;
-            }
-            MergeStrategy::NoFf => merge_no_ff(&tmp, expected_head, message, &ident)?,
-            MergeStrategy::Squash => squash_commit(&tmp, expected_head, message, &ident)
+    let ident = identity.env();
+    let base_sha = resolve_base(&bare, base_branch)?;
+    ensure_head(&bare, head_branch, expected_head)?;
+    let snapshot = extra_push_env.iter().find(|(k, _)| *k == "ANVIL_PROMOTION_BASE");
+    let sha = if let Some((_, approved)) = snapshot {
+        verify_snapshot(&bare, &base_sha, expected_head, approved)?;
+        commit_snapshot(&bare, &base_sha, expected_head, message, &ident)?
+    } else {
+        match MergeStrategy::for_head(head_branch) {
+            MergeStrategy::NoFf => commit_no_ff(&bare, &base_sha, expected_head, message, &ident)?,
+            MergeStrategy::Squash => commit_squash(&bare, &base_sha, expected_head, message, &ident)
                 .with_context(|| format!("squashing `{head_branch}` into `{base_branch}`"))?,
         }
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        push_internal(&bare, &tmp, &sha, base_branch, &base_sha, extra_push_env)?;
-        Ok(sha)
-    })();
-    let res = res.map_err(|err| {
-        if tmp.join(".git").is_dir() && run_git(&["ls-files", "--unmerged"], Some(&tmp)).is_ok_and(|s| !s.is_empty()) {
-            err.context(MergeConflict)
-        } else {
-            err
-        }
-    });
-    cleanup();
-    res
+    };
+    push_internal(&bare, &sha, base_branch, &base_sha, extra_push_env)?;
+    Ok(sha)
 }
 
-fn same_tree(dir: &Path, left: &str, right: &str) -> Result<bool> {
-    let tree = |rev: &str| run_git(&["rev-parse", &format!("{rev}^{{tree}}")], Some(dir));
-    Ok(tree(left)? == tree(right)?)
+fn tree_of(bare: &Path, commit: &str) -> Result<String> {
+    let tree = run_git(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")], Some(bare))?;
+    Ok(tree.trim().to_string())
 }
 
-fn merge_no_ff(dir: &Path, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<()> {
-    run_git_env(&["merge", "--no-ff", "-m", message, head], Some(dir), ident).map(drop)
-}
-
-fn merge_snapshot(dir: &Path, base: &str, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<()> {
-    if merge_no_ff(dir, head, message, ident).is_ok() && same_tree(dir, "HEAD", head)? {
-        return Ok(());
+fn merge_tree(bare: &Path, base_sha: &str, head: &str) -> Result<String> {
+    let attributes = format!("--attr-source={base_sha}");
+    let args = [
+        attributes.as_str(),
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        base_sha,
+        head,
+    ];
+    let out = git_output::<&str, &str>(&args, Some(bare), &[])?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut fields = stdout.split('\0').filter(|field| !field.is_empty());
+    let tree = fields.next().unwrap_or_default();
+    if out.status.code() == Some(1) && !tree.is_empty() {
+        let files: Vec<String> = fields.map(|file| file.replace(char::is_control, "\u{fffd}")).collect();
+        return Err(anyhow!("conflicts in {}", files.join(", ")).context(MergeConflict));
     }
-    let _ = run_git(&["reset", "--hard", base], Some(dir))?;
-    crate::promotion::ensure_base_contained(dir, base, head)?;
-    let tree = format!("{head}^{{tree}}");
-    let args = ["commit-tree", &tree, "-p", base, "-p", head, "-m", message];
-    let sha = run_git_env(&args, Some(dir), ident)?;
-    let _ = run_git(&["reset", "--hard", sha.trim()], Some(dir))?;
-    anyhow::ensure!(same_tree(dir, "HEAD", head)?, "merge differs from tested tree");
-    Ok(())
+    ensure_git_success(&args, &out)?;
+    Ok(tree.to_string())
 }
 
-fn ensure_on_branch(bare: &Path, dir: &Path, branch: &str) -> Result<()> {
-    let want = format!("refs/heads/{branch}");
-    let head = run_git(&["symbolic-ref", "-q", "HEAD"], Some(dir)).unwrap_or_default();
-    anyhow::ensure!(head.trim() == want, "base branch `{branch}` does not exist");
-    let target = run_git(&["symbolic-ref", "-q", &want], Some(bare));
-    if let Ok(target) = target {
+fn clean_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len().saturating_add(1));
+    let mut pending_blank = false;
+    for line in message.split('\n') {
+        let line = line.trim_end_matches([' ', '\t', '\r']);
+        if line.is_empty() {
+            pending_blank = !out.is_empty();
+            continue;
+        }
+        if pending_blank {
+            out.push('\n');
+            pending_blank = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn commit_tree(bare: &Path, tree: &str, parents: &[&str], message: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let message = clean_message(message);
+    anyhow::ensure!(!message.is_empty(), "refusing to commit a merge with an empty message");
+    let mut args = vec!["commit-tree", tree];
+    for parent in parents {
+        args.extend(["-p", parent]);
+    }
+    if run_git(&["config", "--type=bool", "commit.gpgSign"], Some(bare)).is_ok_and(|sign| sign.trim() == "true") {
+        args.push("-S");
+    }
+    args.extend(["-m", &message]);
+    Ok(run_git_env(&args, Some(bare), ident)?.trim().to_string())
+}
+
+fn commit_no_ff(bare: &Path, base_sha: &str, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let ahead = run_git(&["rev-list", "--max-count=1", head, "--not", base_sha], Some(bare))?;
+    if ahead.trim().is_empty() {
+        return Ok(base_sha.to_string());
+    }
+    let tree = merge_tree(bare, base_sha, head)?;
+    commit_tree(bare, &tree, &[base_sha, head], message, ident)
+}
+
+fn commit_snapshot(bare: &Path, base_sha: &str, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let tested = tree_of(bare, head)?;
+    if !merge_tree(bare, base_sha, head).is_ok_and(|tree| tree == tested) {
+        crate::promotion::ensure_base_contained(bare, base_sha, head)?;
+    }
+    commit_tree(bare, &tested, &[base_sha, head], message, ident)
+}
+
+fn commit_squash(bare: &Path, base_sha: &str, head: &str, subject: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let tree = merge_tree(bare, base_sha, head)?;
+    if tree == tree_of(bare, base_sha)? {
+        bail!("no changes to squash");
+    }
+    let range = format!("{base_sha}..{head}");
+    let log = run_git(&["log", "--reverse", "--format=%B%x00", &range], Some(bare))?;
+    let commits: Vec<&str> = log.split('\0').collect();
+    commit_tree(bare, &tree, &[base_sha], &squash_message(subject, &commits), ident)
+}
+
+fn resolve_base(bare: &Path, branch: &str) -> Result<String> {
+    let full = format!("refs/heads/{branch}");
+    if let Ok(target) = run_git(&["symbolic-ref", "-q", &full], Some(bare)) {
         bail!(
             "base branch `{branch}` is a symbolic ref to `{}`, refusing to merge",
             target.trim()
         );
     }
-    Ok(())
+    let sha = run_git(&["show-ref", "--verify", "--hash", &full], Some(bare))
+        .with_context(|| format!("base branch `{branch}` does not exist"))?;
+    Ok(sha.trim().to_string())
 }
 
-fn fetch_checked(dir: &Path, head_branch: &str, expected_head: &str) -> Result<()> {
-    let refspec = format!("+refs/heads/{head_branch}*:refs/anvil-fetch/{head_branch}*");
-    let _ = run_git(&["fetch", "--no-tags", "origin", &refspec], Some(dir))?;
-    let local = format!("refs/anvil-fetch/{head_branch}");
-    let fetched = run_git(&["show-ref", "--verify", "--hash", &local], Some(dir)).map_err(|err| {
+fn ensure_head(bare: &Path, head_branch: &str, expected_head: &str) -> Result<()> {
+    let full = format!("refs/heads/{head_branch}");
+    let live = run_git(&["show-ref", "--verify", "--hash", &full], Some(bare)).map_err(|err| {
         anyhow::Error::new(HeadChanged).context(format!("head branch `{head_branch}` is unavailable: {err:#}"))
     })?;
-    if fetched.trim() != expected_head {
+    if live.trim() != expected_head {
         return Err(anyhow::Error::new(HeadChanged).context(format!(
             "{head_branch} moved to {} after its checks were verified at {expected_head}, retry the merge",
-            fetched.trim()
+            live.trim()
         )));
     }
     Ok(())
 }
 
-fn verify_snapshot(dir: &Path, head: &str, base: &std::ffi::OsStr) -> Result<()> {
-    let current = run_git(&["rev-parse", "HEAD"], Some(dir))?;
+fn verify_snapshot(bare: &Path, current: &str, head: &str, approved: &std::ffi::OsStr) -> Result<()> {
     anyhow::ensure!(
-        base == std::ffi::OsStr::new(current.trim()),
-        "production base moved to {}: prepare the snapshot again and approve that base",
-        current.trim()
+        approved == std::ffi::OsStr::new(current),
+        "production base moved to {current}: prepare the snapshot again and approve that base"
     );
     let pending = run_git(
-        &[
-            "rev-list",
-            "--first-parent",
-            "refs/remotes/origin/staging",
-            "--not",
-            "HEAD",
-        ],
-        Some(dir),
+        &["rev-list", "--first-parent", "refs/heads/staging", "--not", current],
+        Some(bare),
     )?;
     anyhow::ensure!(
         pending.lines().any(|sha| sha == head),
@@ -2102,7 +2124,7 @@ impl std::fmt::Display for HeadChanged {
 
 impl std::error::Error for HeadChanged {}
 
-/// The base branch moved or was deleted between the merge clone and the push (the push lease failed).
+/// The base branch moved or was deleted while the merge was computed (the push lease failed).
 #[derive(Debug)]
 pub struct BaseMoved;
 
@@ -2114,7 +2136,7 @@ impl std::fmt::Display for BaseMoved {
 
 impl std::error::Error for BaseMoved {}
 
-/// Git left unresolved index entries. Only this failure warrants a rebase.
+/// Git could not merge the contents cleanly. Only this failure warrants a rebase.
 #[derive(Debug)]
 pub struct MergeConflict;
 
@@ -2126,22 +2148,8 @@ impl std::fmt::Display for MergeConflict {
 
 impl std::error::Error for MergeConflict {}
 
-fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) -> Result<()> {
-    let range = format!("HEAD..{head}");
-    let log = run_git(&["log", "--reverse", "--format=%B%x00", &range], Some(dir))?;
-    let commits: Vec<&str> = log.split('\0').collect();
-    let _ = run_git_env(&["merge", "--squash", head], Some(dir), ident)?;
-    if run_git(&["diff", "--cached", "--quiet"], Some(dir)).is_ok() {
-        bail!("no changes to squash");
-    }
-    let msg = squash_message(subject, &commits);
-    let _ = run_git_env(&["commit", "--no-verify", "-m", &msg], Some(dir), ident)?;
-    Ok(())
-}
-
 fn push_internal(
     bare: &Path,
-    dir: &Path,
     sha: &str,
     branch: &str,
     base_sha: &str,
@@ -2154,7 +2162,7 @@ fn push_internal(
     let target = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={target}:{base_sha}");
     let refspec = format!("{sha}^{{commit}}:{target}");
-    let Err(err) = run_git_env(&["push", &lease, "origin", &refspec], Some(dir), &env) else {
+    let Err(err) = run_git_env(&["push", "--no-verify", &lease, ".", &refspec], Some(bare), &env) else {
         return Ok(());
     };
     let live = run_git(&["show-ref", "--verify", "--hash", &target], Some(bare)).ok();
@@ -2275,6 +2283,24 @@ fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     dir: Option<&Path>,
     env: &[(K, V)],
 ) -> Result<Vec<u8>> {
+    let out = git_output(args, dir, env)?;
+    ensure_git_success(args, &out)?;
+    Ok(out.stdout)
+}
+
+fn ensure_git_success(args: &[&str], out: &std::process::Output) -> Result<()> {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(())
+}
+
+fn git_output<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+    args: &[&str],
+    dir: Option<&Path>,
+    env: &[(K, V)],
+) -> Result<std::process::Output> {
     #[cfg(test)]
     TEST_GIT_CALLS.with(|calls| {
         if let Some(log) = calls.borrow_mut().as_mut() {
@@ -2302,20 +2328,16 @@ fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(args)
         .output()
-        .with_context(|| format!("spawning git {}", args.join(" ")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
-    }
-    Ok(out.stdout)
+        .with_context(|| format!("spawning git {}", args.join(" ")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{init_work, temp_base};
 
     fn list_branch_names_via_git(bare_dir: &Path, object_format: ObjectFormat) -> Result<Vec<String>> {
         let inventory = read_git_ref_inventory(bare_dir, object_format)?;
@@ -2533,42 +2555,20 @@ mod tests {
 
     impl LeakFixture {
         fn new(tag: &str) -> Result<Self> {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let base = std::env::temp_dir().join(format!("anvil-leak-{tag}-{}-{n}", std::process::id()));
-            drop(std::fs::remove_dir_all(&base));
+            let base = temp_base(tag);
             let forge = base.join("forge");
             let work = base.join("work");
             let remote = base.join("remote.git");
             let bare_repo = init_bare_repo(&forge, "demo", "main")?;
             let _ = run_git(&["init", "--bare", "-b", "main", &remote.to_string_lossy()], None)?;
-            std::fs::create_dir_all(&work)?;
             let origin = bare_repo.to_string_lossy().into_owned();
-            for args in [
-                &["init", "-q", "-b", "main"][..],
-                &["config", "user.name", "Test"],
-                &["config", "user.email", "test@local"],
-                &["remote", "add", "origin", &origin],
-            ] {
-                let _ = run_git(args, Some(&work))?;
-            }
+            init_work(&work, "main", &origin)?;
             Ok(Self {
                 base,
                 forge,
                 work,
                 remote,
             })
-        }
-
-        fn two_commits(&self) -> Result<(String, String)> {
-            self.commit_file("a.txt", "one\n")?;
-            let old_sha = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
-            self.commit_file("a.txt", "two\n")?;
-            let new_sha = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
-            assert_ne!(old_sha, new_sha);
-
-            Ok((old_sha, new_sha))
         }
 
         fn commit_file(&self, rel: &str, content: &str) -> Result<()> {
@@ -2782,18 +2782,9 @@ mod tests {
         Ok(())
     }
 
-    fn unique_temp(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("anvil-git-refs-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        dir
-    }
-
     #[test]
     fn pure_rust_ref_reader_handles_packed_refs_and_loose_overrides() -> Result<()> {
-        let root = unique_temp("packed-loose");
+        let root = temp_base("packed-loose");
         let forge = root.join("forge");
         let repo_dir = forge.join("demo.git");
         std::fs::create_dir_all(repo_dir.join("refs/heads/drover"))?;
@@ -2850,7 +2841,7 @@ mod tests {
 
     #[test]
     fn pure_rust_ref_reader_resolves_symrefs_and_guards_cycles() -> Result<()> {
-        let root = unique_temp("symrefs");
+        let root = temp_base("symrefs");
         let forge = root.join("forge");
         let repo_dir = forge.join("demo.git");
         std::fs::create_dir_all(repo_dir.join("refs/heads"))?;
@@ -2935,7 +2926,7 @@ mod tests {
     #[test]
     fn pure_rust_ref_reader_matches_lock_suffix_case_sensitively() -> Result<()> {
         let fx = LeakFixture::new("lock-case")?;
-        let (old_sha, new_sha) = fx.two_commits()?;
+        let (old_sha, new_sha) = fx.seed_two_commits()?;
 
         let bare = fx.forge.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();
@@ -3091,7 +3082,7 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let fx = LeakFixture::new("unreadable-loose")?;
-        let (old_sha, new_sha) = fx.two_commits()?;
+        let (old_sha, new_sha) = fx.seed_two_commits()?;
 
         let bare = fx.forge.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();
@@ -3127,7 +3118,7 @@ mod tests {
 
     #[test]
     fn non_files_refstorage_detection_recognizes_reftable_markers_and_config() -> Result<()> {
-        let root = unique_temp("refstorage-detect");
+        let root = temp_base("refstorage-detect");
         let repo = root.join("demo.git");
         std::fs::create_dir_all(repo.join("refs/heads"))?;
         std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n")?;
@@ -3376,7 +3367,7 @@ mod tests {
 
     #[test]
     fn sha256_repo_accepts_64_char_oids_and_rejects_40_char_oids() -> Result<()> {
-        let root = unique_temp("sha256-oids");
+        let root = temp_base("sha256-oids");
         let forge = root.join("forge");
         let bare = forge.join("demo.git");
         std::fs::create_dir_all(&forge)?;
@@ -3418,7 +3409,7 @@ mod tests {
 
     #[test]
     fn repo_object_format_config_validation_rejects_invalid_extensions() -> Result<()> {
-        let root = unique_temp("objectformat-config");
+        let root = temp_base("objectformat-config");
         let forge = root.join("forge");
         let bare = forge.join("demo.git");
         std::fs::create_dir_all(bare.join("refs/heads"))?;
@@ -4035,7 +4026,7 @@ mod tests {
 
     #[test]
     fn sha256_repo_with_utf8_bom_config_lists_and_resolves_branches() -> Result<()> {
-        let root = unique_temp("sha256-bom");
+        let root = temp_base("sha256-bom");
         let forge = root.join("forge");
         std::fs::create_dir_all(&forge)?;
         let bare = forge.join("bom.git");
@@ -4100,7 +4091,7 @@ mod tests {
 
     #[test]
     fn sha256_repo_with_multiline_config_lists_and_resolves_branches() -> Result<()> {
-        let root = unique_temp("sha256-multiline");
+        let root = temp_base("sha256-multiline");
         let forge = root.join("forge");
         std::fs::create_dir_all(&forge)?;
         let bare = forge.join("multiline.git");
@@ -4275,7 +4266,7 @@ mod tests {
 
     #[test]
     fn sha256_repo_qualifies_64_hex_branch_but_keeps_40_hex_branch() -> Result<()> {
-        let root = unique_temp("sha256-branch-name");
+        let root = temp_base("sha256-branch-name");
         let forge = root.join("forge");
         std::fs::create_dir_all(&forge)?;
         let bare = forge.join("demo.git");
@@ -4684,8 +4675,42 @@ mod tests {
     }
 
     #[test]
+    fn merging_and_refusing_a_conflict_use_no_clone_and_no_worktree() -> Result<()> {
+        let root = temp_base("merge-in-bare");
+        let bare = root.join("demo.git");
+        let _ = run_git(&["init", "--bare", "-q", &bare.to_string_lossy()], None)?;
+        let (name, email) = ("t".into(), "t@local".into());
+        let who = CommitIdentity { name, email };
+        let commit = |branch: &str, parents: &[&str]| -> Result<String> {
+            std::fs::write(root.join("ไทย.txt"), branch)?;
+            let _ = run_git(&["--git-dir=.", "--work-tree=..", "add", "../ไทย.txt"], Some(&bare))?;
+            let tree = run_git(&["write-tree"], Some(&bare))?;
+            let sha = commit_tree(&bare, tree.trim(), parents, branch, &who.env())?;
+            let _ = run_git(&["update-ref", &format!("refs/heads/{branch}"), &sha], Some(&bare))?;
+            Ok(sha)
+        };
+        let start = commit("staging", &[])?;
+        let heads = [commit("clean", &[&start])?, commit("conflict", &[&start])?];
+        let merge = |branch, head| merge_branch(&root, "demo", branch, head, "staging", "Merge (#1)", &who, &[]);
+        let [clean, conflict] = &heads;
+        let ((merged, refused), calls) = record_git_calls(|| (merge("clean", clean), merge("conflict", conflict)));
+        assert_eq!(resolve_base(&bare, "staging")?, merged?);
+        let err = refused.err().unwrap_or_else(|| anyhow!("conflict was merged"));
+        assert!(
+            err.is::<MergeConflict>() && format!("{err:#}").ends_with("conflicts in ไทย.txt"),
+            "{err:#}"
+        );
+        let used = |command: &str| calls.iter().flatten().any(|arg| arg == command);
+        assert!(used("merge-tree"), "{calls:?}");
+        for banned in ["clone", "worktree", "checkout", "fetch", "reset", "read-tree"] {
+            assert!(!used(banned), "`git {banned}` used by a merge: {calls:?}");
+        }
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+    #[test]
     fn test_git_subprocesses_do_not_inherit_host_identity() -> Result<()> {
-        let root = unique_temp("no-host-identity");
+        let root = temp_base("no-host-identity");
         let bare = root.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();
         let _ = run_git(&["init", "--bare", "-q", "-b", "staging", &bare_s], None)?;
