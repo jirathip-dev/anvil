@@ -421,6 +421,16 @@ mod tests {
         Ok((status, serde_json::from_slice(&bytes)?))
     }
 
+    async fn send_ok(app: &axum::Router, method: &str, uri: &str, payload: &Value) -> Result<Value> {
+        let (status, body) = send_json(app, method, uri, payload).await?;
+        assert_eq!(status, StatusCode::OK, "{method} {uri} {payload}: {body}");
+        Ok(body)
+    }
+
+    async fn post_ok(app: &axum::Router, uri: &str, payload: &Value) -> Result<Value> {
+        send_ok(app, "POST", uri, payload).await
+    }
+
     #[tokio::test]
     async fn rest_pr_create_persists_issue_link() -> Result<()> {
         let base = temp_base("pr");
@@ -451,14 +461,14 @@ mod tests {
         ];
 
         for (payload, want) in cases {
-            let (status, pr) = post_json(&app, "/api/v1/repos/demo/prs", &payload).await?;
-            assert_eq!(status, StatusCode::OK, "{pr}");
+            let pr = post_ok(&app, "/api/v1/repos/demo/prs", &payload).await?;
             assert_eq!(pr.get("issue").and_then(Value::as_u64), want);
             let number = pr
                 .get("number")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| anyhow::anyhow!("expected PR number"))?;
             assert_eq!(svc.get_pr("demo", number)?.issue, want);
+            svc.update_pr("demo", number, None, None, None, Some("closed"), "test")?;
         }
 
         let (status, err) = post_json(&app, "/api/v1/repos/demo/prs", &pr_payload(json!({ "issue": 999 }))).await?;
@@ -475,24 +485,21 @@ mod tests {
     async fn rest_pr_update_edits_title_and_body() -> Result<()> {
         let (_base, svc) = seeded_service("pr-update")?;
         let (app, _) = build_router(Arc::clone(&svc));
-        let (s, pr) = post_json(
+        let pr = post_ok(
             &app,
             "/api/v1/repos/demo/prs",
             &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b", "body": "Fixes #3" }),
         )
         .await?;
-        assert_eq!(s, StatusCode::OK, "{pr}");
         let n = pr.get("number").and_then(Value::as_u64).unwrap_or_default();
         let uri = format!("/api/v1/repos/demo/prs/{n}");
 
         let body = "## For humans\n\nAdds b.\n";
-        let (s, edited) = send_json(&app, "PATCH", &uri, &json!({ "body": body })).await?;
-        assert_eq!(s, StatusCode::OK, "{edited}");
+        let edited = send_ok(&app, "PATCH", &uri, &json!({ "body": body })).await?;
         assert_eq!(edited.get("body"), Some(&json!(body)));
         assert_eq!(edited.get("title"), Some(&json!("b")));
 
-        let (s, retitled) = send_json(&app, "PATCH", &uri, &json!({ "title": "Add b", "actor": "lane" })).await?;
-        assert_eq!(s, StatusCode::OK, "{retitled}");
+        let retitled = send_ok(&app, "PATCH", &uri, &json!({ "title": "Add b", "actor": "lane" })).await?;
         assert_eq!(retitled.get("title"), Some(&json!("Add b")));
         assert_eq!(retitled.get("body"), Some(&json!(body)));
         assert_eq!(get_json(&app, &uri).await?.get("title"), Some(&json!("Add b")));
@@ -504,15 +511,15 @@ mod tests {
             assert_eq!(s, StatusCode::NOT_FOUND, "{missing}: {e}");
         }
 
-        let args = json!({ "repo": "demo", "number": n, "body": "via mcp" });
-        call_mcp_ok(&svc, "anvil_pr_update", &args)?;
+        let via_mcp = json!({ "repo": "demo", "number": n, "body": "via mcp" });
+        call_mcp_ok(&svc, "anvil_pr_update", &via_mcp)?;
         assert_eq!(svc.get_pr("demo", n)?.body, "via mcp");
         assert_eq!(svc.get_pr("demo", n)?.title, "Add b");
-        for bad in [
-            json!({ "repo": "demo", "number": n }),
-            json!({ "repo": "demo", "number": 999, "title": "x" }),
+        for (bad, want) in [
+            (json!({ "repo": "demo", "number": n }), "nothing to update"),
+            (json!({ "repo": "demo", "number": 999, "title": "x" }), "#999 not found"),
         ] {
-            assert_mcp_err(&svc, "anvil_pr_update", &bad, "error: ")?;
+            assert_mcp_err(&svc, "anvil_pr_update", &bad, want)?;
         }
 
         Ok(())
@@ -525,33 +532,18 @@ mod tests {
         let issue = svc.create_issue("demo", "Old issue", "", &[], "test")?;
         let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Old PR", "", false, "test")?;
 
-        let (s, updated_pr) = send_json(
-            &app,
-            "PATCH",
-            &format!("/api/v1/repos/demo/prs/{}", pr.number),
-            &json!({ "title": "new", "labels": [{ "name": "bug" }], "state": 123 }),
-        )
-        .await?;
-        assert_eq!(s, StatusCode::OK, "{updated_pr}");
+        let pr_uri = format!("/api/v1/repos/demo/prs/{}", pr.number);
+        let args = json!({ "title": "new", "labels": [{ "name": "bug" }], "merge_sha": 123 });
+        let updated_pr = send_ok(&app, "PATCH", &pr_uri, &args).await?;
         assert_eq!(updated_pr.get("title"), Some(&json!("new")));
 
-        let (s, updated_issue) = send_json(
-            &app,
-            "PATCH",
-            &format!("/api/v1/repos/demo/issues/{}", issue.number),
-            &json!({ "title": "new", "draft": "yes" }),
-        )
-        .await?;
-        assert_eq!(s, StatusCode::OK, "{updated_issue}");
+        let issue_uri = format!("/api/v1/repos/demo/issues/{}", issue.number);
+        let args = json!({ "title": "new", "draft": "yes" });
+        let updated_issue = send_ok(&app, "PATCH", &issue_uri, &args).await?;
         assert_eq!(updated_issue.get("title"), Some(&json!("new")));
 
-        let (s, comment) = post_json(
-            &app,
-            &format!("/api/v1/repos/demo/issues/{}/comments", issue.number),
-            &json!({ "body": "ok", "line": "12", "file_path": 99, "side": true }),
-        )
-        .await?;
-        assert_eq!(s, StatusCode::OK, "{comment}");
+        let args = json!({ "body": "ok", "line": "12", "file_path": 99, "side": true });
+        let comment = post_ok(&app, &format!("{issue_uri}/comments"), &args).await?;
         assert_eq!(comment.get("body"), Some(&json!("ok")));
 
         Ok(())
@@ -562,22 +554,20 @@ mod tests {
         let (_base, svc) = seeded_service("pr-draft")?;
         let (app, _) = build_router(Arc::clone(&svc));
 
-        let (s, ready_pr) = post_json(
+        let ready_pr = post_ok(
             &app,
             "/api/v1/repos/demo/prs",
-            &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "Ready" }),
+            &json!({ "head_branch": "drover/issue-3", "base_branch": "staging", "title": "Ready" }),
         )
         .await?;
-        assert_eq!(s, StatusCode::OK, "{ready_pr}");
         assert_eq!(ready_pr.get("draft"), Some(&json!(false)));
 
-        let (s, draft_pr) = post_json(
+        let draft_pr = post_ok(
             &app,
             "/api/v1/repos/demo/prs",
             &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": true }),
         )
         .await?;
-        assert_eq!(s, StatusCode::OK, "{draft_pr}");
         assert_eq!(draft_pr.get("draft"), Some(&json!(true)));
         let n = draft_pr.get("number").and_then(Value::as_u64).unwrap_or_default();
         let uri = format!("/api/v1/repos/demo/prs/{n}");
@@ -593,19 +583,84 @@ mod tests {
         assert_eq!(s, StatusCode::CONFLICT, "{err}");
         assert_eq!(err.get("error"), Some(&json!("cannot merge a draft pull request")));
 
-        let (s, ready) = send_json(&app, "PATCH", &uri, &json!({ "draft": false })).await?;
-        assert_eq!(s, StatusCode::OK, "{ready}");
+        let ready = send_ok(&app, "PATCH", &uri, &json!({ "draft": false })).await?;
         assert_eq!(ready.get("draft"), Some(&json!(false)));
-        let (s, back_to_draft) = send_json(&app, "PATCH", &uri, &json!({ "draft": true })).await?;
-        assert_eq!(s, StatusCode::OK, "{back_to_draft}");
+        let back_to_draft = send_ok(&app, "PATCH", &uri, &json!({ "draft": true })).await?;
         assert_eq!(back_to_draft.get("draft"), Some(&json!(true)));
-        let (s, _) = send_json(&app, "PATCH", &uri, &json!({ "draft": false })).await?;
-        assert_eq!(s, StatusCode::OK);
+        send_ok(&app, "PATCH", &uri, &json!({ "draft": false })).await?;
 
-        let (s, merged) = post_json(&app, &merge_uri, &json!({ "allow_main": true })).await?;
-        assert_eq!(s, StatusCode::OK, "{merged}");
+        let merged = post_ok(&app, &merge_uri, &json!({ "allow_main": true })).await?;
         assert_eq!(merged.get("state"), Some(&json!("merged")));
         assert_eq!(merged.get("draft"), Some(&json!(false)));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_pr_close_reopen_and_duplicate_conflicts() -> Result<()> {
+        let (_base, svc) = seeded_service("pr-close")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let prs = "/api/v1/repos/demo/prs";
+        let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "First" });
+        let number = |pr: &Value| pr.get("number").and_then(Value::as_u64).unwrap_or_default();
+
+        let first = post_ok(&app, prs, &new_pr).await?;
+        let first_uri = format!("{prs}/{}", number(&first));
+        let (s, dup) = post_json(&app, prs, &new_pr).await?;
+        assert_eq!(s, StatusCode::CONFLICT, "{dup}");
+        assert_eq!(
+            error_text(&dup),
+            "PR demo #1 is already open from `drover/issue-3` into `main`"
+        );
+
+        let (s, bad) = send_json(&app, "PATCH", &first_uri, &json!({ "state": "merged" })).await?;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        let closed = send_ok(&app, "PATCH", &first_uri, &json!({ "state": "closed" })).await?;
+        assert_eq!(closed.get("state"), Some(&json!("closed")));
+        assert_eq!(closed.get("merge_sha"), Some(&Value::Null));
+        assert_eq!(get_json(&app, prs).await?, json!([]));
+
+        let second = post_ok(&app, prs, &new_pr).await?;
+        let second_uri = format!("{prs}/{}", number(&second));
+        let (s, e) = send_json(&app, "PATCH", &first_uri, &json!({ "state": "open" })).await?;
+        assert_eq!(s, StatusCode::CONFLICT, "{e}");
+
+        let merge_uri = format!("{second_uri}/merge");
+        let merged = post_ok(&app, &merge_uri, &json!({ "allow_main": true })).await?;
+        for state in ["open", "closed"] {
+            let (s, e) = send_json(&app, "PATCH", &second_uri, &json!({ "state": state })).await?;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+            assert!(error_text(&e).contains("cannot be closed or reopened"), "{e}");
+        }
+        assert_eq!(get_json(&app, &second_uri).await?, merged);
+
+        let reopened = send_ok(&app, "PATCH", &first_uri, &json!({ "state": "open" })).await?;
+        assert_eq!(reopened.get("state"), Some(&json!("open")));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_pr_update_closes_and_reopens_but_never_a_merged_pr() -> Result<()> {
+        let (_base, svc) = seeded_service("mcp-close")?;
+        let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Close me", "", false, "test")?;
+        let with_state = |state: Value| json!({ "repo": "demo", "number": pr.number, "state": state });
+
+        for bad in [json!("merged"), json!("")] {
+            assert_mcp_err(&svc, "anvil_pr_update", &with_state(bad), "`state` must be")?;
+        }
+        let not_text = with_state(json!(1));
+        assert_mcp_err(&svc, "anvil_pr_update", &not_text, "`state` must be a string")?;
+        for state in ["closed", "open"] {
+            let updated = call_mcp_ok(&svc, "anvil_pr_update", &with_state(json!(state)))?;
+            assert_eq!(updated.get("state"), Some(&json!(state)));
+        }
+
+        svc.merge_pr("demo", pr.number, true, "test")?;
+        for state in ["closed", "open"] {
+            assert_mcp_err(&svc, "anvil_pr_update", &with_state(json!(state)), "is merged")?;
+        }
+        assert_eq!(svc.get_pr("demo", pr.number)?.state, "merged");
 
         Ok(())
     }
@@ -656,30 +711,15 @@ mod tests {
         )?;
         assert_eq!(created.get("draft"), Some(&json!(true)));
         let n = created.get("number").and_then(Value::as_u64).unwrap_or_default();
-
         let listed = call_mcp_ok(&svc, "anvil_prs_list", &json!({ "repo": "demo" }))?;
         assert_eq!(listed.pointer("/0/draft"), Some(&json!(true)));
 
-        let (is_err, blocked) = call_mcp_json(
-            &svc,
-            "anvil_pr_merge",
-            &json!({ "repo": "demo", "number": n, "allow_main": true }),
-        )?;
-        assert!(is_err, "{blocked}");
-        assert!(blocked.to_string().contains("cannot merge a draft pull request"));
-
-        let ready = call_mcp_ok(
-            &svc,
-            "anvil_pr_update",
-            &json!({ "repo": "demo", "number": n, "draft": false }),
-        )?;
+        let merge = json!({ "repo": "demo", "number": n, "allow_main": true });
+        assert_mcp_err(&svc, "anvil_pr_merge", &merge, "cannot merge a draft pull request")?;
+        let ready = json!({ "repo": "demo", "number": n, "draft": false });
+        let ready = call_mcp_ok(&svc, "anvil_pr_update", &ready)?;
         assert_eq!(ready.get("draft"), Some(&json!(false)));
-
-        let merged = call_mcp_ok(
-            &svc,
-            "anvil_pr_merge",
-            &json!({ "repo": "demo", "number": n, "allow_main": true }),
-        )?;
+        let merged = call_mcp_ok(&svc, "anvil_pr_merge", &merge)?;
         assert_eq!(merged.get("state"), Some(&json!("merged")));
 
         Ok(())
@@ -913,26 +953,23 @@ mod tests {
     #[tokio::test]
     async fn pr_line_comments_over_http() -> Result<()> {
         let (_base, app) = seeded_app("pr-comments")?;
-        let (s, pr) = post_json(
+        let pr = post_ok(
             &app,
             "/api/v1/repos/demo/prs",
             &json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b" }),
         )
         .await?;
-        assert_eq!(s, StatusCode::OK, "{pr}");
         let n = pr.get("number").and_then(Value::as_u64).unwrap_or_default();
         let uri = format!("/api/v1/repos/demo/prs/{n}/comments");
 
-        let (s, general) = post_json(&app, &uri, &json!({ "author": "a", "body": "overall fine" })).await?;
-        assert_eq!(s, StatusCode::OK, "{general}");
+        let general = post_ok(&app, &uri, &json!({ "author": "a", "body": "overall fine" })).await?;
         assert!(general.get("file_path").is_none(), "{general}");
-        let (s, inline) = post_json(
+        let inline = post_ok(
             &app,
             &uri,
             &json!({ "author": "b", "body": "why b?", "file_path": "src/a.rs", "line": 2, "side": "new" }),
         )
         .await?;
-        assert_eq!(s, StatusCode::OK, "{inline}");
         assert_eq!(inline.get("line"), Some(&json!(2)));
 
         let listed = get_json(&app, &uri).await?;
@@ -1067,18 +1104,15 @@ mod tests {
         assert_eq!(got.get("reject_co_authored_by"), Some(&json!(false)));
 
         let patch = json!({ "require_checks": ["gatekeeper"], "reject_co_authored_by": true });
-        let (s, e) = send_json(&app, "PATCH", uri, &patch).await?;
-        assert_eq!(s, StatusCode::OK, "{e}");
+        send_ok(&app, "PATCH", uri, &patch).await?;
         let stored = svc.get_protection("demo")?;
         assert_eq!(stored.require_checks, ["gatekeeper"]);
         assert_eq!(stored.protected_branches, ["main", "master", "staging"]);
         assert!(stored.reject_co_authored_by);
 
-        let (s, e) = send_json(&app, "PATCH", uri, &json!({ "require_checks": [] })).await?;
-        assert_eq!(s, StatusCode::OK, "{e}");
+        send_ok(&app, "PATCH", uri, &json!({ "require_checks": [] })).await?;
         assert!(svc.get_protection("demo")?.reject_co_authored_by);
-        let (s, e) = send_json(&app, "PATCH", uri, &json!({ "reject_co_authored_by": false })).await?;
-        assert_eq!(s, StatusCode::OK, "{e}");
+        send_ok(&app, "PATCH", uri, &json!({ "reject_co_authored_by": false })).await?;
         assert!(!svc.get_protection("demo")?.reject_co_authored_by);
 
         let bad = json!({ "protected_branches": ["$(touch pwned)"] });
@@ -1101,8 +1135,7 @@ mod tests {
         let hook = base.join("forge/demo.git/hooks/pre-receive");
         let before = std::fs::read(&hook)?;
         let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "dev", "title": "t" });
-        let (s, pr) = post_json(&app, "/api/v1/repos/demo/prs", &new_pr).await?;
-        assert_eq!(s, StatusCode::OK, "{pr}");
+        let pr = post_ok(&app, "/api/v1/repos/demo/prs", &new_pr).await?;
         let sha = pr.get("head_sha").and_then(Value::as_str).unwrap_or_default();
 
         for path in [
@@ -1461,9 +1494,9 @@ mod tests {
             assert!(error_text(&body).contains("drover/checks"));
         }
         r.pass(head)?;
-        svc.update_pr("demo", n, None, None, Some(true), "test")?;
+        svc.update_pr("demo", n, None, None, Some(true), None, "test")?;
         assert_eq!(r.post(&request).await?.0, StatusCode::CONFLICT);
-        svc.update_pr("demo", n, None, None, Some(false), "test")?;
+        svc.update_pr("demo", n, None, None, Some(false), None, "test")?;
         svc.set_protection("demo", None, Some(&["extra".into()]), None, "test")?;
         let (status, body) = r.post(&request).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);

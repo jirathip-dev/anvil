@@ -1,7 +1,7 @@
 use anvil_core::model::{
     BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
 };
-use anvil_core::{AnvilService, DraftMergeError, PrLockBusyError};
+use anvil_core::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -122,12 +122,13 @@ fn pr_error(err: &anyhow::Error) -> ApiError {
     if let Some(missing) = missing_repo(err) {
         return missing;
     }
-    let retryable = err.is::<DraftMergeError>()
+    let conflict = err.is::<DraftMergeError>()
+        || err.is::<DuplicatePrError>()
         || err.is::<PrLockBusyError>()
         || err.is::<anvil_core::git::HeadChanged>()
         || err.is::<anvil_core::git::BaseMoved>();
     let msg = format!("{err:#}");
-    if retryable {
+    if conflict {
         ApiError::conflict(msg)
     } else {
         ApiError::bad_request(msg)
@@ -410,6 +411,7 @@ struct PrUpdateBody {
     title: Option<String>,
     body: Option<String>,
     draft: Option<bool>,
+    state: Option<String>,
     actor: Option<String>,
 }
 
@@ -418,11 +420,20 @@ async fn pr_update(
     Path((repo, n)): Path<(String, u64)>,
     Json(b): Json<PrUpdateBody>,
 ) -> ApiJson<PullRequest> {
-    AnvilService::validate_pr_update(b.title.as_deref(), b.body.as_deref(), b.draft).map_err(ApiError::bad_request)?;
+    AnvilService::validate_pr_update(b.title.as_deref(), b.body.as_deref(), b.draft, b.state.as_deref())
+        .map_err(ApiError::bad_request)?;
     require_pr(&st, &repo, n)?;
     let actor = actor_or_http(b.actor);
     blocking_notify(&st, move |svc| {
-        svc.update_pr(&repo, n, b.title.as_deref(), b.body.as_deref(), b.draft, &actor)
+        svc.update_pr(
+            &repo,
+            n,
+            b.title.as_deref(),
+            b.body.as_deref(),
+            b.draft,
+            b.state.as_deref(),
+            &actor,
+        )
     })
     .await
 }

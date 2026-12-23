@@ -141,6 +141,23 @@ more results really exist. A repo that fails is recorded in `repos_failed` and s
 
 ## [`crates/core/src/service.rs`](../crates/core/src/service.rs)
 
+**`create_pr`**
+
+Refuses with `DuplicatePrError` when an open PR already has the same head and base branch. The check and the insert are
+one SQL statement, so two processes cannot both create one.
+
+**`update_pr`**
+
+`state` moves a PR between `open` and `closed`. The current state is read again under the PR lock, so a close that waited
+for a running merge finds the PR merged and is refused. Reopening refuses with `DuplicatePrError`, like `create_pr`.
+
+**`merge_pr`**
+
+After the merge is recorded and its PR lock is released, every other open PR with the same head and base branch is closed
+under its own lock. Holding both locks at once could deadlock two merges of the same pair. The merge has already landed at
+that point, so a duplicate that cannot be closed (its lock stays busy) is reported as a `pr.close_failed` event and does
+not fail the merge.
+
 **`merge_reviewed`**
 
 Land only the checked, reviewed head; never authorizes a production promotion. Refuses with `HeadChanged` when the

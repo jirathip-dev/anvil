@@ -81,7 +81,7 @@ whitespace, gets a `400` and changes nothing. Filing an issue in a repo that doe
 | `GET` | `/api/v1/repos/{repo}/prs` | `?open=true\|false` | pull requests |
 | `POST` | `/api/v1/repos/{repo}/prs` | `{"head_branch", "base_branch", "title", "body"?, "issue"?, "draft"?}` | the new PR |
 | `GET` | `/api/v1/repos/{repo}/prs/{n}` | | the PR |
-| `PATCH` | `/api/v1/repos/{repo}/prs/{n}` | `{"title"?, "body"?, "draft"?}` | the edited PR |
+| `PATCH` | `/api/v1/repos/{repo}/prs/{n}` | `{"title"?, "body"?, "draft"?, "state"?}` | the edited PR |
 | `GET` | `/api/v1/repos/{repo}/prs/{n}/diff` | | the unified diff |
 | `POST` | `/api/v1/repos/{repo}/prs/{n}/merge` | `{"allow_main"?}` | the merged PR |
 | `POST` | `/api/v1/repos/{repo}/prs/{n}/merge-reviewed` | `{"expected_head", "actor"?}` | the merged PR at that head |
@@ -102,9 +102,16 @@ A check's `state` is stored lowercased and is by convention `pending`, `pass` or
 required check. Posting the same `name` for the same commit again replaces it. A merge refuses a draft PR with
 `409 Conflict` (`"cannot merge a draft pull request"`), refuses a `main` or `master` base without
 `"allow_main": true`, and refuses while any required check is not `pass` on the PR's live head. A `PATCH` to a
-PR needs at least one of `title`, `body` or `draft` (`400` otherwise, or if the PR is merged or closed; `404`
-for a missing PR). A PR's head is re-read from the branch whenever it is listed or fetched; when it moved, a
-`pr.synchronize` event is logged.
+PR needs at least one of `title`, `body`, `draft` or `state` (`400` otherwise; `404` for a missing PR). A PR's head
+is re-read from the branch whenever it is listed or fetched; when it moved, a `pr.synchronize` event is logged.
+
+A `PATCH` with `"state": "closed"` closes a PR without merging it, and `"state": "open"` reopens a closed one; any
+other value is `400`. Asking for the state the PR already has changes nothing. A closed PR takes no other edit unless
+the same request reopens it. A merged PR refuses every `PATCH` with `400`, so it can be neither closed nor reopened.
+
+A repo holds one open PR per `head_branch` and `base_branch` pair. Creating a second one, or reopening a closed one
+while another is open, is `409 Conflict` with an error that names the open PR. When a PR merges, any other open PR
+with the same pair (left from an older version) is closed; its `pr.closed` event carries `"duplicate_of": <merged PR>`.
 
 ```sh
 curl -s -X POST http://127.0.0.1:7781/api/v1/repos/demo/prs \
@@ -146,7 +153,8 @@ The stream sends an `update` event with data `init` on connect and `tick` after 
 keep-alive every 15 seconds. It carries no payload: on a tick, re-read what you show.
 
 Event kinds: `repo.created`, `repo.protection`, `repo.owner_token_rotated`, `repo.mirrored`, `issue.opened`,
-`issue.updated`, `issue.commented`, `pr.opened`, `pr.edited`, `pr.synchronize`, `pr.merged`, `check.updated`.
+`issue.updated`, `issue.commented`, `pr.opened`, `pr.edited`, `pr.closed`, `pr.reopened`, `pr.close_failed`,
+`pr.synchronize`, `pr.merged`, `pr.commented`, `check.updated`.
 
 ## Webhooks
 

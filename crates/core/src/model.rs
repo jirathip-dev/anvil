@@ -72,6 +72,34 @@ pub struct PullRequest {
     pub merged_at: Option<i64>,
 }
 
+/// A state an edit can move a PR to. `merged` is missing on purpose: only a merge sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Closed,
+}
+
+impl PrState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+impl std::str::FromStr for PrState {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> anyhow::Result<Self> {
+        [Self::Open, Self::Closed]
+            .into_iter()
+            .find(|state| raw.eq_ignore_ascii_case(state.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("`state` must be \"open\" or \"closed\", not `{raw}`"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRun {
     pub repo: String,

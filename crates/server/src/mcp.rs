@@ -293,6 +293,7 @@ fn call_pr_ops_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -
             o("title")?,
             o("body")?,
             opt_bool(args, "draft")?,
+            o("state")?,
             actor,
         )),
         "anvil_pr_diff" => Ok(json!({ "diff": svc.pr_diff(s("repo")?, u("number")?)? })),
@@ -368,8 +369,8 @@ const TOOLS: &[(&str, &str, &str)] = &[
     ),
     (
         "anvil_pr_update",
-        "Edit a pull request's title, body, and/or draft status (at least one is required).",
-        "repo*:s number*:i title:s body:s draft:b",
+        "Edit a pull request's title, body, and/or draft status, or close or reopen it with state (open/closed); at least one is required. A merged PR cannot be changed.",
+        "repo*:s number*:i title:s body:s draft:b state:s",
     ),
     (
         "anvil_pr_diff",

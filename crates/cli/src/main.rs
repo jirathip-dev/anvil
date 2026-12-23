@@ -246,6 +246,16 @@ enum PrsCmd {
         #[arg(long, conflicts_with = "draft")]
         ready: bool,
     },
+    #[command(about = "Close a pull request without merging it")]
+    Close {
+        repo: String,
+        number: u64,
+    },
+    #[command(about = "Reopen a closed pull request (a merged one cannot be reopened)")]
+    Reopen {
+        repo: String,
+        number: u64,
+    },
     Diff {
         repo: String,
         number: u64,
@@ -447,7 +457,13 @@ fn run_prs(svc: &AnvilService, sub: PrsCmd, json: bool) -> Result<()> {
         } => {
             let body = body_file.as_deref().map(read_body_file).transpose()?.or(body);
             let draft = resolve_edit_draft(draft, ready);
-            print_json(&svc.update_pr(&repo, number, title.as_deref(), body.as_deref(), draft, "cli")?)
+            print_json(&svc.update_pr(&repo, number, title.as_deref(), body.as_deref(), draft, None, "cli")?)
+        }
+        PrsCmd::Close { repo, number } => {
+            print_json(&svc.update_pr(&repo, number, None, None, None, Some("closed"), "cli")?)
+        }
+        PrsCmd::Reopen { repo, number } => {
+            print_json(&svc.update_pr(&repo, number, None, None, None, Some("open"), "cli")?)
         }
         PrsCmd::Diff { repo, number } => {
             println!("{}", svc.pr_diff(&repo, number)?);

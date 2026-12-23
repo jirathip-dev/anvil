@@ -5,7 +5,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-fn anvil_cmd(cwd: Option<&Path>, root: &Path, db: &str, args: &[&str]) -> Command {
+pub fn anvil_cmd(cwd: Option<&Path>, root: &Path, db: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anvil"));
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -15,7 +15,7 @@ fn anvil_cmd(cwd: Option<&Path>, root: &Path, db: &str, args: &[&str]) -> Comman
     cmd
 }
 
-fn seeded(name: &str) -> Result<(TempDir, PathBuf, String)> {
+pub fn seeded(name: &str) -> Result<(TempDir, PathBuf, String)> {
     let root = TempDir::new(name)?;
     let (work, bare) = (root.0.join("w"), root.0.join("demo.git"));
     let db = root.0.join("db").to_string_lossy().into_owned();

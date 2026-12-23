@@ -58,10 +58,10 @@ A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also t
 | `anvil_issue_update` | **`repo`**, **`number`**, `title`, `body`, `state`, `labels` | Edit an issue; `state` is `open` or `closed` (any case) |
 | `anvil_issue_comment` | **`repo`**, **`number`**, **`body`** | Comment on an issue or a PR |
 | `anvil_prs_list` | **`repo`**, `open` | List pull requests |
-| `anvil_pr_create` | **`repo`**, **`head_branch`**, **`title`**, `base_branch`, `issue`, `body`, `draft` | Open a PR from a pushed branch; `base_branch` defaults to `staging`, `draft` to `false` |
-| `anvil_pr_update` | **`repo`**, **`number`**, `title`, `body`, `draft` | Edit an open PR's title, body, and/or draft status; give at least one |
+| `anvil_pr_create` | **`repo`**, **`head_branch`**, **`title`**, `base_branch`, `issue`, `body`, `draft` | Open a PR from a pushed branch; `base_branch` defaults to `staging`, `draft` to `false`; refused while a PR with the same head and base is open |
+| `anvil_pr_update` | **`repo`**, **`number`**, `title`, `body`, `draft`, `state` | Edit an open PR's title, body, and/or draft status, or close or reopen it with `state` (`open` or `closed`); give at least one. A merged PR cannot be changed |
 | `anvil_pr_diff` | **`repo`**, **`number`** | The PR's unified diff |
-| `anvil_pr_merge` | **`repo`**, **`number`**, `allow_main` | Merge into the base; same rules as `anvil pr merge` |
+| `anvil_pr_merge` | **`repo`**, **`number`**, `allow_main` | Merge into the base; same rules as `anvil pr merge`. Closes other open PRs with the same head and base |
 | `anvil_checks_list` | **`repo`**, **`sha`** | Check runs recorded for a commit |
 | `anvil_check_set` | **`repo`**, **`sha`**, **`name`**, **`state`**, `summary` | Record a check (`pending`, `pass` or `fail`) |
 | `anvil_mirror_push` | **`repo`**, **`remote_url`**, `branch`, `leak_check` | Leak-scanned push of a branch to a remote |

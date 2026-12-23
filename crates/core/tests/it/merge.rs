@@ -542,7 +542,7 @@ fn run_merge_and_draft_race(tag: &str, hook_exit: u8, handle: EditHandle) -> Res
     let merge = spawn_merge(&fx.forge, &db, pr.number);
     let (edit_forge, edit_db) = edit_target(&fx, &db, handle)?;
     let (merge_res, edit_res) = race_draft_edit(&mut hook, merge, move || {
-        AnvilService::open(edit_forge, &edit_db)?.update_pr("demo", pr.number, None, None, Some(true), "editor")
+        AnvilService::open(edit_forge, &edit_db)?.update_pr("demo", pr.number, None, None, Some(true), None, "editor")
     })?;
     Ok((fx, pr.number, merge_res, edit_res))
 }
@@ -616,7 +616,7 @@ fn in_memory_service_serializes_merge_and_draft_edit() -> Result<()> {
     let (merge_res, edit_res) = race_draft_edit(&mut hook, merge, move || {
         edit_fx
             .svc
-            .update_pr("demo", pr.number, None, None, Some(true), "editor")
+            .update_pr("demo", pr.number, None, None, Some(true), None, "editor")
     })?;
     assert_merge_won_over_draft_edit(&fx.svc, pr.number, merge_res, edit_res)
 }
@@ -633,7 +633,7 @@ fn shared_memory_uri_serializes_merge_and_draft_edit() -> Result<()> {
     let mut hook = PauseHook::install(&forge.join("demo.git"), &base, 0)?;
     let merge = spawn_merge(&forge, &uri, pr);
     let (merge_res, edit_res) = race_draft_edit(&mut hook, merge, move || {
-        AnvilService::open(forge, &uri)?.update_pr("demo", pr, None, None, Some(true), "editor")
+        AnvilService::open(forge, &uri)?.update_pr("demo", pr, None, None, Some(true), None, "editor")
     })?;
     assert_merge_won_over_draft_edit(&svc, pr, merge_res, edit_res)
 }
@@ -651,14 +651,8 @@ fn merge_of_one_pr_does_not_block_editing_another_pr_in_same_repo() -> Result<()
     let merge_thread = spawn_merge(&fx.forge, &db, pr1.number);
     hook.wait_paused(Duration::from_secs(30))?;
 
-    let edited = AnvilService::open(fx.forge.clone(), &db)?.update_pr(
-        "demo",
-        pr2.number,
-        Some("PR 2 updated"),
-        None,
-        Some(true),
-        "editor",
-    )?;
+    let editor = AnvilService::open(fx.forge.clone(), &db)?;
+    let edited = editor.update_pr("demo", pr2.number, Some("PR 2 updated"), None, Some(true), None, "test")?;
     assert_eq!(edited.title, "PR 2 updated");
     assert!(edited.draft);
 
@@ -690,7 +684,7 @@ fn contended_pr_edit_times_out_for_file_backed_lock() -> Result<()> {
     hook.wait_paused(Duration::from_secs(30))?;
 
     let bounded = AnvilService::open(fx.forge.clone(), &db)?.with_pr_lock_timeout(Duration::from_millis(80));
-    assert_lock_busy(bounded.update_pr("demo", pr.number, Some("late"), None, None, "editor"))?;
+    assert_lock_busy(bounded.update_pr("demo", pr.number, Some("late"), None, None, None, "editor"))?;
 
     finish_merge(&mut hook, merge_thread)
 }
@@ -723,8 +717,8 @@ fn contended_pr_edit_times_out_for_in_memory_lock() -> Result<()> {
     let merge_thread = std::thread::spawn(move || merge_fx.svc.merge_pr("demo", pr_num, false, "merger"));
     hook.wait_paused(Duration::from_secs(30))?;
 
-    let edit = fx.svc.update_pr("demo", pr_num, Some("late"), None, None, "editor");
-    assert_lock_busy(edit)?;
+    let svc = &fx.svc;
+    assert_lock_busy(svc.update_pr("demo", pr_num, Some("late"), None, None, None, "editor"))?;
 
     finish_merge(&mut hook, merge_thread)
 }
@@ -736,12 +730,13 @@ fn failed_pr_merge_and_edit_do_not_create_lock_files() -> Result<()> {
     let mut lock_dir = std::fs::canonicalize(&db)?.into_os_string();
     lock_dir.push(".pr-locks");
     let lock_dir = PathBuf::from(lock_dir);
+    let svc = &fx.svc;
 
     for (repo, number) in [("absent", 123_u64), ("demo", 999_u64)] {
         let merge_err = fx.merge_err(repo, number, false)?;
         assert!(merge_err.to_string().contains("not found"), "{merge_err:#}");
 
-        let edit = fx.svc.update_pr(repo, number, Some("x"), None, Some(true), "test");
+        let edit = svc.update_pr(repo, number, Some("x"), None, Some(true), None, "test");
         let edit_err = edit
             .err()
             .with_context(|| format!("edit of {repo} #{number} must fail"))?;
@@ -752,9 +747,7 @@ fn failed_pr_merge_and_edit_do_not_create_lock_files() -> Result<()> {
         );
     }
 
-    let draft_pr = fx
-        .svc
-        .create_pr("demo", None, "feat/1", "staging", "Draft", "", true, "test")?;
+    let draft_pr = svc.create_pr("demo", None, "feat/1", "staging", "Draft", "", true, "test")?;
     let draft_err = fx.merge_err("demo", draft_pr.number, false)?;
     assert!(draft_err.is::<anvil_core::DraftMergeError>(), "{draft_err:#}");
     assert!(!lock_dir.exists(), "rejected draft merge must not create lock dir");
@@ -768,9 +761,8 @@ fn failed_pr_merge_and_edit_do_not_create_lock_files() -> Result<()> {
         main_prs.push(pr);
     }
 
-    fx.svc
-        .update_pr("demo", draft_pr.number, None, None, Some(false), "test")?;
-    let merged = fx.svc.merge_pr("demo", draft_pr.number, false, "test")?;
+    svc.update_pr("demo", draft_pr.number, None, None, Some(false), None, "test")?;
+    let merged = svc.merge_pr("demo", draft_pr.number, false, "test")?;
     assert_eq!(merged.state, "merged");
     assert!(lock_dir.join("demo").join(format!("{}.lock", draft_pr.number)).exists());
     assert!(!lock_dir.join("absent").exists());
@@ -813,22 +805,16 @@ fn assert_unrelated_dbs_unblocked_and_same_db_busy(
     let timeout = std::time::Duration::from_millis(80);
     let edited_b = AnvilService::open(db_b.forge.clone(), &db_b.uri)?
         .with_pr_lock_timeout(timeout)
-        .update_pr("demo", db_b.pr, Some("Edited DB B"), None, Some(true), "editor")?;
+        .update_pr("demo", db_b.pr, Some("Edited DB B"), None, Some(true), None, "editor")?;
     assert_eq!((edited_b.title.as_str(), edited_b.draft), ("Edited DB B", true));
     assert_eq!(db_b.svc.get_pr("demo", db_b.pr)?.title, "Edited DB B");
 
-    let edited_c = db_c.svc.with_pr_lock_timeout(timeout).update_pr(
-        "demo",
-        db_c.pr,
-        Some("Edited DB C"),
-        None,
-        Some(true),
-        "editor",
-    )?;
+    let svc_c = db_c.svc.with_pr_lock_timeout(timeout);
+    let edited_c = svc_c.update_pr("demo", db_c.pr, Some("Edited DB C"), None, Some(true), None, "editor")?;
     assert_eq!((edited_c.title.as_str(), edited_c.draft), ("Edited DB C", true));
 
     let same_db = AnvilService::open(db_a.forge.clone(), uri_a_alt)?.with_pr_lock_timeout(timeout);
-    assert_lock_busy(same_db.update_pr("demo", db_a.pr, Some("Blocked DB A"), None, None, "editor"))
+    assert_lock_busy(same_db.update_pr("demo", db_a.pr, Some("Blocked DB A"), None, None, None, "editor"))
 }
 
 #[cfg(unix)]

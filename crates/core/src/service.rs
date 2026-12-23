@@ -2,8 +2,8 @@ use crate::browse::{BrowseError, BrowseResult};
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, Issue, IssueComment, LineAnchor, PullRequest,
-    RepoInfo, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, Issue, IssueComment, LineAnchor, PrState,
+    PullRequest, RepoInfo, WebhookSub,
 };
 use crate::stats::{self, ChecksSummary, RepoStats, StatsReport, STATS_VERSION};
 use crate::{browse, db, diff_lines, protect, webhook};
@@ -85,6 +85,33 @@ impl std::fmt::Display for DraftMergeError {
 }
 
 impl std::error::Error for DraftMergeError {}
+
+/// Returned by [`AnvilService::create_pr`] or [`AnvilService::update_pr`] when another open PR already has the same head and base branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicatePrError {
+    existing: Box<PullRequest>,
+}
+
+impl DuplicatePrError {
+    pub(crate) fn new(existing: PullRequest) -> Self {
+        Self {
+            existing: Box::new(existing),
+        }
+    }
+}
+
+impl std::fmt::Display for DuplicatePrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pr = &self.existing;
+        write!(
+            f,
+            "PR {} #{} is already open from `{}` into `{}`",
+            pr.repo, pr.number, pr.head_branch, pr.base_branch
+        )
+    }
+}
+
+impl std::error::Error for DuplicatePrError {}
 
 /// Returned by [`AnvilService::update_pr`] or [`AnvilService::merge_pr`] when a PR's lock cannot be acquired within the contention timeout or is already held by an enclosing merge hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,7 +507,8 @@ impl AnvilService {
         self.pr_locks.lock(&pr.repo, pr.number, self.pr_lock_timeout)
     }
 
-    /// Edit an open PR's `title`, `body`, and/or `draft` status; at least one must be given.
+    /// Edit an open PR's `title`, `body`, and/or `draft` status, or close or reopen it with `state`; at least one must be given.
+    #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn update_pr(
         &self,
         repo: &str,
@@ -488,40 +516,92 @@ impl AnvilService {
         title: Option<&str>,
         body: Option<&str>,
         draft: Option<bool>,
+        state: Option<&str>,
         actor: &str,
     ) -> Result<PullRequest> {
-        Self::validate_pr_update(title, body, draft)?;
+        let target = Self::validate_pr_update(title, body, draft, state)?;
+        let has_edits = title.is_some() || body.is_some() || draft.is_some();
         let existing = self.with_repo_store(repo, |s| s.get_pr(repo, number))?;
-        anyhow::ensure!(
-            existing.state.eq_ignore_ascii_case("open"),
-            "PR {repo} #{number} is {}; only open PRs can be edited",
-            existing.state
-        );
-        let pr = {
+        ensure_pr_editable(&existing, has_edits, target)?;
+        let (moved_to, mut pr) = {
             let _lock = self.lock_pr(&existing)?;
-            self.with_store(|s| s.update_pr(repo, number, title, body, draft))?
+            self.with_store(|s| {
+                let current = s.get_pr(repo, number)?;
+                ensure_pr_editable(&current, has_edits, target)?;
+                let moved_to = target.filter(|t| !current.state.eq_ignore_ascii_case(t.as_str()));
+                if !has_edits && moved_to.is_none() {
+                    return Ok((None, current));
+                }
+                Ok((moved_to, s.update_pr(repo, number, title, body, draft, target)?))
+            })?
         };
-        self.emit(
-            repo,
-            "pr.edited",
-            actor,
-            &json!({
-                "number": pr.number,
-                "title": title.is_some(),
-                "body": body.is_some(),
-                "draft": pr.draft,
-            }),
-        );
+        if let Some(state) = moved_to {
+            self.emit_pr_state(&pr, state, None, actor);
+        }
+        if has_edits {
+            self.emit(
+                repo,
+                "pr.edited",
+                actor,
+                &json!({
+                    "number": pr.number,
+                    "title": title.is_some(),
+                    "body": body.is_some(),
+                    "draft": pr.draft,
+                }),
+            );
+        }
+        if moved_to == Some(PrState::Open) {
+            self.refresh_open_pr_head(&mut pr, actor)?;
+        }
         Ok(pr)
     }
 
-    /// Refuse an edit that changes nothing: at least one of `title`, `body`, or `draft` is required.
-    pub fn validate_pr_update(title: Option<&str>, body: Option<&str>, draft: Option<bool>) -> Result<()> {
+    /// Refuse an edit that changes nothing or names an unknown `state`; returns the parsed `state`.
+    pub fn validate_pr_update(
+        title: Option<&str>,
+        body: Option<&str>,
+        draft: Option<bool>,
+        state: Option<&str>,
+    ) -> Result<Option<PrState>> {
         anyhow::ensure!(
-            title.is_some() || body.is_some() || draft.is_some(),
-            "nothing to update: give a title, body, and/or draft"
+            title.is_some() || body.is_some() || draft.is_some() || state.is_some(),
+            "nothing to update: give a title, body, draft, and/or state"
         );
-        Ok(())
+        state.map(str::parse).transpose()
+    }
+
+    fn emit_pr_state(&self, pr: &PullRequest, state: PrState, duplicate_of: Option<u64>, actor: &str) {
+        let kind = match state {
+            PrState::Open => "pr.reopened",
+            PrState::Closed => "pr.closed",
+        };
+        let mut data = json!({ "number": pr.number, "head": pr.head_branch, "base": pr.base_branch });
+        if let (Some(number), Some(fields)) = (duplicate_of, data.as_object_mut()) {
+            fields.insert("duplicate_of".into(), number.into());
+        }
+        self.emit(&pr.repo, kind, actor, &data);
+    }
+
+    fn close_duplicate_prs(&self, merged: &PullRequest, actor: &str) {
+        let duplicates = self
+            .with_store(|s| s.open_prs_between(&merged.repo, &merged.head_branch, &merged.base_branch))
+            .unwrap_or_default();
+        for pr in duplicates {
+            let closed = self
+                .lock_pr(&pr)
+                .and_then(|_lock| self.with_store(|s| s.close_open_pr(&pr.repo, pr.number)));
+            match closed {
+                Ok(true) => self.emit_pr_state(&pr, PrState::Closed, Some(merged.number), actor),
+                Ok(false) => {}
+                Err(err) => self.emit(
+                    &pr.repo,
+                    "pr.close_failed",
+                    actor,
+                    &json!({ "number": pr.number, "duplicate_of": merged.number, "error": format!("{err:#}") }),
+                ),
+            }
+        }
     }
 
     pub fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
@@ -603,6 +683,7 @@ impl AnvilService {
             actor,
             &json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
         );
+        self.close_duplicate_prs(&updated, actor);
         Ok(updated)
     }
 
@@ -905,6 +986,19 @@ fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection
         };
         (defaults, None)
     }))
+}
+
+fn ensure_pr_editable(pr: &PullRequest, has_edits: bool, target: Option<PrState>) -> Result<()> {
+    let closed = pr.state.eq_ignore_ascii_case("closed");
+    let allowed = pr.state.eq_ignore_ascii_case("open")
+        || (closed && (target == Some(PrState::Open) || (target == Some(PrState::Closed) && !has_edits)));
+    let rule = if closed || target.is_none() {
+        "only open PRs can be edited"
+    } else {
+        "it cannot be closed or reopened"
+    };
+    anyhow::ensure!(allowed, "PR {} #{} is {}; {rule}", pr.repo, pr.number, pr.state);
+    Ok(())
 }
 
 fn validate_pr_mergeable(pr: &PullRequest, allow_main: bool) -> Result<()> {

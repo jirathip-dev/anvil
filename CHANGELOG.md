@@ -41,6 +41,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Close and reopen pull requests: `"state"` in `PATCH /api/v1/repos/{repo}/prs/{n}` and in the `anvil_pr_update` MCP
+  tool, plus `anvil pr close` and `anvil pr reopen`. A merged PR can be neither closed nor reopened (#89).
+- One open PR per head and base branch: creating or reopening a second one is `409 Conflict`, and a merge closes any
+  duplicate that is still open (#89).
 - The macOS binary of `build-<sha7>` and `v0.x.y` releases is signed with a Developer ID certificate (hardened runtime,
   identifier `anvil`) and notarized, before `SHA256SUMS` is made. `build-staging-<sha7>` prereleases stay unsigned
   (#103).

@@ -1,5 +1,6 @@
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, LineAnchor, PullRequest, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, LineAnchor, PrState, PullRequest,
+    WebhookSub,
 };
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
@@ -494,9 +495,11 @@ impl AnvilStore {
     ) -> Result<PullRequest> {
         let number = self.next_number(repo)?;
         let now = Self::now_ts();
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', '[]', NULL, ?9, ?9, NULL, ?10)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', '[]', NULL, ?9, ?9, NULL, ?10
+             WHERE NOT EXISTS (
+               SELECT 1 FROM prs WHERE repo = ?1 AND head_branch = ?4 AND base_branch = ?5 AND LOWER(state) = 'open')",
             params![
                 repo,
                 i64::try_from(number)?,
@@ -510,9 +513,33 @@ impl AnvilStore {
                 i64::from(draft)
             ],
         )?;
+        if inserted == 0 {
+            return Err(self.duplicate_pr_error(repo, head_branch, base_branch)?);
+        }
         self.get_pr(repo, number)
     }
 
+    pub(crate) fn open_prs_between(
+        &self,
+        repo: &str,
+        head_branch: &str,
+        base_branch: &str,
+    ) -> Result<Vec<PullRequest>> {
+        let sql = format!(
+            "{PR_SELECT} WHERE repo = ?1 AND head_branch = ?2 AND base_branch = ?3 AND LOWER(state) = 'open' ORDER BY number"
+        );
+        self.query_vec(&sql, params![repo, head_branch, base_branch], row_to_pr)
+    }
+
+    fn duplicate_pr_error(&self, repo: &str, head_branch: &str, base_branch: &str) -> Result<anyhow::Error> {
+        let open = self.open_prs_between(repo, head_branch, base_branch)?;
+        Ok(open.into_iter().next().map_or_else(
+            || anyhow!("another PR from `{head_branch}` into `{base_branch}` in {repo} just closed; try again"),
+            |pr| anyhow::Error::new(crate::service::DuplicatePrError::new(pr)),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "PR update takes each editable column directly")]
     pub(crate) fn update_pr(
         &self,
         repo: &str,
@@ -520,21 +547,45 @@ impl AnvilStore {
         title: Option<&str>,
         body: Option<&str>,
         draft: Option<bool>,
+        state: Option<PrState>,
     ) -> Result<PullRequest> {
         let draft_int = draft.map(i64::from);
         let changed = self.conn.execute(
-            "UPDATE prs SET title = COALESCE(?1, title), body = COALESCE(?2, body), draft = COALESCE(?3, draft), updated_at = ?4
-             WHERE repo = ?5 AND number = ?6 AND LOWER(state) = 'open'",
-            params![title, body, draft_int, Self::now_ts(), repo, i64::try_from(number)?],
+            "UPDATE prs SET title = COALESCE(?1, title), body = COALESCE(?2, body), draft = COALESCE(?3, draft), updated_at = ?4,
+               state = COALESCE(?7, state)
+             WHERE repo = ?5 AND number = ?6 AND (LOWER(state) = 'open' OR (?7 = 'open' AND LOWER(state) = 'closed'
+               AND NOT EXISTS (
+                 SELECT 1 FROM prs AS other WHERE other.repo = prs.repo AND other.head_branch = prs.head_branch
+                   AND other.base_branch = prs.base_branch AND LOWER(other.state) = 'open')))",
+            params![
+                title,
+                body,
+                draft_int,
+                Self::now_ts(),
+                repo,
+                i64::try_from(number)?,
+                state.map(PrState::as_str)
+            ],
         )?;
         if changed == 0 {
             let cur = self.get_pr(repo, number)?;
+            if state == Some(PrState::Open) && cur.state.eq_ignore_ascii_case("closed") {
+                return Err(self.duplicate_pr_error(repo, &cur.head_branch, &cur.base_branch)?);
+            }
             return Err(anyhow!(
                 "PR {repo} #{number} is {}; only open PRs can be edited",
                 cur.state
             ));
         }
         self.get_pr(repo, number)
+    }
+
+    pub(crate) fn close_open_pr(&self, repo: &str, number: u64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE prs SET state = 'closed', updated_at = ?1 WHERE repo = ?2 AND number = ?3 AND LOWER(state) = 'open'",
+            params![Self::now_ts(), repo, i64::try_from(number)?],
+        )?;
+        Ok(changed > 0)
     }
 
     pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, old_sha: &str, new_sha: &str) -> Result<bool> {
@@ -936,9 +987,9 @@ mod tests {
         tx.commit()?;
         let pr = store.get_pr("legacy", 1)?;
         assert!(!pr.draft);
-        let drafted = store.update_pr("legacy", 1, None, None, Some(true))?;
+        let drafted = store.update_pr("legacy", 1, None, None, Some(true), None)?;
         assert!(drafted.draft);
-        let ready = store.update_pr("legacy", 1, None, None, Some(false))?;
+        let ready = store.update_pr("legacy", 1, None, None, Some(false), None)?;
         assert!(!ready.draft);
         Ok(())
     }
@@ -988,15 +1039,15 @@ mod tests {
         assert_eq!(still_draft.merge_sha, None);
         assert_eq!(still_draft.merged_at, None);
 
-        store.update_pr("demo", pr.number, None, None, Some(false))?;
-        store.update_pr("demo", pr.number, None, None, Some(true))?;
+        store.update_pr("demo", pr.number, None, None, Some(false), None)?;
+        store.update_pr("demo", pr.number, None, None, Some(true), None)?;
         let re_draft_err = store
             .mark_pr_merged("demo", pr.number, "abc123", "deadbeef")
             .err()
             .ok_or_else(|| anyhow!("expected re-drafted PR merge to fail"))?;
         assert!(re_draft_err.is::<crate::service::DraftMergeError>(), "{re_draft_err:#}");
 
-        store.update_pr("demo", pr.number, None, None, Some(false))?;
+        store.update_pr("demo", pr.number, None, None, Some(false), None)?;
         assert!(store.update_pr_head_sha("demo", pr.number, "abc123", "later-tip")?);
         let merged = store.mark_pr_merged("demo", pr.number, "abc123", "deadbeef")?;
         assert_eq!(merged.head_sha, "abc123");
@@ -1013,7 +1064,7 @@ mod tests {
         assert_eq!(store.get_pr("demo", pr.number)?.merge_sha.as_deref(), Some("deadbeef"));
 
         let edit_err = store
-            .update_pr("demo", pr.number, None, None, Some(true))
+            .update_pr("demo", pr.number, None, None, Some(true), None)
             .err()
             .ok_or_else(|| anyhow!("expected editing merged PR to fail"))?;
         assert!(edit_err.to_string().contains("merged"), "{edit_err:#}");

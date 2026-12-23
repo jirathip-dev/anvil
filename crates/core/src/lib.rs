@@ -12,7 +12,7 @@ pub mod service;
 pub mod stats;
 pub mod webhook;
 
-pub use service::{AnvilService, DraftMergeError, PrLockBusyError};
+pub use service::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError};
 
 #[must_use]
 pub fn default_forge_dir() -> std::path::PathBuf {
@@ -126,11 +126,11 @@ mod tests {
         )?;
 
         let body = "## For humans\n\nAdds b.txt.\n";
-        let edited = svc.update_pr("demo", pr.number, None, Some(body), None, "test")?;
+        let edited = svc.update_pr("demo", pr.number, None, Some(body), None, None, "test")?;
         assert_eq!((edited.title.as_str(), edited.body.as_str()), ("Add b.txt", body));
         assert!(edited.updated_at >= pr.updated_at);
 
-        let retitled = svc.update_pr("demo", pr.number, Some("Add b.txt file"), None, None, "test")?;
+        let retitled = svc.update_pr("demo", pr.number, Some("Add b.txt file"), None, None, None, "test")?;
         assert_eq!(
             (retitled.title.as_str(), retitled.body.as_str()),
             ("Add b.txt file", body)
@@ -139,14 +139,14 @@ mod tests {
         let events = svc.recent_events(Some("demo"), 10)?;
         assert_eq!(events.iter().filter(|e| e.kind == "pr.edited").count(), 2);
 
-        let missing = svc.update_pr("demo", 999, Some("x"), None, None, "test");
+        let missing = svc.update_pr("demo", 999, Some("x"), None, None, None, "test");
         assert!(missing.is_err_and(|e| e.to_string().contains("#999 not found")));
-        let empty = svc.update_pr("demo", pr.number, None, None, None, "test");
+        let empty = svc.update_pr("demo", pr.number, None, None, None, None, "test");
         assert!(empty.is_err_and(|e| e.to_string().contains("nothing to update")));
         assert_eq!(svc.get_pr("demo", pr.number)?.body, body);
 
         svc.merge_pr("demo", pr.number, false, "test")?;
-        let merged = svc.update_pr("demo", pr.number, Some("too late"), None, None, "test");
+        let merged = svc.update_pr("demo", pr.number, Some("too late"), None, None, None, "test");
         assert!(merged.is_err_and(|e| e.to_string().contains("only open PRs can be edited")));
         assert_eq!(svc.get_pr("demo", pr.number)?.title, "Add b.txt file");
         let events = svc.recent_events(Some("demo"), 20)?;
@@ -167,22 +167,22 @@ mod tests {
         assert!(err.is_err_and(|e| e.is::<DraftMergeError>() && e.to_string() == "cannot merge a draft pull request"));
         assert_eq!(svc.get_pr("demo", pr.number)?.state, "open");
 
-        let ready = svc.update_pr("demo", pr.number, None, None, Some(false), "test")?;
+        let ready = svc.update_pr("demo", pr.number, None, None, Some(false), None, "test")?;
         assert!(!ready.draft);
         assert_eq!(ready.title, "WIP");
 
-        let drafted_again = svc.update_pr("demo", pr.number, None, None, Some(true), "test")?;
+        let drafted_again = svc.update_pr("demo", pr.number, None, None, Some(true), None, "test")?;
         assert!(drafted_again.draft);
         assert!(svc
             .merge_pr("demo", pr.number, false, "test")
             .is_err_and(|e| e.is::<DraftMergeError>()));
 
-        svc.update_pr("demo", pr.number, None, None, Some(false), "test")?;
+        svc.update_pr("demo", pr.number, None, None, Some(false), None, "test")?;
         let merged = svc.merge_pr("demo", pr.number, false, "test")?;
         assert_eq!(merged.state, "merged");
         assert!(!merged.draft);
         assert!(svc
-            .update_pr("demo", pr.number, None, None, Some(true), "test")
+            .update_pr("demo", pr.number, None, None, Some(true), None, "test")
             .is_err_and(|e| e.to_string().contains("only open PRs can be edited")));
 
         let events = svc.recent_events(Some("demo"), 20)?;
@@ -209,55 +209,24 @@ mod tests {
         let (_base, svc) = seed_demo("link")?;
         let issue = svc.create_issue("demo", "Add b.txt", "body", &[], "test")?;
         assert_eq!(issue.number, 1);
-        let pr = svc.create_pr("demo", Some(1), "feat/1", "staging", "Add b.txt", "", false, "test")?;
+        let open = |issue: Option<u64>, base: &str, body: &str| {
+            svc.create_pr("demo", issue, "feat/1", base, "Add b.txt", body, false, "test")
+        };
+        let pr = open(Some(1), "staging", "")?;
         assert_eq!(svc.get_pr("demo", pr.number)?.issue, Some(1));
-        let from_body = svc.create_pr(
-            "demo",
-            None,
-            "feat/1",
-            "staging",
-            "From body",
-            "Closes #1",
-            false,
-            "test",
-        )?;
-        assert_eq!(svc.get_pr("demo", from_body.number)?.issue, Some(1));
-        let explicit = svc.create_pr(
-            "demo",
-            Some(1),
-            "feat/1",
-            "staging",
-            "Explicit",
-            "Fixes #9",
-            false,
-            "test",
-        )?;
-        assert_eq!(svc.get_pr("demo", explicit.number)?.issue, Some(1));
-        let unlinked = svc.create_pr("demo", None, "feat/1", "staging", "Unlinked", "see #1", false, "test")?;
-        assert_eq!(svc.get_pr("demo", unlinked.number)?.issue, None);
-        let err = svc.create_pr("demo", Some(999), "feat/1", "staging", "Missing", "", false, "test");
+        let dangling = format!("Fixes #{}", pr.number);
+        for (base, issue, body, want) in [
+            ("from-body", None, "Closes #1", Some(1)),
+            ("explicit", Some(1), "Fixes #9", Some(1)),
+            ("unlinked", None, "see #1", None),
+            ("dangling", None, dangling.as_str(), None),
+        ] {
+            let number = open(issue, base, body)?.number;
+            assert_eq!(svc.get_pr("demo", number)?.issue, want, "{base}");
+        }
+        let err = open(Some(999), "missing", "");
         assert!(err.is_err_and(|e| e.to_string().contains("#999 not found")));
-        let dangling = svc.create_pr(
-            "demo",
-            None,
-            "feat/1",
-            "staging",
-            "Dangling",
-            &format!("Fixes #{}", pr.number),
-            false,
-            "test",
-        )?;
-        assert_eq!(svc.get_pr("demo", dangling.number)?.issue, None);
-        let resolved = svc.create_pr(
-            "demo",
-            None,
-            "feat/1",
-            "staging",
-            "Resolved",
-            "Fixes #999\nCloses #1",
-            false,
-            "test",
-        )?;
+        let resolved = open(None, "resolved", "Fixes #999\nCloses #1")?;
         assert_eq!(svc.get_pr("demo", resolved.number)?.issue, Some(1));
         assert_eq!(opened_event_issue(&svc, resolved.number)?, Some(1));
 
@@ -343,7 +312,7 @@ mod tests {
         let _ = svc.create_pr("alpha", None, "main", "main", "p1", "", false, "test")?;
 
         let _ = svc.create_pr("beta", None, "feat/one", "staging", "p1", "", false, "test")?;
-        let _ = svc.create_pr("beta", None, "feat/one", "staging", "p2", "", false, "test")?;
+        let _ = svc.create_pr("beta", None, "feat/one", "main", "p2", "", false, "test")?;
 
         let repos = svc.list_repos()?;
         assert_eq!(repos.len(), 3);
@@ -864,7 +833,7 @@ mod tests {
         assert_eq!(demo_hex.default_branch, "staging");
         assert!(demo_hex.branches.iter().any(|b| b == "staging"));
         assert!(demo_hex.branches.iter().any(|b| b == "topic"));
-        let hex_pr = svc.create_pr("demo", None, "topic", "staging", "hex version", "", false, "test")?;
+        let hex_pr = svc.create_pr("demo", None, "topic", "main", "hex version", "", false, "test")?;
         assert_eq!(hex_pr.head_sha, v2);
 
         Ok(())

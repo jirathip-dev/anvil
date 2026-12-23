@@ -48,15 +48,20 @@ anvil issues close <repo> <number>
 anvil pr ls <repo> [--all]
 anvil pr create --repo <repo> --head <branch> --base <branch> --title T [--body B] [--issue N] [--draft]
 anvil pr edit <repo> <number> [--title T] [--body B | --body-file PATH] [--draft | --ready]
+anvil pr close <repo> <number>                 # close without merging
+anvil pr reopen <repo> <number>                # reopen a closed PR
 anvil pr diff <repo> <number>                  # unified diff base...head
 anvil pr merge <repo> <number> [--allow-main]
 ```
 
 - `create` takes the repo as a positional argument or as `--repo`. With no `--issue`, the PR links the first
   issue its body names with a closing keyword (`Fixes #N`, `Closes #N`, `Resolves #N` and their forms) that
-  exists in the repo. Pass `--draft` to open the PR as a draft.
+  exists in the repo. Pass `--draft` to open the PR as a draft. A second PR for the same `--head` and `--base` is refused
+  while the first is open.
 - `edit` updates the title, body, and/or draft state (`--draft` / `--ready`) on an open PR; give at least one.
   `--body-file -` reads the body from stdin.
+- `close` closes an open PR without merging it, and `reopen` opens it again unless another PR with the same head and base
+  is open. A merged PR can be neither closed nor reopened.
 - `merge` merges inside the bare repo, with no clone or checkout (Git 2.41 or newer), and pushes the result to the base
   branch through its hooks:
   - a feature head (anything but `staging`, `main` or `master`) is squashed into one commit titled
@@ -68,6 +73,8 @@ anvil pr merge <repo> <number> [--allow-main]
     tested tree, even when earlier promotions were squashed onto `main` and a normal merge would conflict;
   - commits are written as `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the host's global git `user.name` /
     `user.email`, else `anvil <anvil@local>` (with a warning logged at `anvil serve` startup when the fallback is used).
+
+  Other open PRs with the same head and base are closed after the merge.
 
   It refuses:
   - a draft PR (mark it ready with `anvil pr edit <repo> <number> --ready` first);
