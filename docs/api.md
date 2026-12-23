@@ -71,6 +71,9 @@ The owner token is set only from the CLI (`anvil repos protect <repo> --rotate-o
 
 Issues and pull requests share one number sequence per repo, so comments on a PR use the same path.
 
+`state` is `open` or `closed`, in any case and stored lowercase. Any other value, or a `title` that is empty or only
+whitespace, gets a `400` and changes nothing. Filing an issue in a repo that does not exist gets a `404`.
+
 ## Pull requests and checks
 
 | Method | Path | Body / query | Returns |

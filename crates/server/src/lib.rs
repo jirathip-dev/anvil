@@ -75,11 +75,7 @@ mod tests {
         let token = svc.create_agent_key("t3-code")?;
         let (app, _) = build_router(Arc::clone(&svc));
 
-        let health = app
-            .clone()
-            .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty())?)
-            .await?;
-        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(get(&app, "/api/v1/health").await?.0, StatusCode::OK);
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -123,14 +119,7 @@ mod tests {
     }
 
     async fn get(app: &Router, uri: &str) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
-        let resp = app
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty())?)
-            .await?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
-        Ok((status, headers, bytes.to_vec()))
+        get_with_if_none_match(app, "GET", uri, None).await
     }
 
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -528,30 +517,15 @@ mod tests {
             assert_eq!(s, StatusCode::NOT_FOUND, "{missing}: {e}");
         }
 
-        let call = |args: Value| mcp::RpcRequest {
-            jsonrpc: Some("2.0".into()),
-            id: Some(json!(1)),
-            method: "tools/call".into(),
-            params: json!({ "name": "anvil_pr_update", "arguments": args }),
-        };
-        let resp = mcp::handle_request(
-            &svc,
-            "agent",
-            &call(json!({ "repo": "demo", "number": n, "body": "via mcp" })),
-        )
-        .and_then(|r| r.result)
-        .ok_or_else(|| anyhow::anyhow!("expected an MCP result"))?;
-        assert_eq!(resp.get("isError"), Some(&json!(false)), "{resp}");
+        let args = json!({ "repo": "demo", "number": n, "body": "via mcp" });
+        call_mcp_ok(&svc, "anvil_pr_update", &args)?;
         assert_eq!(svc.get_pr("demo", n)?.body, "via mcp");
         assert_eq!(svc.get_pr("demo", n)?.title, "Add b");
         for bad in [
             json!({ "repo": "demo", "number": n }),
             json!({ "repo": "demo", "number": 999, "title": "x" }),
         ] {
-            let resp = mcp::handle_request(&svc, "agent", &call(bad.clone()))
-                .and_then(|r| r.result)
-                .ok_or_else(|| anyhow::anyhow!("expected an MCP result"))?;
-            assert_eq!(resp.get("isError"), Some(&json!(true)), "{bad} -> {resp}");
+            assert_mcp_err(&svc, "anvil_pr_update", &bad, "error: ")?;
         }
 
         drop(std::fs::remove_dir_all(&base));
@@ -691,17 +665,15 @@ mod tests {
     async fn mcp_pr_draft_create_toggle_and_block_merge() -> Result<()> {
         let (base, svc) = seeded_service("mcp-draft")?;
 
-        let (is_err, created) = call_mcp_json(
+        let created = call_mcp_ok(
             &svc,
             "anvil_pr_create",
             &json!({ "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": true }),
         )?;
-        assert!(!is_err, "{created}");
         assert_eq!(created.get("draft"), Some(&json!(true)));
         let n = created.get("number").and_then(Value::as_u64).unwrap_or_default();
 
-        let (is_err, listed) = call_mcp_json(&svc, "anvil_prs_list", &json!({ "repo": "demo" }))?;
-        assert!(!is_err, "{listed}");
+        let listed = call_mcp_ok(&svc, "anvil_prs_list", &json!({ "repo": "demo" }))?;
         assert_eq!(listed.pointer("/0/draft"), Some(&json!(true)));
 
         let (is_err, blocked) = call_mcp_json(
@@ -712,20 +684,18 @@ mod tests {
         assert!(is_err, "{blocked}");
         assert!(blocked.to_string().contains("cannot merge a draft pull request"));
 
-        let (is_err, ready) = call_mcp_json(
+        let ready = call_mcp_ok(
             &svc,
             "anvil_pr_update",
             &json!({ "repo": "demo", "number": n, "draft": false }),
         )?;
-        assert!(!is_err, "{ready}");
         assert_eq!(ready.get("draft"), Some(&json!(false)));
 
-        let (is_err, merged) = call_mcp_json(
+        let merged = call_mcp_ok(
             &svc,
             "anvil_pr_merge",
             &json!({ "repo": "demo", "number": n, "allow_main": true }),
         )?;
-        assert!(!is_err, "{merged}");
         assert_eq!(merged.get("state"), Some(&json!("merged")));
 
         drop(std::fs::remove_dir_all(&base));
@@ -854,6 +824,78 @@ mod tests {
         assert_eq!(updated_issue.get("body"), Some(&json!("")));
         assert_eq!(updated_issue.get("title"), Some(&json!("Issue title")));
         assert_eq!(svc.get_issue("demo", issue.number)?.body, "");
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    async fn assert_issue_refused(svc: &Arc<AnvilService>, args: Value, want: StatusCode, msg: &str) -> Result<()> {
+        let repo = args.get("repo").and_then(Value::as_str).unwrap_or_default();
+        let (method, path, tool) = match args.get("number") {
+            Some(n) => ("PATCH", format!("/{n}"), "anvil_issue_update"),
+            None => ("POST", String::new(), "anvil_issue_create"),
+        };
+        let (app, _) = build_router(Arc::clone(svc));
+        let (status, err) = send_json(&app, method, &format!("/api/v1/repos/{repo}/issues{path}"), &args).await?;
+        assert_eq!(status, want, "{args}: {err}");
+        assert!(err.to_string().contains(msg), "{args}: {err}");
+        assert_mcp_err(svc, tool, &args, msg)
+    }
+
+    #[tokio::test]
+    async fn issue_writes_refuse_unknown_repos_states_and_blank_titles() -> Result<()> {
+        let (base, svc) = seeded_service("issue-refused")?;
+        let bad = StatusCode::BAD_REQUEST;
+        let lost = json!({ "repo": "ghost", "title": "lost" });
+        assert_issue_refused(&svc, lost, StatusCode::NOT_FOUND, "repo `ghost` not found").await?;
+        assert_eq!(svc.recent_events(Some("ghost"), 10)?.len(), 0);
+        svc.create_repo("ghost", "main", "test")?;
+        assert_eq!(svc.list_issues("ghost", false)?.len(), 0);
+
+        let before = serde_json::to_value(svc.create_issue("demo", "a", "text", &[], "test")?)?;
+        for state in ["close", "done", "closed ", ""] {
+            let args = json!({ "repo": "demo", "number": 1, "state": state, "body": "x" });
+            assert_issue_refused(&svc, args, bad, "`open` or `closed`").await?;
+        }
+        for title in ["", " \t\n"] {
+            assert_issue_refused(&svc, json!({ "repo": "demo", "title": title }), bad, "`title`").await?;
+            let args = json!({ "repo": "demo", "number": 1, "title": title });
+            assert_issue_refused(&svc, args, bad, "`title` must not be blank").await?;
+        }
+        assert_eq!(serde_json::to_value(svc.list_issues("demo", false)?)?, json!([before]));
+
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issues_with_a_legacy_state_stay_readable_and_can_be_repaired() -> Result<()> {
+        let base = unique_dir("issue-legacy-state");
+        let db = base.join("anvil.db");
+        let svc = Arc::new(AnvilService::open(base.join("forge"), &db)?);
+        svc.create_repo("demo", "main", "test")?;
+        svc.create_issue("demo", "a", "", &[], "test")?;
+        let store = anvil_core::db::AnvilStore::open(&db)?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = "/api/v1/repos/demo/issues/1";
+
+        for (sent, stored) in [("CLOSED", "closed"), ("Open", "open")] {
+            for over_mcp in [false, true] {
+                store.update_issue("demo", 1, None, None, Some("done"), None)?;
+                assert_eq!(get_json(&app, uri).await?.get("state"), Some(&json!("done")));
+                let issue = if over_mcp {
+                    let args = json!({ "repo": "demo", "number": 1, "state": sent });
+                    call_mcp_ok(&svc, "anvil_issue_update", &args)?
+                } else {
+                    let (status, issue) = send_json(&app, "PATCH", uri, &json!({ "state": sent })).await?;
+                    assert_eq!(status, StatusCode::OK, "{issue}");
+                    issue
+                };
+                assert_eq!(issue.get("state"), Some(&json!(stored)));
+                assert_eq!(issue.get("closed_at").is_some_and(Value::is_i64), stored == "closed");
+                assert_eq!(svc.list_issues("demo", true)?.len(), usize::from(stored == "open"));
+            }
+        }
 
         drop(std::fs::remove_dir_all(&base));
         Ok(())
@@ -1058,63 +1100,39 @@ mod tests {
 
     #[tokio::test]
     async fn protection_api_reads_and_patches_settings() -> Result<()> {
-        let base = std::env::temp_dir().join(format!("anvil-srv-protect-api-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
+        let base = unique_dir("protect-api");
         let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
         svc.create_repo("demo", "staging", "test")?;
         let (app, _) = build_router(Arc::clone(&svc));
-        let request = |method: &str, payload: Option<Value>| {
-            Request::builder()
-                .method(method)
-                .uri("/api/v1/repos/demo/protection")
-                .header("content-type", "application/json")
-                .body(payload.map_or_else(Body::empty, |p| Body::from(p.to_string())))
-        };
+        let uri = "/api/v1/repos/demo/protection";
 
-        let resp = app.clone().oneshot(request("GET", None)?).await?;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
-        let got: Value = serde_json::from_slice(&bytes)?;
+        let got = get_json(&app, uri).await?;
         assert_eq!(got.get("require_checks"), Some(&json!([])));
         assert_eq!(got.get("reject_co_authored_by"), Some(&json!(false)));
 
         let patch = json!({ "require_checks": ["gatekeeper"], "reject_co_authored_by": true });
-        let resp = app.clone().oneshot(request("PATCH", Some(patch))?).await?;
-        assert_eq!(resp.status(), StatusCode::OK);
+        let (s, e) = send_json(&app, "PATCH", uri, &patch).await?;
+        assert_eq!(s, StatusCode::OK, "{e}");
         let stored = svc.get_protection("demo")?;
         assert_eq!(stored.require_checks, ["gatekeeper"]);
         assert_eq!(stored.protected_branches, ["main", "master", "staging"]);
         assert!(stored.reject_co_authored_by);
 
-        let resp = app
-            .clone()
-            .oneshot(request("PATCH", Some(json!({ "require_checks": [] })))?)
-            .await?;
-        assert_eq!(resp.status(), StatusCode::OK);
+        let (s, e) = send_json(&app, "PATCH", uri, &json!({ "require_checks": [] })).await?;
+        assert_eq!(s, StatusCode::OK, "{e}");
         assert!(svc.get_protection("demo")?.reject_co_authored_by);
-        let resp = app
-            .clone()
-            .oneshot(request("PATCH", Some(json!({ "reject_co_authored_by": false })))?)
-            .await?;
-        assert_eq!(resp.status(), StatusCode::OK);
+        let (s, e) = send_json(&app, "PATCH", uri, &json!({ "reject_co_authored_by": false })).await?;
+        assert_eq!(s, StatusCode::OK, "{e}");
         assert!(!svc.get_protection("demo")?.reject_co_authored_by);
 
         let bad = json!({ "protected_branches": ["$(touch pwned)"] });
-        let resp = app.clone().oneshot(request("PATCH", Some(bad))?).await?;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let (s, e) = send_json(&app, "PATCH", uri, &bad).await?;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
 
-        for (method, payload) in [("GET", None), ("PATCH", Some(json!({ "require_checks": [] })))] {
-            let req = Request::builder()
-                .method(method)
-                .uri("/api/v1/repos/missing/protection")
-                .header("content-type", "application/json")
-                .body(payload.map_or_else(Body::empty, |p: Value| Body::from(p.to_string())))?;
-            assert_eq!(
-                app.clone().oneshot(req).await?.status(),
-                StatusCode::NOT_FOUND,
-                "{method}"
-            );
-        }
+        let missing = "/api/v1/repos/missing/protection";
+        assert_eq!(get(&app, missing).await?.0, StatusCode::NOT_FOUND);
+        let (s, e) = send_json(&app, "PATCH", missing, &json!({ "require_checks": [] })).await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{e}");
 
         drop(std::fs::remove_dir_all(&base));
         Ok(())
@@ -1532,21 +1550,12 @@ mod tests {
         paused_reader.join().map_err(|_| anyhow::anyhow!("reader panicked"))?;
 
         let (app, _) = build_router(Arc::clone(&svc));
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("PATCH")
-                    .uri(format!("/api/v1/repos/demo/prs/{pr_number}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({ "draft": true }).to_string()))?,
-            )
-            .await?;
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await?;
+        let uri = format!("/api/v1/repos/demo/prs/{pr_number}");
+        let (status, body) = send_json(&app, "PATCH", &uri, &json!({ "draft": true })).await?;
         std::fs::write(&resume, b"go")?;
         let merged = merge_task.await??;
 
-        assert_eq!(status, StatusCode::CONFLICT, "body: {}", String::from_utf8_lossy(&body));
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(merged.state, "merged");
         drop(std::fs::remove_dir_all(&base));
         Ok(())

@@ -55,7 +55,7 @@ A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also t
 | `anvil_issues_list` | **`repo`**, `open` | List issues; `open` defaults to `true` |
 | `anvil_issue_get` | **`repo`**, **`number`** | An issue and all its comments |
 | `anvil_issue_create` | **`repo`**, **`title`**, `body`, `labels` | File an issue |
-| `anvil_issue_update` | **`repo`**, **`number`**, `title`, `body`, `state`, `labels` | Edit an issue; `state` is `open` or `closed` |
+| `anvil_issue_update` | **`repo`**, **`number`**, `title`, `body`, `state`, `labels` | Edit an issue; `state` is `open` or `closed` (any case) |
 | `anvil_issue_comment` | **`repo`**, **`number`**, **`body`** | Comment on an issue or a PR |
 | `anvil_prs_list` | **`repo`**, `open` | List pull requests |
 | `anvil_pr_create` | **`repo`**, **`head_branch`**, **`title`**, `base_branch`, `issue`, `body`, `draft` | Open a PR from a pushed branch; `base_branch` defaults to `staging`, `draft` to `false` |
@@ -66,9 +66,9 @@ A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also t
 | `anvil_check_set` | **`repo`**, **`sha`**, **`name`**, **`state`**, `summary` | Record a check (`pending`, `pass` or `fail`) |
 | `anvil_mirror_push` | **`repo`**, **`remote_url`**, `branch`, `leak_check` | Leak-scanned push of a branch to a remote |
 
-A tool's result is the JSON of the record it read or wrote, as text content. A refused call (an unknown repo, a
-merge into `main` without `allow_main`, a required check that has not passed, a leak hit) comes back as a tool
-error with the reason, so the agent can read it and act.
+A tool's result is the JSON of the record it read or wrote, as text content. A refused call (an unknown repo, an
+unknown issue state, a blank issue title, a merge into `main` without `allow_main`, a required check that has not
+passed, a leak hit) comes back as a tool error with the reason, so the agent can read it and act.
 
 ## Try it
 

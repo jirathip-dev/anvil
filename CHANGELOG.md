@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Refuse an issue `state` other than `open` or `closed`, a blank issue `title`, and a new issue in a repo that does not
+  exist (`404` over REST), so an issue cannot silently disappear. Issues already stored with another state stay
+  readable and can be set to `open` or `closed` (#109).
 - Merge pull requests inside the bare repo instead of a full clone and checkout, so a merge or a conflict answers in
   about a second on a large repo. Conflict errors name the files. A pushed `refs/replace/*` ref cannot change what
   lands. Needs Git 2.41 or newer (#105).

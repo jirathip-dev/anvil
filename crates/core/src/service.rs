@@ -102,6 +102,20 @@ impl std::fmt::Display for PrLockBusyError {
 
 impl std::error::Error for PrLockBusyError {}
 
+const ISSUE_STATES: [&str; 2] = ["open", "closed"];
+
+fn parse_issue_state(state: &str) -> Result<&'static str> {
+    ISSUE_STATES
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(state))
+        .ok_or_else(|| anyhow!("issue `state` must be `open` or `closed`, not `{state}`"))
+}
+
+fn ensure_issue_title(title: &str) -> Result<()> {
+    anyhow::ensure!(!title.trim().is_empty(), "issue `title` must not be blank");
+    Ok(())
+}
+
 const DEFAULT_PR_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 const ACTIVE_PR_LOCK_ENV: &str = "ANVIL_ACTIVE_PR_LOCK";
@@ -227,7 +241,9 @@ impl AnvilService {
         self.with_repo_store(repo, |s| s.get_issue(repo, number))
     }
 
+    /// File an issue. Refuses a blank `title`, and an unknown `repo` with [`git::RepoNotFound`].
     pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String], actor: &str) -> Result<Issue> {
+        ensure_issue_title(title)?;
         let issue = self.with_repo_store(repo, |s| s.create_issue(repo, title, body, labels))?;
         self.emit(
             repo,
@@ -238,6 +254,7 @@ impl AnvilService {
         Ok(issue)
     }
 
+    /// Edit an issue (`None` keeps the current value). `state` must be `open` or `closed` in any case, and `title` must not be blank.
     #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn update_issue(
         &self,
@@ -249,6 +266,8 @@ impl AnvilService {
         labels: Option<&[String]>,
         actor: &str,
     ) -> Result<Issue> {
+        title.map(ensure_issue_title).transpose()?;
+        let state = state.map(parse_issue_state).transpose()?;
         let issue = self.with_repo_store(repo, |s| s.update_issue(repo, number, title, body, state, labels))?;
         self.emit(
             repo,

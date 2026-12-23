@@ -261,7 +261,7 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
                 u("number")?,
                 o("title")?,
                 o("body")?,
-                opt_nonempty_str(args, "state")?,
+                o("state")?,
                 labels.as_deref(),
                 actor,
             ))
