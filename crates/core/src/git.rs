@@ -26,7 +26,7 @@ pub fn bare_path(forge_dir: &Path, repo: &str) -> Result<PathBuf> {
     Ok(forge_dir.join(format!("{repo}.git")))
 }
 
-fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String> {
+pub(crate) fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String> {
     run_git_env::<&str, &str>(args, dir, &[])
 }
 
@@ -1991,17 +1991,14 @@ pub fn merge_branch(
             MergeStrategy::for_head(head_branch)
         };
         match strategy {
-            MergeStrategy::NoFf => {
-                let _ = run_git_env(&["merge", "--no-ff", "-m", message, expected_head], Some(&tmp), &ident)?;
+            MergeStrategy::NoFf if snapshot.is_some() => {
+                merge_snapshot(&tmp, &base_sha, expected_head, message, &ident)?;
             }
+            MergeStrategy::NoFf => merge_no_ff(&tmp, expected_head, message, &ident)?,
             MergeStrategy::Squash => squash_commit(&tmp, expected_head, message, &ident)
                 .with_context(|| format!("squashing `{head_branch}` into `{base_branch}`"))?,
         }
         let sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        if snapshot.is_some() {
-            let tree = |rev: &str| run_git(&["rev-parse", &format!("{rev}^{{tree}}")], Some(&tmp));
-            anyhow::ensure!(tree("HEAD")? == tree(expected_head)?, "merge differs from tested tree");
-        }
         push_internal(&bare, &tmp, &sha, base_branch, &base_sha, extra_push_env)?;
         Ok(sha)
     })();
@@ -2014,6 +2011,29 @@ pub fn merge_branch(
     });
     cleanup();
     res
+}
+
+fn same_tree(dir: &Path, left: &str, right: &str) -> Result<bool> {
+    let tree = |rev: &str| run_git(&["rev-parse", &format!("{rev}^{{tree}}")], Some(dir));
+    Ok(tree(left)? == tree(right)?)
+}
+
+fn merge_no_ff(dir: &Path, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<()> {
+    run_git_env(&["merge", "--no-ff", "-m", message, head], Some(dir), ident).map(drop)
+}
+
+fn merge_snapshot(dir: &Path, base: &str, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<()> {
+    if merge_no_ff(dir, head, message, ident).is_ok() && same_tree(dir, "HEAD", head)? {
+        return Ok(());
+    }
+    let _ = run_git(&["reset", "--hard", base], Some(dir))?;
+    crate::promotion::ensure_base_contained(dir, base, head)?;
+    let tree = format!("{head}^{{tree}}");
+    let args = ["commit-tree", &tree, "-p", base, "-p", head, "-m", message];
+    let sha = run_git_env(&args, Some(dir), ident)?;
+    let _ = run_git(&["reset", "--hard", sha.trim()], Some(dir))?;
+    anyhow::ensure!(same_tree(dir, "HEAD", head)?, "merge differs from tested tree");
+    Ok(())
 }
 
 fn ensure_on_branch(bare: &Path, dir: &Path, branch: &str) -> Result<()> {
@@ -2048,7 +2068,11 @@ fn fetch_checked(dir: &Path, head_branch: &str, expected_head: &str) -> Result<(
 
 fn verify_snapshot(dir: &Path, head: &str, base: &std::ffi::OsStr) -> Result<()> {
     let current = run_git(&["rev-parse", "HEAD"], Some(dir))?;
-    anyhow::ensure!(base == std::ffi::OsStr::new(current.trim()), "production base moved");
+    anyhow::ensure!(
+        base == std::ffi::OsStr::new(current.trim()),
+        "production base moved to {}: prepare the snapshot again and approve that base",
+        current.trim()
+    );
     let pending = run_git(
         &[
             "rev-list",
@@ -2059,7 +2083,10 @@ fn verify_snapshot(dir: &Path, head: &str, base: &std::ffi::OsStr) -> Result<()>
         ],
         Some(dir),
     )?;
-    anyhow::ensure!(pending.lines().any(|sha| sha == head), "not a pending staging snapshot");
+    anyhow::ensure!(
+        pending.lines().any(|sha| sha == head),
+        "not a pending staging snapshot: {head} must be a first-parent commit of staging that is not on the base yet"
+    );
     Ok(())
 }
 

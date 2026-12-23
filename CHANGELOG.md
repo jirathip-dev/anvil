@@ -6,8 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Land an approved snapshot when earlier promotions were squashed onto `main`, joining both histories with the tested
+  tree. Work that exists only on `main` is refused by name, and guard refusals now say what to do (#100).
+
 ### Added
 
+- The macOS binary of `build-<sha7>` and `v0.x.y` releases is signed with a Developer ID certificate (hardened runtime,
+  identifier `anvil`) and notarized, before `SHA256SUMS` is made. `build-staging-<sha7>` prereleases stay unsigned
+  (#103).
+- Milestone releases: a `v0.x.y` tag on `main` publishes a release with that version's changelog section as its notes,
+  and the newest one is GitHub's Latest. `build-<sha7>` releases continue, and `anvil self-update` still follows them
+  (#96).
 - Add `merge-reviewed` to pin automated merges to a checked commit under the PR lock (#84).
 - Guard opt-in main promotions with local approval of a tested staging snapshot and its production base (#79).
 

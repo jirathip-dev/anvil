@@ -39,7 +39,10 @@ Two exceptions apply to guarded production branches and approved snapshots:
   `ANVIL_PROMOTION_BASE` equal to the branch's current SHA. `ANVIL_INTERNAL_MERGE=1` alone is rejected with
   `guarded promotion requires approved base`.
 - When the push environment carries `ANVIL_PROMOTION_BASE`, the merge is an approved snapshot: the snapshot is
-  verified against that base and always lands as a `--no-ff` merge, whatever the head branch is called.
+  verified against that base and always lands as a merge commit with both parents and the snapshot's exact tree,
+  whatever the head branch is called. A normal `--no-ff` merge is tried first. If it fails or gives another tree, the
+  commit is written directly with the snapshot's tree, but only when the base is proven to hold nothing of its own
+  (see `ensure_base_contained`).
 
 The head is fetched as `refs/heads/<head_branch>` and must exist at `expected_head`, otherwise `HeadChanged`; a
 same-named tag never stands in for a deleted branch. The clone must be on `refs/heads/<base_branch>` and the base must
@@ -61,6 +64,40 @@ Only the forge host writes the promotion receipts (`promotion.json` and `promoti
 This is a trust boundary: neither PR content (branches, commits, titles or bodies) nor a check API call can grant
 promotion approval. A guarded target accepts only a local snapshot approval that matches the receipt's repo, head,
 base and policy.
+
+**`ensure_base_contained`**
+
+Prove that a production base holds no work of its own before a snapshot's tree replaces it. The base's first-parent
+commits missing from the snapshot are matched by tree, oldest first, against the snapshot's first-parent staging
+commits. Two limits set where those staging commits start, and the later one applies: the newest one the base already
+contains, and the oldest one that contains the fork point, which is the first parent of the oldest missing base commit.
+So once the base is merged into staging, only that merge and later staging commits can match, and a rollback or a
+reverted hotfix on the base cannot match a staging tree from before the merge. The oldest of those staging commits is
+the starting point, not something the base can match later, and matches may only move forward, so a rollback on the
+base to an older staging tree does not count. Returning to the starting point or the last matched tree after unmatched
+commits does not count either: a change picked onto the base and then reverted there, or a hotfix merged into both
+branches and then reverted on the base, is refused, naming both commits.
+
+A match alone does not prove that nothing was undone: staging can repeat an earlier tree, and a release can land on the
+base after a revert. So every path the snapshot changes is also checked against each missing base commit that changed
+it. The proof fails when the base holds the content from before that commit again. It also fails when the commit's own
+version of the file is gone and the commit is not known to staging, meaning its tree is on no first-parent staging
+commit and it does not merge one. The refusal names the last base commit to touch the path, and the unknown commit too.
+If the last commit to touch the path is a snapshot merge, meaning its second parent is on the snapshot's first-parent
+chain and has the same tree, the path came from staging and does not count as undone.
+
+The base passes when its tip matches and nothing was undone. Otherwise the refusal lists the commits found by the path
+check and every commit after the last match. If commits follow the newest snapshot merge, only the unmatched ones
+after it are listed, because earlier promotions are not missing work. This shortens the list but never turns a refusal
+into a pass. The proof is conservative: a hotfix also cherry-picked to staging, or added and reverted on the base, is
+refused until the base is merged into staging. So is a squashed release that put a file back or replaced a hotfix's
+version of it, if the snapshot changes that file again.
+
+The proof only runs when a normal merge conflicts or does not give the tested tree. Any rollback on the base, full or
+partial, can therefore be undone without a warning when the normal merge is clean and gives the tested tree. Examples
+are rolling back the only squashed release, or only the last of several squashed releases that touched different files.
+Merging the base into staging may not remove the undone work either, so an undo that must last has to be made on
+staging too.
 
 ## [`crates/core/src/search.rs`](../crates/core/src/search.rs)
 

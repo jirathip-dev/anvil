@@ -63,6 +63,8 @@ anvil pr merge <repo> <number> [--allow-main]
     `Co-Authored-By:` trailers (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini) removed;
   - a `staging`, `main` or `master` head (a promotion) gets a `--no-ff` merge commit, so the base keeps its full
     history;
+  - an approved snapshot (`--approve-head` and `--approve-base`, see the README) gets a merge commit with exactly the
+    tested tree, even when earlier promotions were squashed onto `main` and a normal merge would conflict;
   - commits are written as `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the host's global git `user.name` /
     `user.email`, else `anvil <anvil@local>` (with a warning logged at `anvil serve` startup when the fallback is used).
 
@@ -71,7 +73,9 @@ anvil pr merge <repo> <number> [--allow-main]
   - a base of `main` or `master` without `--allow-main`;
   - when a required check is not `pass` on the PR's live head commit;
   - when `reject_co_authored_by` is enabled on the repo and any unmerged commit carries an AI `Co-Authored-By:` trailer;
-  - when the head branch moved after the checks were read (retry the merge).
+  - when the head branch moved after the checks were read (retry the merge);
+  - a snapshot when `main` has work it is not known to include, naming those commits (merge `main` into `staging`, then
+    prepare the new commit; revert work on `staging` too if it was undone on `main` and must stay out).
 
 ## Branch protection
 
@@ -156,10 +160,22 @@ anvil self-update [--channel main|staging] [--tag TAG] [--dry-run] [--force] [--
 ```
 
 - Finds the channel's newest published release (`build-<sha7>` for `main`, the `build-staging-<sha7>` prerelease
-  for `staging`; drafts are skipped) on `jirathip-dev/anvil`, or the release `--tag` names. It uses the `gh` CLI.
+  for `staging`; drafts and `v0.x.y` milestones are skipped) on `jirathip-dev/anvil`, or the release `--tag` names. It uses the `gh` CLI.
 - Downloads `anvil-<target>` beside the binary as `anvil.new`, checks it against the release's `SHA256SUMS` and
   against its own `--version`, keeps the old one as `anvil.old` and renames the new one into place.
 - Restarts `dev.anvil.serve` if it is loaded, unless `--no-restart`. Does nothing when the running build already
   is the release's, unless `--force`.
 - `--ui-dir` also installs the newest `anvil-ui-dist.tar.gz` from `jirathip-dev/anvil-ui` into that directory
   (`index.html` at the tarball's root or under one leading `dist/`).
+
+### macOS signature
+
+The `anvil-aarch64-apple-darwin` of each `build-<sha7>` and `v0.x.y` release is signed with a Developer ID Application
+certificate (hardened runtime, identifier `anvil`) and notarized by Apple. The identity stays the same from build to
+build. Releases made before signing was added and `build-staging-<sha7>` prereleases have only an ad-hoc signature,
+which is tied to one build, so macOS may ask for a privacy permission again after an update to one of them. To check:
+
+```sh
+codesign -dvv ~/.local/bin/anvil                                   # Identifier=anvil, Authority=Developer ID Application
+codesign -v -R=notarized --check-notarization ~/.local/bin/anvil   # silent when notarized
+```

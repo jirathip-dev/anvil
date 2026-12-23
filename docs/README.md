@@ -8,6 +8,7 @@ The focused docs for anvil, reviewed in pull requests like the code. Start with 
   self-update.
 - [HTTP API](api.md): `/api/v1`, Git Smart HTTP, browsing, the event stream and webhooks.
 - [MCP server](mcp.md): the stdio and HTTP transports, agent keys and the 15 tools.
+- [Open-source workflow](workflow.md): from a GitHub issue to a release, with a diagram.
 
 ## The project
 

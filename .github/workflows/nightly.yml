@@ -1,5 +1,8 @@
 name: nightly
 
+# GitHub runs the schedule from the default branch. A scheduled run always tests `staging`, whichever branch that is, so
+# the checkout, the concurrency group and the summary account for it. A manual run tests the branch it was started on.
+
 on:
   schedule:
     - cron: "0 19 * * *" # 02:00 ICT
@@ -9,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly-${{ github.ref }}
+  group: nightly-${{ github.event_name == 'schedule' && 'refs/heads/staging' || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -26,7 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Empty pins the commit GitHub records for the run, also on a re-run; promotion evidence matches on it. Only a
+          # schedule started from another default branch has to name `staging`.
+          ref: ${{ github.event_name == 'schedule' && github.ref != 'refs/heads/staging' && 'staging' || '' }}
           fetch-depth: 0
+      - name: tested commit
+        env:
+          BRANCH: ${{ github.event_name == 'schedule' && 'staging' || github.ref_name }}
+        run: echo "Tested \`$BRANCH\` at \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
       - name: setup rust
         run: |
           # rust-toolchain.toml pins the version (with rustfmt and clippy), so a new stable lint can't turn CI red

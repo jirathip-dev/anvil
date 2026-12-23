@@ -290,14 +290,8 @@ mod tests {
         let (s, h, b) = get(&app, "/assets/app.js").await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(1)");
-        assert_eq!(
-            h.get("content-type").and_then(|v| v.to_str().ok()),
-            Some("text/javascript; charset=utf-8")
-        );
-        assert_eq!(
-            h.get("cache-control").and_then(|v| v.to_str().ok()),
-            Some("public, max-age=0, must-revalidate")
-        );
+        assert_eq!(header(&h, "content-type"), Some("text/javascript; charset=utf-8"));
+        assert_eq!(header(&h, "cache-control"), Some("public, max-age=0, must-revalidate"));
         assert!(h.get("etag").is_some(), "expected ETag header on static asset");
 
         for spa in [
@@ -310,10 +304,7 @@ mod tests {
             let (s, h, b) = get(&app, spa).await?;
             assert_eq!(s, StatusCode::OK, "{spa}");
             assert!(b.starts_with(b"<!doctype html>"), "{spa}");
-            assert_eq!(
-                h.get("cache-control").and_then(|v| v.to_str().ok()),
-                Some("public, max-age=0, must-revalidate")
-            );
+            assert_eq!(header(&h, "cache-control"), Some("public, max-age=0, must-revalidate"));
             assert!(h.get("etag").is_some(), "expected ETag header on SPA route {spa}");
         }
 
@@ -326,6 +317,21 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
         drop(std::fs::remove_dir_all(&base));
         Ok(())
+    }
+
+    fn header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn ui_app(tag: &str) -> Result<(std::path::PathBuf, std::path::PathBuf, Router)> {
+        let base = unique_dir(tag);
+        let ui_dir = base.join("ui");
+        std::fs::create_dir_all(ui_dir.join("@"))?;
+        std::fs::write(ui_dir.join("index.html"), "<!doctype html><div id=app>v1</div>")?;
+        std::fs::write(ui_dir.join("@/bundle.js"), "console.log(1)")?;
+        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
+        let (app, _) = build_router(svc);
+        Ok((base, ui_dir.clone(), ui::attach(app, ui_dir)))
     }
 
     async fn get_with_if_none_match(
@@ -347,25 +353,13 @@ mod tests {
 
     #[tokio::test]
     async fn ui_assets_support_etag_conditional_304() -> Result<()> {
-        let base = unique_dir("ui-etag");
-        let ui_dir = base.join("ui");
-        std::fs::create_dir_all(ui_dir.join("@"))?;
-        std::fs::write(ui_dir.join("index.html"), "<!doctype html><div id=app>v1</div>")?;
-        std::fs::write(ui_dir.join("@/bundle.js"), "console.log(1)")?;
-        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
-        let (app, _) = build_router(svc);
-        let app = ui::attach(app, ui_dir);
+        let (base, _, app) = ui_app("ui-etag")?;
 
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", None).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(1)");
-        assert_eq!(
-            h.get("cache-control").and_then(|v| v.to_str().ok()),
-            Some("public, max-age=0, must-revalidate")
-        );
-        let etag = h
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
+        assert_eq!(header(&h, "cache-control"), Some("public, max-age=0, must-revalidate"));
+        let etag = header(&h, "etag")
             .ok_or_else(|| anyhow::anyhow!("missing ETag on /@/bundle.js"))?
             .to_string();
 
@@ -373,11 +367,8 @@ mod tests {
             let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&header_val)).await?;
             assert_eq!(s, StatusCode::NOT_MODIFIED, "{header_val}");
             assert!(b.is_empty(), "304 body must be empty for {header_val}");
-            assert_eq!(h.get("etag").and_then(|v| v.to_str().ok()), Some(etag.as_str()));
-            assert_eq!(
-                h.get("cache-control").and_then(|v| v.to_str().ok()),
-                Some("public, max-age=0, must-revalidate")
-            );
+            assert_eq!(header(&h, "etag"), Some(etag.as_str()));
+            assert_eq!(header(&h, "cache-control"), Some("public, max-age=0, must-revalidate"));
         }
 
         let (s, _, b) = get_with_if_none_match(&app, "HEAD", "/@/bundle.js", Some(&etag)).await?;
@@ -386,7 +377,7 @@ mod tests {
         let (s, h, b) = get_with_if_none_match(&app, "HEAD", "/@/bundle.js", Some("\"stale\"")).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"");
-        assert_eq!(h.get("content-length").and_then(|v| v.to_str().ok()), Some("14"));
+        assert_eq!(header(&h, "content-length"), Some("14"));
 
         drop(std::fs::remove_dir_all(&base));
         Ok(())
@@ -394,21 +385,12 @@ mod tests {
 
     #[tokio::test]
     async fn ui_etag_invalidates_on_change_and_covers_spa_shell() -> Result<()> {
-        let base = unique_dir("ui-etag-bust");
-        let ui_dir = base.join("ui");
-        std::fs::create_dir_all(ui_dir.join("@"))?;
-        std::fs::write(ui_dir.join("index.html"), "<!doctype html><div id=app>v1</div>")?;
-        std::fs::write(ui_dir.join("@/bundle.js"), "console.log(1)")?;
-        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
-        let (app, _) = build_router(svc);
-        let app = ui::attach(app, ui_dir.clone());
+        let (base, ui_dir, app) = ui_app("ui-etag-bust")?;
 
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"stale\"")).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(1)");
-        let etag = h
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
+        let etag = header(&h, "etag")
             .ok_or_else(|| anyhow::anyhow!("missing ETag"))?
             .to_string();
 
@@ -416,14 +398,12 @@ mod tests {
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&etag)).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(2)");
-        assert_ne!(h.get("etag").and_then(|v| v.to_str().ok()), Some(etag.as_str()));
+        assert_ne!(header(&h, "etag"), Some(etag.as_str()));
 
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/demo/pulls/3", None).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"<!doctype html><div id=app>v1</div>");
-        let html_etag = h
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
+        let html_etag = header(&h, "etag")
             .ok_or_else(|| anyhow::anyhow!("missing ETag on SPA shell"))?
             .to_string();
         let (s, _, b) = get_with_if_none_match(&app, "GET", "/", Some(&html_etag)).await?;
@@ -436,21 +416,12 @@ mod tests {
 
     #[tokio::test]
     async fn ui_etag_does_not_split_quoted_commas_into_wildcard() -> Result<()> {
-        let base = unique_dir("ui-etag-quoted-comma");
-        let ui_dir = base.join("ui");
-        std::fs::create_dir_all(ui_dir.join("@"))?;
-        std::fs::write(ui_dir.join("index.html"), "<!doctype html><div id=app>v1</div>")?;
-        std::fs::write(ui_dir.join("@/bundle.js"), "console.log(1)")?;
-        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
-        let (app, _) = build_router(svc);
-        let app = ui::attach(app, ui_dir);
+        let (base, _, app) = ui_app("ui-etag-quoted-comma")?;
 
         let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"a,*,b\"")).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"console.log(1)");
-        let etag = h
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
+        let etag = header(&h, "etag")
             .ok_or_else(|| anyhow::anyhow!("missing ETag"))?
             .to_string();
 

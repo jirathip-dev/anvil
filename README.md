@@ -30,7 +30,7 @@ branch to a public remote after a secret-leak scan.
 - **Everything is an API.** A typed [`/api/v1`](docs/api.md) with a server-sent event stream, signed webhooks
   and a read-only browse API for trees, blobs, commits and compares; [anvil-ui](https://github.com/jirathip-dev/anvil-ui)
   is a client of it.
-- **Keeps itself current.** `anvil self-update` installs the newest release after checking its `SHA256SUMS`, and
+- **Keeps itself current.** `anvil self-update` installs the newest build after checking its `SHA256SUMS`, and
   restarts the background service; it can sync the web UI at the same time.
 
 ## Goals
@@ -49,16 +49,25 @@ branch to a public remote after a secret-leak scan.
 ## Install
 
 The recommended install is a [GitHub Release](https://github.com/jirathip-dev/anvil/releases) binary, checked
-against the release's `SHA256SUMS` and then kept current by `anvil self-update`. Releases are named
-`build-<sha7>` (from `main`) and `build-staging-<sha7>` (prereleases from `staging`); each carries
-`anvil-aarch64-apple-darwin`, `anvil-x86_64-unknown-linux-gnu` and `SHA256SUMS`.
+against the release's `SHA256SUMS` and then kept current by `anvil self-update`. There are two kinds:
+
+- **`v0.x.y`: a milestone.** Its notes are that version's section of the [changelog](CHANGELOG.md), so read them for
+  what changed and what may break. The newest one is GitHub's Latest release, which the commands below download;
+  until the first milestone, Latest is the newest `build-<sha7>`.
+- **`build-<sha7>`: every promotion to `main`**, named by its commit. `anvil self-update` follows these, not the
+  milestones, so it also moves a milestone install to the newest build. `build-staging-<sha7>` prereleases come from
+  `staging`.
+
+Each release carries `anvil-aarch64-apple-darwin`, `anvil-x86_64-unknown-linux-gnu` and `SHA256SUMS`. The macOS binary
+of a milestone or a `main` build is signed with a Developer ID certificate and notarized; `build-staging-<sha7>`
+prereleases are not. [Check a signature](docs/commands.md#macos-signature).
 
 ```sh
 gh release download --repo jirathip-dev/anvil --pattern 'anvil-aarch64-apple-darwin' --pattern SHA256SUMS
 shasum -a 256 -c --ignore-missing SHA256SUMS
 install -m 755 anvil-aarch64-apple-darwin ~/.local/bin/anvil
 anvil timer install          # run `anvil serve` as a user job (launchd or systemd) on 127.0.0.1:7781
-anvil self-update            # later: fetch, check and swap in the newest release, then restart the job
+anvil self-update            # later: fetch, check and swap in the newest build, then restart the job
 ```
 
 Or build from source with the Rust toolchain pinned in `rust-toolchain.toml`:
@@ -110,5 +119,13 @@ Inspect the diff, runs and full SHAs. After explicit owner approval and passing 
 `anvil pr merge demo NUMBER --allow-main --approve-head HEAD_SHA --approve-base MAIN_SHA`.
 Drover's local promotion-ready.json expires after ten minutes. Prepare again after expiry or a
 policy or main change. Moving staging forward is fine. The merge preserves both parents and
-must reproduce the tested tree. Generic API merges and token pushes cannot approve a release.
+must reproduce the tested tree. When main was squashed from staging and a normal merge conflicts, Anvil
+joins both histories with a merge commit carrying the tested tree, so later promotions merge cleanly.
+Before joining them it refuses, naming the commits, if main has work the snapshot is not known to include, such as
+a hotfix or a rollback: merge main into staging, then prepare that commit. A normal merge that already gives the
+tested tree skips this check. When that happens after a rollback on main, full or partial, the promotion brings the
+undone work back without a warning, for example after rolling back only the last of several squashed releases that
+touched different files. To keep work undone on main out of the next release, revert it on staging too: merging main
+into staging may not remove it.
+Generic API merges and token pushes cannot approve a release.
 No files need to be installed for existing unguarded repos.

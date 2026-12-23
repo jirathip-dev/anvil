@@ -515,6 +515,25 @@ mod tests {
         }
     }
 
+    fn installed(name: &str) -> Result<(PathBuf, Plan)> {
+        let dir = temp(name)?;
+        let p = plan(&dir);
+        fs::write(&p.exe, "old")?;
+        Ok((dir, p))
+    }
+
+    fn failing_pass(releases: &dyn Releases, plan: &Plan) -> Result<(anyhow::Error, Outcome, u32)> {
+        let (mut out, mut restarts) = (Outcome::default(), 0);
+        let mut restart = || {
+            restarts += 1;
+            Ok(RESTARTED.to_owned())
+        };
+        let err = run_pass(releases, plan, &mut restart, &mut out)
+            .err()
+            .context("expected a failed pass")?;
+        Ok((err, out, restarts))
+    }
+
     #[test]
     fn channels_pick_their_own_tags() -> Result<()> {
         assert!(Channel::Main.matches("build-abc1234"));
@@ -531,6 +550,16 @@ mod tests {
         assert_eq!(latest(&fake, "r", Channel::Main)?, "build-2222222");
         assert_eq!(latest(&fake, "r", Channel::Staging)?, "build-staging-1111111");
         assert!(latest(&fake, "none", Channel::Main).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn milestone_releases_are_never_picked() -> Result<()> {
+        let fake = Fake::default().release("r", "v0.2.0", &[], &[]);
+        assert!(latest(&fake, "r", Channel::Main).is_err());
+        let fake = fake.release("r", "build-2222222", &[], &[]);
+        assert_eq!(latest(&fake, "r", Channel::Main)?, "build-2222222");
+        assert!(latest(&fake, "r", Channel::Staging).is_err());
         Ok(())
     }
 
@@ -582,9 +611,7 @@ mod tests {
 
     #[test]
     fn update_swaps_a_verified_binary_and_keeps_the_old_one() -> Result<()> {
-        let dir = temp("swap")?;
-        let p = plan(&dir);
-        fs::write(&p.exe, "old")?;
+        let (dir, p) = installed("swap")?;
         let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
         let out = pass(&fake, &p)?;
         assert!(out.swapped);
@@ -601,9 +628,7 @@ mod tests {
 
     #[test]
     fn an_unwritable_restart_marker_keeps_the_live_binary() -> Result<()> {
-        let dir = temp("marker")?;
-        let p = plan(&dir);
-        fs::write(&p.exe, "old")?;
+        let (dir, p) = installed("marker")?;
         fs::create_dir_all(dir.join("anvil.restart-pending").join("blocker"))?;
         let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
         let err = pass(&fake, &p).err().context("refused")?;
@@ -615,9 +640,7 @@ mod tests {
 
     #[test]
     fn a_swap_that_fails_records_the_restart_and_removes_the_staged_binary() -> Result<()> {
-        let dir = temp("swapfail")?;
-        let p = plan(&dir);
-        fs::write(&p.exe, "old")?;
+        let (dir, p) = installed("swapfail")?;
         fs::create_dir_all(dir.join("anvil.old").join("blocker"))?;
         let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
         let err = pass(&fake, &p).err().context("refused")?;
@@ -630,9 +653,7 @@ mod tests {
 
     #[test]
     fn a_checksum_mismatch_keeps_the_live_binary() -> Result<()> {
-        let dir = temp("badsum")?;
-        let p = plan(&dir);
-        fs::write(&p.exe, "old")?;
+        let (dir, p) = installed("badsum")?;
         let mut fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
         if let Some(files) = fake.files.get_mut(&("o/anvil".to_owned(), TAG.to_owned())) {
             if let Some((_, bytes)) = files.iter_mut().find(|(n, _)| n == ASSET) {
@@ -648,9 +669,7 @@ mod tests {
 
     #[test]
     fn a_missing_sum_or_wrong_version_is_refused() -> Result<()> {
-        let dir = temp("refuse")?;
-        let p = plan(&dir);
-        fs::write(&p.exe, "old")?;
+        let (dir, p) = installed("refuse")?;
         let unsummed = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[]);
         let err = pass(&unsummed, &p).err().context("no sum")?;
         assert!(err.to_string().contains("has no entry"), "{err}");
@@ -664,9 +683,7 @@ mod tests {
 
     #[test]
     fn current_build_dry_run_and_force() -> Result<()> {
-        let dir = temp("noop")?;
-        let mut p = plan(&dir);
-        fs::write(&p.exe, "old")?;
+        let (dir, mut p) = installed("noop")?;
         let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
         p.current = Some(SHA.to_owned());
         assert_eq!(pass(&fake, &p)?.lines, vec!["anvil is on build-abc1234".to_owned()]);
@@ -697,19 +714,25 @@ mod tests {
         Ok(fs::read(out)?)
     }
 
-    #[test]
-    fn ui_dist_is_swapped_in_whole_and_skipped_when_current() -> Result<()> {
-        let dir = temp("ui")?;
+    fn live_ui(name: &str, tag: &str, files: &[(&str, &str)]) -> Result<(PathBuf, PathBuf, Plan, Fake)> {
+        let dir = temp(name)?;
         let ui = dir.join("dist");
         fs::create_dir_all(&ui)?;
         fs::write(ui.join("index.html"), "old")?;
         let mut p = plan(&dir);
         p.current = Some(SHA.to_owned());
         p.ui_dir = Some(ui.clone());
-        let tgz = tarball(&dir, &[("index.html", "new"), ("app.js", "js")])?;
+        let tgz = tarball(&dir, files)?;
         let fake = Fake::default()
             .release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET])
-            .release("o/anvil-ui", "build-ddddddd", &[(UI_ASSET, tgz)], &[UI_ASSET]);
+            .release("o/anvil-ui", tag, &[(UI_ASSET, tgz)], &[UI_ASSET]);
+        Ok((dir, ui, p, fake))
+    }
+
+    #[test]
+    fn ui_dist_is_swapped_in_whole_and_skipped_when_current() -> Result<()> {
+        let files = [("index.html", "new"), ("app.js", "js")];
+        let (dir, ui, p, fake) = live_ui("ui", "build-ddddddd", &files)?;
         let out = pass(&fake, &p)?;
         assert!(!out.swapped);
         assert!(out
@@ -731,15 +754,7 @@ mod tests {
         let mut p = plan(&dir);
         p.ui_dir = Some(dir.join("dist"));
         let fake = Fake::default().release("o/anvil", TAG, &[(ASSET, script(SHA))], &[ASSET]);
-        let mut out = Outcome::default();
-        let mut restarts = 0;
-        let mut restart = || {
-            restarts += 1;
-            Ok(RESTARTED.to_owned())
-        };
-        let err = run_pass(&fake, &p, &mut restart, &mut out)
-            .err()
-            .context("no UI release")?;
+        let (err, out, restarts) = failing_pass(&fake, &p)?;
         assert!(err.to_string().contains("no Main build release on o/anvil-ui"), "{err}");
         assert_eq!((out.swapped, restarts), (true, 1));
         assert_eq!(fs::read(&p.exe)?, script(SHA));
@@ -787,15 +802,7 @@ mod tests {
         fs::write(&p.exe, "live")?;
         fs::write(dir.join("anvil.restart-pending"), "")?;
         let fake = Fake::default();
-        let mut out = Outcome::default();
-        let mut restarts = 0;
-        let mut restart = || {
-            restarts += 1;
-            Ok(RESTARTED.to_owned())
-        };
-        let err = run_pass(&fake, &p, &mut restart, &mut out)
-            .err()
-            .context("no anvil release")?;
+        let (err, out, restarts) = failing_pass(&fake, &p)?;
         assert!(err.to_string().contains("o/anvil"), "{err}");
         assert_eq!(restarts, 1);
         assert!(out.lines.contains(&RESTARTED.to_owned()), "{:?}", out.lines);
@@ -866,20 +873,8 @@ mod tests {
 
     #[test]
     fn ui_without_index_html_keeps_the_live_dist() -> Result<()> {
-        let dir = temp("uibad")?;
-        let ui = dir.join("dist");
-        fs::create_dir_all(&ui)?;
-        fs::write(ui.join("index.html"), "old")?;
-        let mut p = plan(&dir);
-        p.current = Some(SHA.to_owned());
-        p.ui_dir = Some(ui.clone());
-        let tgz = tarball(&dir, &[("other.html", "x")])?;
-        let fake = Fake::default().release("o/anvil", TAG, &[], &[]).release(
-            "o/anvil-ui",
-            "build-ddddddd",
-            &[(UI_ASSET, tgz)],
-            &[UI_ASSET],
-        );
+        let files = [("other.html", "x")];
+        let (dir, ui, p, fake) = live_ui("uibad", "build-ddddddd", &files)?;
         let err = pass(&fake, &p).err().context("refused")?;
         assert!(err.to_string().contains("no index.html"), "{err}");
         assert_eq!(fs::read_to_string(ui.join("index.html"))?, "old");
@@ -912,20 +907,8 @@ mod tests {
 
     #[test]
     fn a_ui_tarball_with_a_leading_dist_dir_is_unpacked_without_it() -> Result<()> {
-        let dir = temp("uidist")?;
-        let ui = dir.join("dist");
-        fs::create_dir_all(&ui)?;
-        fs::write(ui.join("index.html"), "old")?;
-        let mut p = plan(&dir);
-        p.current = Some(SHA.to_owned());
-        p.ui_dir = Some(ui.clone());
-        let tgz = tarball(&dir, &[("dist/index.html", "new"), ("dist/@/app.js", "js")])?;
-        let fake = Fake::default().release("o/anvil", TAG, &[], &[]).release(
-            "o/anvil-ui",
-            "build-66a4faf",
-            &[(UI_ASSET, tgz)],
-            &[UI_ASSET],
-        );
+        let files = [("dist/index.html", "new"), ("dist/@/app.js", "js")];
+        let (dir, ui, p, fake) = live_ui("uidist", "build-66a4faf", &files)?;
         let out = pass(&fake, &p)?;
         assert!(out
             .lines
