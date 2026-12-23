@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Land an approved snapshot when earlier promotions were squashed onto `main`, joining both histories with the tested
+  tree. Work that exists only on `main` is refused by name, and guard refusals now say what to do (#100).
+
 ### Added
 
 - Milestone releases: a `v0.x.y` tag on `main` publishes a release with that version's changelog section as its notes,

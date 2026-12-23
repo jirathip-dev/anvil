@@ -117,5 +117,13 @@ Inspect the diff, runs and full SHAs. After explicit owner approval and passing 
 `anvil pr merge demo NUMBER --allow-main --approve-head HEAD_SHA --approve-base MAIN_SHA`.
 Drover's local promotion-ready.json expires after ten minutes. Prepare again after expiry or a
 policy or main change. Moving staging forward is fine. The merge preserves both parents and
-must reproduce the tested tree. Generic API merges and token pushes cannot approve a release.
+must reproduce the tested tree. When main was squashed from staging and a normal merge conflicts, Anvil
+joins both histories with a merge commit carrying the tested tree, so later promotions merge cleanly.
+Before joining them it refuses, naming the commits, if main has work the snapshot is not known to include, such as
+a hotfix or a rollback: merge main into staging, then prepare that commit. A normal merge that already gives the
+tested tree skips this check. When that happens after a rollback on main, full or partial, the promotion brings the
+undone work back without a warning, for example after rolling back only the last of several squashed releases that
+touched different files. To keep work undone on main out of the next release, revert it on staging too: merging main
+into staging may not remove it.
+Generic API merges and token pushes cannot approve a release.
 No files need to be installed for existing unguarded repos.

@@ -63,6 +63,8 @@ anvil pr merge <repo> <number> [--allow-main]
     `Co-Authored-By:` trailers (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini) removed;
   - a `staging`, `main` or `master` head (a promotion) gets a `--no-ff` merge commit, so the base keeps its full
     history;
+  - an approved snapshot (`--approve-head` and `--approve-base`, see the README) gets a merge commit with exactly the
+    tested tree, even when earlier promotions were squashed onto `main` and a normal merge would conflict;
   - commits are written as `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the host's global git `user.name` /
     `user.email`, else `anvil <anvil@local>` (with a warning logged at `anvil serve` startup when the fallback is used).
 
@@ -71,7 +73,9 @@ anvil pr merge <repo> <number> [--allow-main]
   - a base of `main` or `master` without `--allow-main`;
   - when a required check is not `pass` on the PR's live head commit;
   - when `reject_co_authored_by` is enabled on the repo and any unmerged commit carries an AI `Co-Authored-By:` trailer;
-  - when the head branch moved after the checks were read (retry the merge).
+  - when the head branch moved after the checks were read (retry the merge);
+  - a snapshot when `main` has work it is not known to include, naming those commits (merge `main` into `staging`, then
+    prepare the new commit; revert work on `staging` too if it was undone on `main` and must stay out).
 
 ## Branch protection
 
