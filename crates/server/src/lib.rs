@@ -6,6 +6,7 @@
 mod api;
 mod browse;
 mod git_http;
+mod guard;
 pub mod mcp;
 mod ui;
 
@@ -13,6 +14,7 @@ use anvil_core::AnvilService;
 use anyhow::Result;
 use api::AppState;
 use axum::Router;
+pub use guard::AllowedHost;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,19 +35,33 @@ pub(crate) fn build_router(service: Arc<AnvilService>) -> (Router, broadcast::Se
     (router, events_tx)
 }
 
-/// Serve the API, git and MCP routes; with `ui_dir`, also serve the SPA from it (see [`ui`]).
-pub async fn serve(service: Arc<AnvilService>, bind: &str, ui_dir: Option<PathBuf>) -> Result<()> {
+fn guarded_app(service: Arc<AnvilService>, policy: guard::Policy, ui_dir: Option<&PathBuf>) -> Router {
     let (router, _) = build_router(service);
-    let router = match &ui_dir {
-        Some(dir) => {
-            anyhow::ensure!(dir.is_dir(), "--ui-dir {} is not a directory", dir.display());
-            ui::attach(router, dir.clone())
-        }
+    let router = match ui_dir {
+        Some(dir) => ui::attach(router, dir.clone()),
         None => router,
     };
+    guard::attach(router, policy)
+}
+
+/// Serve the API, git and MCP routes, and the SPA in `ui_dir`, to the bound address, loopback and `allowed_hosts`.
+pub async fn serve(
+    service: Arc<AnvilService>,
+    bind: &str,
+    allowed_hosts: &[AllowedHost],
+    ui_dir: Option<PathBuf>,
+) -> Result<()> {
+    if let Some(dir) = &ui_dir {
+        anyhow::ensure!(dir.is_dir(), "--ui-dir {} is not a directory", dir.display());
+    }
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
+    let router = guarded_app(service, guard::Policy::new(addr, allowed_hosts), ui_dir.as_ref());
     eprintln!("anvil listening on http://{addr}");
+    if addr.ip().is_unspecified() && allowed_hosts.is_empty() {
+        eprintln!("anvil answers only to loopback names; pass --allowed-host for each name or IP other devices use");
+    }
     if let Some(dir) = &ui_dir {
         eprintln!("anvil serving ui from {}", dir.display());
     }
@@ -1016,8 +1032,8 @@ mod tests {
         let work = base.join("work");
         let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
         svc.create_repo("demo", "staging", "test")?;
-        let (app, _) = build_router(Arc::clone(&svc));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let app = guarded_app(Arc::clone(&svc), guard::Policy::new(listener.local_addr()?, &[]), None);
         let remote = format!("http://{}/git/demo.git", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         init_work(&work, "staging", &remote)?;
@@ -1211,6 +1227,130 @@ mod tests {
         }
         let hooks = get_json(&app, "/api/v1/webhooks").await?;
         assert_eq!(hooks, json!([]));
+        Ok(())
+    }
+
+    async fn status(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)], body: &str) -> Result<StatusCode> {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        Ok(app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_owned()))?)
+            .await?
+            .status())
+    }
+
+    fn guarded(svc: &Arc<AnvilService>, ui_dir: Option<&PathBuf>) -> Result<Router> {
+        let extra = ["forge.example".parse()?, "dev.example:5173".parse()?];
+        let policy = guard::Policy::new("127.0.0.1:7781".parse()?, &extra);
+        Ok(guarded_app(Arc::clone(svc), policy, ui_dir))
+    }
+
+    #[tokio::test]
+    async fn foreign_host_is_refused_everywhere_but_mcp() -> Result<()> {
+        let (base, svc) = seeded_service("guard-host")?;
+        std::fs::write(base.join("index.html"), "ui")?;
+        let app = guarded(&svc, Some(&base.to_path_buf()))?;
+        let refs = "/git/demo.git/info/refs?service=git-upload-pack";
+        for (host, want) in [
+            ("127.0.0.1:7781", StatusCode::OK),
+            ("LOCALHOST:7781", StatusCode::OK),
+            ("[::1]:7781", StatusCode::OK),
+            ("forge.example", StatusCode::OK),
+            ("forge.example:7781", StatusCode::OK),
+            ("dev.example:5173", StatusCode::OK),
+            ("dev.example", StatusCode::FORBIDDEN),
+            ("forge.example:9999", StatusCode::FORBIDDEN),
+            ("attacker.example:7781", StatusCode::FORBIDDEN),
+            ("127.0.0.1:7781@attacker.example", StatusCode::FORBIDDEN),
+            ("localhost.attacker.example:7781", StatusCode::FORBIDDEN),
+            ("127.0.0.1", StatusCode::FORBIDDEN),
+            ("", StatusCode::FORBIDDEN),
+        ] {
+            for uri in ["/api/v1/repos", refs, "/"] {
+                assert_eq!(
+                    status(&app, "GET", uri, &[("host", host)], "").await?,
+                    want,
+                    "{host} {uri}"
+                );
+            }
+        }
+        let twice = [("host", "localhost:7781"), ("host", "attacker.example")];
+        assert_eq!(status(&app, "GET", refs, &twice, "").await?, StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, "GET", refs, &[], "").await?, StatusCode::FORBIDDEN);
+        let absolute = "http://attacker.example/api/v1/repos";
+        let own = [("host", "localhost:7781")];
+        assert_eq!(status(&app, "GET", absolute, &own, "").await?, StatusCode::FORBIDDEN);
+        let mcp = [("host", "attacker.example"), ("content-type", "application/json")];
+        let call = r#"{"method":"tools/list"}"#;
+        assert_eq!(
+            status(&app, "POST", "/mcp", &mcp, call).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cross_site_writes_are_refused_and_change_nothing() -> Result<()> {
+        let (_base, svc, n) = seed_mergeable_pr("guard-origin", std::time::Duration::from_secs(2))?;
+        let app = guarded(&svc, None)?;
+        let merge = format!("/api/v1/repos/demo/prs/{n}/merge");
+        let issues = "/api/v1/repos/demo/issues";
+        let (host, json) = (("host", "127.0.0.1:7781"), ("content-type", "application/json"));
+        for foreign in [
+            ("origin", "https://evil.example"),
+            ("origin", "null"),
+            ("origin", "http://localhost:3000"),
+            ("origin", "https://forge.example:9999"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+        ] {
+            for (uri, body) in [(merge.as_str(), "{}"), (issues, r#"{"title":"t"}"#)] {
+                let got = status(&app, "POST", uri, &[host, json, foreign], body).await?;
+                assert_eq!(got, StatusCode::FORBIDDEN, "{foreign:?} {uri}");
+            }
+        }
+        assert_eq!(svc.get_pr("demo", n)?.state, "open");
+        assert_eq!(svc.list_issues("demo", false)?.len(), 0);
+        for own in [
+            ("origin", "http://127.0.0.1:7781"),
+            ("origin", "https://forge.example"),
+            ("origin", "http://dev.example:5173"),
+            ("sec-fetch-site", "same-origin"),
+            ("accept", "*/*"),
+        ] {
+            let got = status(&app, "POST", issues, &[host, json, own], r#"{"title":"t"}"#).await?;
+            assert_eq!(got, StatusCode::OK, "{own:?}");
+        }
+        assert_eq!(status(&app, "POST", &merge, &[host, json], "{}").await?, StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_post_route_needs_a_json_content_type() -> Result<()> {
+        let (_base, svc) = seeded_service("guard-json")?;
+        let app = guarded(&svc, None)?;
+        for path in [
+            "repos",
+            "webhooks",
+            "repos/demo/issues",
+            "repos/demo/issues/1/comments",
+            "repos/demo/prs",
+            "repos/demo/prs/1/comments",
+            "repos/demo/prs/1/merge",
+            "repos/demo/prs/1/merge-reviewed",
+            "repos/demo/checks/abc",
+            "repos/demo/mirror",
+        ] {
+            let uri = format!("/api/v1/{path}");
+            for kind in [("accept", "*/*"), ("content-type", "text/plain")] {
+                let got = status(&app, "POST", &uri, &[("host", "localhost:7781"), kind], "").await?;
+                assert_eq!(got, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path} {kind:?}");
+            }
+        }
         Ok(())
     }
 

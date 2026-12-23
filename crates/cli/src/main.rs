@@ -55,8 +55,8 @@ enum Cmd {
     #[command(subcommand)]
     Key(KeyCmd),
     Serve {
-        #[arg(long, default_value = "127.0.0.1:7781")]
-        bind: String,
+        #[command(flatten)]
+        listen: ListenArgs,
         #[arg(
             long,
             help = "Serve the web UI (SPA build output) from this directory [env: ANVIL_UI_DIR]"
@@ -71,6 +71,17 @@ enum Cmd {
     #[command(about = "Manage the `dev.anvil.serve` launchd/systemd job")]
     #[command(subcommand)]
     Timer(TimerCmd),
+}
+
+#[derive(clap::Args, Clone)]
+struct ListenArgs {
+    #[arg(long, default_value = timer::DEFAULT_BIND)]
+    bind: String,
+    #[arg(
+        help = "Also answer to this `Host` and accept writes from its pages, such as a tailnet name (repeatable; without a port: the bound port, 80 and 443)"
+    )]
+    #[arg(long = "allowed-host", value_name = "HOST[:PORT]")]
+    allowed_hosts: Vec<anvil_server::AllowedHost>,
 }
 
 #[derive(clap::Args)]
@@ -112,16 +123,16 @@ struct SelfUpdateArgs {
 enum TimerCmd {
     #[command(about = "Write and load `dev.anvil.serve` running this binary's `serve` (idempotent)")]
     Install {
-        #[arg(long, default_value = timer::DEFAULT_BIND)]
-        bind: String,
+        #[command(flatten)]
+        listen: ListenArgs,
         #[arg(help = "Replace a job file that has other contents")]
         #[arg(long)]
         force: bool,
     },
     #[command(about = "Show whether `dev.anvil.serve` is written, current and loaded")]
     Status {
-        #[arg(long, default_value = timer::DEFAULT_BIND)]
-        bind: String,
+        #[command(flatten)]
+        listen: ListenArgs,
     },
 }
 
@@ -354,7 +365,7 @@ async fn main() -> Result<()> {
         Cmd::Repos(sub) => run_repos(&svc, sub, cli.json),
         Cmd::Issues(sub) => run_issues(&svc, sub, cli.json),
         Cmd::Prs(sub) => run_prs(&svc, sub, cli.json),
-        Cmd::Serve { bind, ui_dir } => run_serve(svc, &bind, ui_dir).await,
+        Cmd::Serve { listen, ui_dir } => run_serve(svc, &listen, ui_dir).await,
         other => run_ops(&svc, other),
     }
 }
@@ -519,7 +530,7 @@ fn run_ops(svc: &AnvilService, cmd: Cmd) -> Result<()> {
     }
 }
 
-async fn run_serve(svc: Arc<AnvilService>, bind: &str, ui_dir: Option<PathBuf>) -> Result<()> {
+async fn run_serve(svc: Arc<AnvilService>, listen: &ListenArgs, ui_dir: Option<PathBuf>) -> Result<()> {
     for report in svc.reconcile_protection()? {
         if let Some(err) = report.error {
             eprintln!("anvil: protection hook not installed on {}: {err}", report.repo);
@@ -530,7 +541,7 @@ async fn run_serve(svc: Arc<AnvilService>, bind: &str, ui_dir: Option<PathBuf>) 
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     });
-    anvil_server::serve(svc, bind, ui_dir).await
+    anvil_server::serve(svc, &listen.bind, &listen.allowed_hosts, ui_dir).await
 }
 
 fn self_update(args: SelfUpdateArgs) -> Result<()> {
@@ -576,8 +587,9 @@ fn self_update(args: SelfUpdateArgs) -> Result<()> {
 }
 
 fn timer_cmd(sub: &TimerCmd, forge_dir: Option<PathBuf>, db: Option<PathBuf>, json: bool) -> Result<()> {
-    let (TimerCmd::Install { bind, .. } | TimerCmd::Status { bind }) = sub;
-    let args = timer::ServeArgs::absolute(bind.clone(), forge_dir, db)?;
+    let (TimerCmd::Install { listen, .. } | TimerCmd::Status { listen }) = sub;
+    let ListenArgs { bind, allowed_hosts } = listen.clone();
+    let args = timer::ServeArgs::absolute(bind, allowed_hosts, forge_dir, db)?;
     let service = timer::host_service(&args)?;
     match sub {
         TimerCmd::Install { force, .. } => println!("{}", timer::install(&service, *force)?),
@@ -818,14 +830,23 @@ mod tests {
         assert_eq!(a.ui_dir, Some(PathBuf::from("/srv/ui")));
         assert!(!a.force && !a.dry_run && !a.no_restart);
         let cli = Cli::try_parse_from(["anvil", "--db", "/x.db", "timer", "install", "--force"])?;
-        let Cmd::Timer(TimerCmd::Install { bind, force }) = cli.cmd else {
+        let Cmd::Timer(TimerCmd::Install { listen, force }) = cli.cmd else {
             anyhow::bail!("expected timer install");
         };
         assert_eq!(
-            (bind.as_str(), force, cli.db),
+            (listen.bind.as_str(), force, cli.db),
             (timer::DEFAULT_BIND, true, Some(PathBuf::from("/x.db")))
         );
         assert!(Cli::try_parse_from(["anvil", "timer", "status"]).is_ok());
+        for (host, ok) in [
+            ("forge.lan", true),
+            ("[::1]:80", true),
+            ("https://forge.lan", false),
+            ("*", false),
+        ] {
+            let parsed = Cli::try_parse_from(["anvil", "serve", "--allowed-host", host]);
+            assert_eq!(parsed.is_ok(), ok, "{host}");
+        }
         assert!(Cli::try_parse_from(["anvil", "self-update", "--channel", "dev"]).is_err());
         Ok(())
     }

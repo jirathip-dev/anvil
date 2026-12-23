@@ -443,7 +443,7 @@ async fn pr_diff(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)
     Ok(Json(json!({ "diff": diff })))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct PrMergeBody {
     #[serde(default)]
     allow_main: bool,
@@ -453,9 +453,8 @@ struct PrMergeBody {
 async fn pr_merge(
     State(st): State<AppState>,
     Path((repo, n)): Path<(String, u64)>,
-    body: Option<Json<PrMergeBody>>,
+    Json(b): Json<PrMergeBody>,
 ) -> ApiJson<PullRequest> {
-    let b = body.map_or_default(|j| j.0);
     let actor = actor_or_http(b.actor);
     blocking_notify(&st, move |svc| svc.merge_pr(&repo, n, b.allow_main, &actor)).await
 }

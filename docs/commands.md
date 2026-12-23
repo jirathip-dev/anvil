@@ -165,7 +165,7 @@ A webhook with no `--event` (or with `*`) gets every event; with no `--repo`, ev
 ## Serving
 
 ```sh
-anvil serve [--bind 127.0.0.1:7781] [--ui-dir DIR]
+anvil serve [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--ui-dir DIR]
 anvil mcp                     # MCP over stdio
 ```
 
@@ -173,11 +173,20 @@ anvil mcp                     # MCP over stdio
 `ANVIL_UI_DIR`) it also serves a single-page app from that directory, falling back to its `index.html`; API, git
 and MCP routes win.
 
+`serve` answers only to its bound address and to `127.0.0.1`, `localhost` and `[::1]` with the bound port
+([why](../SECURITY.md#network-localhost-or-a-private-network-only)). To open it under another name or IP, such as a
+tailnet name, a `tailscale serve` proxy or a UI dev server, pass `--allowed-host` once for each. `HOST:PORT` allows that
+port only; `HOST` allows the bound port, 80 and 443:
+
+```sh
+anvil serve --allowed-host forge.example.ts.net:3443 --allowed-host localhost:5173
+```
+
 ## The background service
 
 ```sh
-anvil timer install [--bind 127.0.0.1:7781] [--force]
-anvil timer status [--bind 127.0.0.1:7781] [--json]
+anvil timer install [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--force]
+anvil timer status [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--json]
 ```
 
 `install` writes and loads the user job `dev.anvil.serve` (launchd on macOS, systemd on Linux) running this

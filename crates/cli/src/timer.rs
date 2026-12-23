@@ -1,3 +1,4 @@
+use anvil_server::AllowedHost;
 use anyhow::{bail, Context, Result};
 use farrier_service::{Env, Files, Job, Launchd, Log, ProcessType, Restart, Schedule, Service, Status};
 use std::ffi::OsString;
@@ -9,18 +10,25 @@ pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:7781";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ServeArgs {
     pub bind: String,
+    pub allowed_hosts: Vec<AllowedHost>,
     pub forge_dir: Option<PathBuf>,
     pub db: Option<PathBuf>,
 }
 
 impl ServeArgs {
-    pub(crate) fn absolute(bind: String, forge_dir: Option<PathBuf>, db: Option<PathBuf>) -> Result<Self> {
+    pub(crate) fn absolute(
+        bind: String,
+        allowed_hosts: Vec<AllowedHost>,
+        forge_dir: Option<PathBuf>,
+        db: Option<PathBuf>,
+    ) -> Result<Self> {
         let abs = |p: Option<PathBuf>| {
             p.map(|p| std::path::absolute(&p).with_context(|| format!("resolving {}", p.display())))
                 .transpose()
         };
         Ok(Self {
             bind,
+            allowed_hosts,
             forge_dir: abs(forge_dir)?,
             db: abs(db)?,
         })
@@ -38,6 +46,9 @@ impl ServeArgs {
             cmd.push_str(" --force");
         }
         cmd.push_str(&format!(" --bind {}", shell_word(&self.bind)));
+        for host in &self.allowed_hosts {
+            cmd.push_str(&format!(" --allowed-host {}", shell_word(&host.to_string())));
+        }
         cmd
     }
 }
@@ -60,6 +71,9 @@ pub(crate) fn serve_job(exe: &Path, args: &ServeArgs, home: &Path) -> Result<Job
         }
     }
     let mut words: Vec<OsString> = vec![exe.into(), "serve".into(), "--bind".into(), args.bind.clone().into()];
+    for host in &args.allowed_hosts {
+        words.extend(["--allowed-host".into(), host.to_string().into()]);
+    }
     if let Some(dir) = &args.forge_dir {
         words.extend(["--forge-dir".into(), dir.into()]);
     }
@@ -223,6 +237,7 @@ mod tests {
         let home = PathBuf::from("/home/u");
         let mut a = args();
         a.forge_dir = Some(PathBuf::from("/srv/forge"));
+        a.allowed_hosts = vec!["forge.example.ts.net:3443".parse()?];
         let job = serve_job(Path::new("/opt/anvil/bin/anvil"), &a, &home)?;
         let files = Service::new(job, &env(&home, &Calls::default())).files();
         let (path, text) = files.first().context("one plist")?;
@@ -233,6 +248,8 @@ mod tests {
             "<string>serve</string>",
             "<string>--bind</string>",
             "<string>127.0.0.1:7781</string>",
+            "<string>--allowed-host</string>",
+            "<string>forge.example.ts.net:3443</string>",
             "<string>--forge-dir</string>",
             "<string>/srv/forge</string>",
             "<key>KeepAlive</key>",
@@ -260,6 +277,7 @@ mod tests {
         let cwd = std::env::current_dir()?;
         let abs = ServeArgs::absolute(
             DEFAULT_BIND.to_owned(),
+            Vec::new(),
             Some(PathBuf::from("forge")),
             Some(PathBuf::from("/x.db")),
         )?;
@@ -278,6 +296,7 @@ mod tests {
     fn the_fix_command_quotes_paths_for_the_shell() {
         let a = ServeArgs {
             bind: DEFAULT_BIND.to_owned(),
+            allowed_hosts: Vec::new(),
             forge_dir: Some(PathBuf::from("/Users/me/My Forge")),
             db: Some(PathBuf::from("/tmp/it's.db")),
         };
@@ -310,6 +329,7 @@ mod tests {
         let home = temp("missingflags")?;
         let a = ServeArgs {
             bind: "0.0.0.0:9000".to_owned(),
+            allowed_hosts: vec!["forge.lan".parse()?, "[fd00::1]:9000".parse()?],
             forge_dir: Some(PathBuf::from("/srv/my forge")),
             db: Some(PathBuf::from("/srv/anvil.db")),
         };
@@ -319,8 +339,9 @@ mod tests {
         );
         let st = svc.status()?;
         assert_eq!(st.files, Files::Missing);
-        let fix =
-            "fix: anvil --forge-dir '/srv/my forge' --db /srv/anvil.db timer install --bind 0.0.0.0:9000".to_owned();
+        let fix = "fix: anvil --forge-dir '/srv/my forge' --db /srv/anvil.db timer install --bind 0.0.0.0:9000 \
+                   --allowed-host forge.lan --allowed-host '[fd00::1]:9000'"
+            .to_owned();
         assert!(
             status_lines(&svc, &st, &a).contains(&fix),
             "{:?}",

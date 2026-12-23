@@ -17,6 +17,17 @@ anvil is a forge for one owner and their agents on machines they control. Know w
   record checks and merge pull requests.
 - Expose it only on loopback or on a private network you trust, such as a tailnet or a VPN, restricted to your own
   devices. Never bind it to a public interface or put it behind a public reverse proxy.
+- A web page open in the owner's browser can reach loopback too, so every route except `/mcp` checks who is asking and
+  answers `403` otherwise:
+  - `Host` must be the bound address, `127.0.0.1`, `localhost` or `[::1]` with the bound port, or a host given with
+    `anvil serve --allowed-host`. This stops DNS rebinding, where a foreign name is pointed at `127.0.0.1`.
+  - A write (any method but `GET`, `HEAD`, `OPTIONS` and `TRACE`) with an `Origin` must come from one of those same hosts.
+    Without an `Origin`, a `Sec-Fetch-Site` other than `same-origin` or `none` is refused. The CLI, `curl` and `git` send
+    neither header, so they keep working.
+  - Every `POST` under `/api/v1` needs `Content-Type: application/json`, which a browser does not send to another site
+    without asking first.
+- `--allowed-host` trusts every page served from that host and port. Name only hosts you control. These checks are not
+  authentication: any program that can reach the port can send the headers it likes.
 - MCP over HTTP (`/mcp`) needs a Bearer agent key (`anvil key create`). Only the key's sha256 is stored, a key is
   shown once, and `anvil key revoke` ends it at once. Every MCP call is logged under the key's name.
 

@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Refuse requests with a foreign `Host` and writes from a foreign `Origin` with `403` on every route except `/mcp`. Any
+  web page the owner opened could merge a pull request, or read and write the whole forge through DNS rebinding.
+  `POST .../merge` now needs `Content-Type: application/json` (`{}` is enough). **If you open anvil under a name other
+  than loopback or its bound address** (a tailnet name, a `tailscale serve` proxy, a UI dev server), start it with
+  `--allowed-host HOST[:PORT]`; `anvil timer install` takes the same flag (#82).
 - Refuse a webhook `url` that is not `http://` or `https://` with a host, or that contains whitespace or control
   characters (`400` over REST). Any string was stored and handed to `curl`, so `file://` or `gopher://` URLs and `curl`
   options such as `-o` could run on every event. `curl` now also gets `--proto =http,https` and `--` before the URL.

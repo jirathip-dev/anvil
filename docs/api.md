@@ -15,6 +15,10 @@ The REST API and git routes have **no authentication**: bind anvil to `127.0.0.1
 trust, never to a public interface ([SECURITY.md](../SECURITY.md)). Writes accept an optional `"actor"` field that
 is recorded on the event log (default `http`). Errors come back as `{"error": "..."}` with a 4xx or 5xx status.
 
+Every route except `/mcp` answers `403` to a `Host` that is not the bound address, a loopback name with the bound port or
+an [`--allowed-host`](commands.md#serving), and to a write whose `Origin` is not one of those. Every `POST` under `/api/v1`
+needs `Content-Type: application/json` (`415` otherwise), including `/merge`, where `{}` is enough.
+
 `{repo}` must be the repo's exact name: another spelling (`DEMO` for `demo`) is `404 Not Found` on every route, git
 included, even on a case-insensitive filesystem.
 
