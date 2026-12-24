@@ -421,13 +421,13 @@ const TOOLS: &[(&str, Access, &str, &str)] = &[
     (
         "anvil_checks_list",
         Access::Read,
-        "List commit check runs for a SHA.",
+        "List check runs for a commit, given its full or abbreviated SHA.",
         "repo*:s sha*:s",
     ),
     (
         "anvil_check_set",
         Access::Write,
-        "Record a commit check status (pending/pass/fail).",
+        "Record a check (state pending, pass or fail only) on an existing commit; an abbreviated SHA is resolved to the full one.",
         "repo*:s sha*:s name*:s state*:s summary:s",
     ),
     (

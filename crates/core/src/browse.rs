@@ -349,6 +349,21 @@ impl Repo {
         self.resolve_verified_commit(r, &format!("{r}^{{commit}}"))
     }
 
+    pub(crate) fn resolve_commit_id(&self, sha: &str) -> BrowseResult<String> {
+        validate_sha(sha)?;
+        let id = sha.to_ascii_lowercase();
+        self.try_bytes(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{id}^{{commit}}"),
+        ])?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|full| full.starts_with(&id))
+        .ok_or_else(|| BrowseError::NotFound(format!("`{sha}` does not name exactly one commit in `{}`", self.name)))
+    }
+
     pub(crate) fn resolve_full_ref_commit(&self, full_ref: &str) -> BrowseResult<String> {
         let Some(oid) = self.exact_ref_oid(full_ref)? else {
             return Err(BrowseError::NotFound(format!(

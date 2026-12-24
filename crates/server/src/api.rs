@@ -1,3 +1,4 @@
+use anvil_core::browse::BrowseError;
 use anvil_core::model::{
     BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
 };
@@ -86,19 +87,20 @@ pub(crate) fn router() -> Router<AppState> {
     )
 }
 
-fn missing_repo(err: &anyhow::Error) -> Option<ApiError> {
-    err.is::<anvil_core::git::RepoNotFound>()
-        .then(|| ApiError::not_found(err))
+fn missing(err: &anyhow::Error) -> Option<ApiError> {
+    let not_found = err.is::<anvil_core::git::RepoNotFound>()
+        || matches!(err.downcast_ref::<BrowseError>(), Some(BrowseError::NotFound(_)));
+    not_found.then(|| ApiError::not_found(err))
 }
 
 fn ok_json<T>(res: anyhow::Result<T>) -> ApiJson<T> {
     res.map(Json)
-        .map_err(|err| missing_repo(&err).unwrap_or_else(|| ApiError::bad_request(err)))
+        .map_err(|err| missing(&err).unwrap_or_else(|| ApiError::bad_request(err)))
 }
 
 fn ok_internal<T>(res: anyhow::Result<T>) -> ApiJson<T> {
     res.map(Json)
-        .map_err(|err| missing_repo(&err).unwrap_or_else(|| ApiError::internal(err)))
+        .map_err(|err| missing(&err).unwrap_or_else(|| ApiError::internal(err)))
 }
 
 fn notify_json<T>(st: &AppState, res: anyhow::Result<T>) -> ApiJson<T> {
@@ -119,8 +121,8 @@ where
 }
 
 fn pr_error(err: &anyhow::Error) -> ApiError {
-    if let Some(missing) = missing_repo(err) {
-        return missing;
+    if let Some(not_found) = missing(err) {
+        return not_found;
     }
     let conflict = err.is::<DraftMergeError>()
         || err.is::<DuplicatePrError>()
@@ -491,7 +493,7 @@ async fn pr_merge_reviewed(
 }
 
 async fn checks_list(State(st): State<AppState>, Path((repo, sha)): Path<(String, String)>) -> ApiJson<Vec<CheckRun>> {
-    ok_json(st.service.list_checks(&repo, &sha))
+    blocking(&st, move |svc| ok_json(svc.list_checks(&repo, &sha))).await
 }
 
 #[derive(Deserialize)]
@@ -508,11 +510,11 @@ async fn check_set(
     Path((repo, sha)): Path<(String, String)>,
     Json(b): Json<CheckSetBody>,
 ) -> ApiJson<CheckRun> {
-    let actor = b.actor.as_deref().unwrap_or("http");
-    notify_json(
-        &st,
-        st.service.set_check(&repo, &sha, &b.name, &b.state, &b.summary, actor),
-    )
+    let actor = actor_or_http(b.actor);
+    blocking_notify(&st, move |svc| {
+        svc.set_check(&repo, &sha, &b.name, &b.state, &b.summary, &actor)
+    })
+    .await
 }
 
 #[derive(Deserialize)]

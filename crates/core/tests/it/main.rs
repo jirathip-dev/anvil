@@ -1,3 +1,4 @@
+mod checks;
 mod fixture;
 mod merge;
 mod pr_state;

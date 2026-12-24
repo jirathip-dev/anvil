@@ -138,6 +138,15 @@ fn parse_issue_state(state: &str) -> Result<&'static str> {
         .ok_or_else(|| anyhow!("issue `state` must be `open` or `closed`, not `{state}`"))
 }
 
+const CHECK_STATES: [&str; 3] = ["pending", "pass", "fail"];
+
+fn parse_check_state(state: &str) -> Result<&'static str> {
+    CHECK_STATES
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(state))
+        .ok_or_else(|| anyhow!("check `state` must be `pending`, `pass` or `fail`, not `{state}`"))
+}
+
 fn ensure_issue_title(title: &str) -> Result<()> {
     anyhow::ensure!(!title.trim().is_empty(), "issue `title` must not be blank");
     Ok(())
@@ -702,7 +711,7 @@ impl AnvilService {
         if required.is_empty() {
             return Ok(());
         }
-        let runs = self.list_checks(&pr.repo, &pr.head_sha)?;
+        let runs = self.with_repo_store(&pr.repo, |s| s.list_checks(&pr.repo, &pr.head_sha))?;
         let failing: Vec<String> = required
             .iter()
             .filter_map(|name| match runs.iter().find(|r| &r.name == name) {
@@ -866,10 +875,19 @@ impl AnvilService {
             .collect())
     }
 
+    /// Check runs of the commit `sha` names; a full id whose commit git has pruned still finds its stored runs.
     pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
-        self.with_repo_store(repo, |s| s.list_checks(repo, sha))
+        let commit = match browse::Repo::open(&self.forge_dir, repo)?.resolve_commit_id(sha) {
+            Err(missing @ BrowseError::NotFound(_)) if matches!(sha.len(), 40 | 64) => {
+                let runs = self.with_store(|s| s.list_checks(repo, &sha.to_ascii_lowercase()))?;
+                return if runs.is_empty() { Err(missing.into()) } else { Ok(runs) };
+            }
+            resolved => resolved?,
+        };
+        self.with_store(|s| s.list_checks(repo, &commit))
     }
 
+    /// Record a check run on the commit `sha` names, stored under its full id; refuses an unknown repo, commit or `state` and then stores nothing.
     pub fn set_check(
         &self,
         repo: &str,
@@ -879,12 +897,15 @@ impl AnvilService {
         summary: &str,
         actor: &str,
     ) -> Result<CheckRun> {
-        let run = self.with_repo_store(repo, |s| s.set_check(repo, sha, name, state, summary))?;
+        let git_repo = browse::Repo::open(&self.forge_dir, repo)?;
+        let state = parse_check_state(state)?;
+        let commit = git_repo.resolve_commit_id(sha)?;
+        let run = self.with_store(|s| s.set_check(repo, &commit, name, state, summary))?;
         self.emit(
             repo,
             "check.updated",
             actor,
-            &json!({ "sha": sha, "name": name, "state": run.state }),
+            &json!({ "sha": run.sha, "name": name, "state": run.state }),
         );
         Ok(run)
     }
@@ -904,7 +925,7 @@ impl AnvilService {
             (st, AnvilStore::now_ts())
         };
         let runs = self
-            .list_checks(repo, &commit)
+            .with_repo_store(repo, |s| s.list_checks(repo, &commit))
             .map_err(|e| BrowseError::Git(e.to_string()))?;
         Ok(StatsReport {
             git_ref,

@@ -103,8 +103,16 @@ Only a Git content conflict carries the additional field `"code": "merge_conflic
 a fresh grant before retrying. Deploy the server first. A client must stop if this route is unavailable, because
 older servers can silently ignore extra fields on `/merge`.
 
-A check's `state` is stored lowercased and is by convention `pending`, `pass` or `fail`; only `pass` satisfies a
-required check. Posting the same `name` for the same commit again replaces it. A merge refuses a draft PR with
+A check's `{sha}` is a commit in the repo, as a full or abbreviated hex id in any letter case. It is resolved to the
+full commit, and the check is stored and returned under the full lowercase SHA; `GET` resolves it the same way. A value
+that is not 4 to 64 hex digits gets a `400`. An unknown repo, or an id that is unknown, ambiguous or not a commit, gets a
+`404`. Push the commit before posting its checks. `GET` still finds the checks of a commit git has pruned by its full SHA.
+
+`state` is `pending`, `pass` or `fail`, in any case and stored lowercase. Any other value, such as GitHub's `success`,
+gets a `400`. A refused check stores nothing. Only `pass` satisfies a required check. Posting the same `name` for the
+same commit again replaces it.
+
+A merge refuses a draft PR with
 `409 Conflict` (`"cannot merge a draft pull request"`), refuses a `main` or `master` base without
 `"allow_main": true`, and refuses while any required check is not `pass` on the PR's live head. A `PATCH` to a
 PR needs at least one of `title`, `body`, `draft` or `state` (`400` otherwise; `404` for a missing PR). A PR's head

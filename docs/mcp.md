@@ -62,12 +62,12 @@ A missing, unknown or revoked key gets `401`. A `tools/call` over HTTP that writ
 | `anvil_pr_update` | **`repo`**, **`number`**, `title`, `body`, `draft`, `state` | Edit an open PR's title, body, and/or draft status, or close or reopen it with `state` (`open` or `closed`); give at least one. A merged PR cannot be changed |
 | `anvil_pr_diff` | **`repo`**, **`number`** | The PR's unified diff |
 | `anvil_pr_merge` | **`repo`**, **`number`**, `allow_main` | Merge into the base; same rules as `anvil pr merge`. Closes other open PRs with the same head and base |
-| `anvil_checks_list` | **`repo`**, **`sha`** | Check runs recorded for a commit |
-| `anvil_check_set` | **`repo`**, **`sha`**, **`name`**, **`state`**, `summary` | Record a check (`pending`, `pass` or `fail`) |
+| `anvil_checks_list` | **`repo`**, **`sha`** | Check runs recorded for a commit; `sha` may be abbreviated |
+| `anvil_check_set` | **`repo`**, **`sha`**, **`name`**, **`state`**, `summary` | Record a check on an existing commit. `sha` may be abbreviated and is resolved to the full commit; `state` must be `pending`, `pass` or `fail` (any case) |
 | `anvil_mirror_push` | **`repo`**, **`remote_url`**, `branch`, `leak_check` | Leak-scanned push of a branch to a remote |
 
 A tool's result is the JSON of the record it read or wrote, as text content. A refused call (an unknown repo, an
-unknown issue state, a blank issue title, a merge into `main` without `allow_main`, a required check that has not
+unknown issue or check state, a check on an unknown commit, a blank issue title, a merge into `main` without `allow_main`, a required check that has not
 passed, a leak hit) comes back as a tool error with the reason, so the agent can read it and act.
 
 ## Try it

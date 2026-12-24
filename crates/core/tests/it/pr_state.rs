@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 impl Fixture {
-    fn new(tag: &str) -> Result<Self> {
+    pub fn new(tag: &str) -> Result<Self> {
         let base = temp_base(tag);
         let (forge, work) = (base.join("forge"), base.join("work"));
         let svc = AnvilService::open(forge.clone(), &base.join("anvil.db"))?;

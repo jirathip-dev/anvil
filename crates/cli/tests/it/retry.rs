@@ -68,6 +68,10 @@ fn retry(command: &str, attempt: u32, env: &[(&str, &str)]) -> Result<(String, S
     Ok((said, fs::read_to_string(tmp.0.join("log"))?))
 }
 
+fn waits(log: &str) -> Vec<&str> {
+    log.lines().filter_map(|l| l.strip_prefix("sleep ")).collect()
+}
+
 fn verdict(attempt: u32, env: &[(&str, &str)]) -> Result<String> {
     Ok(retry("decide", attempt, env)?.0.trim().to_owned())
 }
@@ -115,8 +119,7 @@ fn cancelled_and_pull_request_runs_and_old_ci_commits_are_not_retried() -> Resul
 #[test]
 fn retries_are_spaced_out_and_capped() -> Result<()> {
     let (said, log) = retry("watch", 1, &[])?;
-    let waits: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("sleep ")).collect();
-    assert_eq!(waits, ["900", "60", "1800", "3600"], "{said}");
+    assert_eq!(waits(&log), ["900", "60", "1800", "3600"], "{said}");
     assert_eq!(log.matches("runs/7/rerun-failed-jobs\n").count(), 3, "{said}");
     assert_eq!(verdict(3, &[])?, "retry");
     assert_eq!(verdict(4, &[])?, "stop: attempt 4 was the last of 4");
@@ -152,11 +155,8 @@ fn a_failed_re_run_request_is_sent_again_unless_it_was_taken() -> Result<()> {
             ("RERUN_DURING", taken_during),
         ];
         let (said, log) = retry("watch", 1, &env)?;
-        let waits: Vec<&str> = log
-            .lines()
-            .filter_map(|l| l.strip_prefix("sleep "))
-            .filter(|w| *w != "60")
-            .collect();
+        let mut waits = waits(&log);
+        waits.retain(|w| *w != "60");
         assert_eq!(waits, want, "{said}");
         let requests = log.matches("runs/7/rerun-failed-jobs\n").count();
         assert_eq!(requests, if taken_during.is_empty() { 3 } else { 1 }, "{log}");

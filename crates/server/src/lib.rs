@@ -125,13 +125,13 @@ mod tests {
     }
 
     async fn get(app: &Router, uri: &str) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
-        get_with_if_none_match(app, "GET", uri, None).await
+        send(app, Request::get(uri).body(Body::empty())?).await
     }
 
-    fn seeded_app(tag: &str) -> Result<(TempBase, Router)> {
+    fn seeded_app(tag: &str) -> Result<(TempBase, Arc<AnvilService>, Router)> {
         let (base, svc) = seeded_service(tag)?;
-        let (app, _) = build_router(svc);
-        Ok((base, app))
+        let (app, _) = build_router(Arc::clone(&svc));
+        Ok((base, svc, app))
     }
 
     fn seeded_service(tag: &str) -> Result<(TempBase, Arc<AnvilService>)> {
@@ -161,7 +161,7 @@ mod tests {
 
     #[tokio::test]
     async fn browse_branches_tree_blob_over_http() -> Result<()> {
-        let (_base, app) = seeded_app("browse-tree")?;
+        let (_base, _, app) = seeded_app("browse-tree")?;
         let br = get_json(&app, "/api/v1/repos/demo/branches").await?;
         assert_eq!(br.pointer("/0/name"), Some(&json!("main")));
         assert_eq!(br.pointer("/0/default"), Some(&json!(true)));
@@ -206,7 +206,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_serves_exact_bytes_with_allowlisted_types() -> Result<()> {
-        let (base, app) = seeded_app("raw")?;
+        let (base, _, app) = seeded_app("raw")?;
         let work = base.join("work");
         std::fs::create_dir_all(work.join("img"))?;
         for (name, bytes, _) in RAW_FILES {
@@ -232,7 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_refusals_have_blob_statuses_and_safe_headers() -> Result<()> {
-        let (base, app) = seeded_app("raw-err")?;
+        let (base, _, app) = seeded_app("raw-err")?;
         let work = base.join("work");
         let limit = anvil_core::browse::MAX_RAW_BYTES;
         for (name, len) in [("fits.png", limit), ("over.png", limit + 1)] {
@@ -242,7 +242,7 @@ mod tests {
         git(&work, &["push", "origin", "drover/issue-3"])?;
 
         let fits = "/api/v1/repos/demo/raw/drover/issue-3/fits.png";
-        let (s, h, _) = get_with_if_none_match(&app, "HEAD", fits, None).await?;
+        let (s, h, _) = send(&app, Request::head(fits).body(Body::empty())?).await?;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(header(&h, "content-length"), Some(limit.to_string().as_str()));
         assert_contained(&h, fits);
@@ -259,7 +259,8 @@ mod tests {
             ("POST", "demo/raw/main/README.md", StatusCode::METHOD_NOT_ALLOWED),
         ] {
             let uri = format!("/api/v1/repos/{path}");
-            let (s, h, _) = get_with_if_none_match(&app, method, &uri, None).await?;
+            let req = Request::builder().method(method).uri(&uri).body(Body::empty())?;
+            let (s, h, _) = send(&app, req).await?;
             assert_eq!(s, want, "{method} {uri}");
             assert_contained(&h, &uri);
         }
@@ -268,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn browse_commits_commit_compare_over_http() -> Result<()> {
-        let (_base, app) = seeded_app("browse-log")?;
+        let (_base, _, app) = seeded_app("browse-log")?;
         let log = get_json(&app, "/api/v1/repos/demo/commits/drover/issue-3?limit=1").await?;
         assert_eq!(log.pointer("/commits/0/summary"), Some(&json!("more")));
         assert_eq!(log.pointer("/has_more"), Some(&json!(true)));
@@ -294,7 +295,7 @@ mod tests {
 
     #[tokio::test]
     async fn repo_stats_over_http_default_ref_and_cache() -> Result<()> {
-        let (_base, app) = seeded_app("stats")?;
+        let (_base, _, app) = seeded_app("stats")?;
         let s = get_json(&app, "/api/v1/repos/demo/stats").await?;
         assert_eq!(s.pointer("/ref"), Some(&json!("main")));
         assert_eq!(s.pointer("/cached"), Some(&json!(false)));
@@ -309,16 +310,15 @@ mod tests {
         let branch = get_json(&app, "/api/v1/repos/demo/stats/drover/issue-3").await?;
         assert_eq!(branch.pointer("/ref"), Some(&json!("drover/issue-3")));
         assert_eq!(branch.pointer("/loc/prod_loc"), Some(&json!(2)));
-        let (missing, _, _) = get(&app, "/api/v1/repos/demo/stats/nope").await?;
-        assert_eq!(missing, StatusCode::NOT_FOUND);
-        let (no_repo, _, _) = get(&app, "/api/v1/repos/ghost/stats").await?;
-        assert_eq!(no_repo, StatusCode::NOT_FOUND);
+        for missing in ["/api/v1/repos/demo/stats/nope", "/api/v1/repos/ghost/stats"] {
+            assert_eq!(get(&app, missing).await?.0, StatusCode::NOT_FOUND, "{missing}");
+        }
         Ok(())
     }
 
     #[tokio::test]
     async fn browse_errors_map_to_status_codes() -> Result<()> {
-        let (_base, app) = seeded_app("browse-err")?;
+        let (_base, _, app) = seeded_app("browse-err")?;
         for (uri, want) in [
             ("/api/v1/repos/demo/tree/main/nope", StatusCode::NOT_FOUND),
             ("/api/v1/repos/nope/branches", StatusCode::NOT_FOUND),
@@ -327,8 +327,7 @@ mod tests {
             ("/api/v1/repos/demo/compare/main", StatusCode::BAD_REQUEST),
             ("/api/v1/repos/..%2Fetc/branches", StatusCode::BAD_REQUEST),
         ] {
-            let (s, _, _) = get(&app, uri).await?;
-            assert_eq!(s, want, "{uri}");
+            assert_eq!(get(&app, uri).await?.0, want, "{uri}");
         }
         Ok(())
     }
@@ -366,13 +365,11 @@ mod tests {
             assert!(h.get("etag").is_some(), "expected ETag header on SPA route {spa}");
         }
 
-        let (s, _, _) = get(&app, "/api/v1/health").await?;
-        assert_eq!(s, StatusCode::OK);
+        assert_eq!(get(&app, "/api/v1/health").await?.0, StatusCode::OK);
         let (s, _, b) = get(&app, "/api/v1/nope").await?;
         assert_eq!(s, StatusCode::NOT_FOUND);
         assert!(!b.starts_with(b"<!doctype html>"));
-        let (s, _, _) = get(&app, "/git").await?;
-        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(get(&app, "/git").await?.0, StatusCode::NOT_FOUND);
         Ok(())
     }
 
@@ -391,19 +388,6 @@ mod tests {
         Ok((base, ui_dir.clone(), ui::attach(app, ui_dir)))
     }
 
-    async fn get_with_if_none_match(
-        app: &Router,
-        method: &str,
-        uri: &str,
-        if_none_match: Option<&str>,
-    ) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
-        let mut req = Request::builder().method(method).uri(uri);
-        if let Some(tag) = if_none_match {
-            req = req.header("if-none-match", tag);
-        }
-        send(app, req.body(Body::empty())?).await
-    }
-
     async fn send(app: &Router, req: Request<Body>) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
         let resp = app.clone().oneshot(req).await?;
         let status = resp.status();
@@ -418,30 +402,42 @@ mod tests {
         Ok(req.body(Body::from(payload.to_string()))?)
     }
 
+    async fn ui_expect(
+        app: &Router,
+        (method, uri): (&str, &str),
+        tag: Option<&str>,
+        want: (StatusCode, &str),
+    ) -> Result<axum::http::HeaderMap> {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(tag) = tag {
+            req = req.header("if-none-match", tag);
+        }
+        let (s, h, b) = send(app, req.body(Body::empty())?).await?;
+        assert_eq!((s, std::str::from_utf8(&b)?), want, "{method} {uri} {tag:?}");
+        Ok(h)
+    }
+
+    const BUNDLE: (&str, &str) = ("GET", "/@/bundle.js");
+    const BUNDLE_V1: (StatusCode, &str) = (StatusCode::OK, "console.log(1)");
+    const UNCHANGED: (StatusCode, &str) = (StatusCode::NOT_MODIFIED, "");
+
     #[tokio::test]
     async fn ui_assets_support_etag_conditional_304() -> Result<()> {
         let (_base, _, app) = ui_app("ui-etag")?;
 
-        let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", None).await?;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, b"console.log(1)");
+        let h = ui_expect(&app, BUNDLE, None, BUNDLE_V1).await?;
         assert_eq!(header(&h, "cache-control"), Some("public, max-age=0, must-revalidate"));
         let etag = etag_of(&h)?;
 
         for header_val in [etag.clone(), format!("W/{etag}"), format!("\"old\", {etag}")] {
-            let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&header_val)).await?;
-            assert_eq!(s, StatusCode::NOT_MODIFIED, "{header_val}");
-            assert!(b.is_empty(), "304 body must be empty for {header_val}");
+            let h = ui_expect(&app, BUNDLE, Some(&header_val), UNCHANGED).await?;
             assert_eq!(header(&h, "etag"), Some(etag.as_str()));
             assert_eq!(header(&h, "cache-control"), Some("public, max-age=0, must-revalidate"));
         }
 
-        let (s, _, b) = get_with_if_none_match(&app, "HEAD", "/@/bundle.js", Some(&etag)).await?;
-        assert_eq!(s, StatusCode::NOT_MODIFIED);
-        assert_eq!(b, b"");
-        let (s, h, b) = get_with_if_none_match(&app, "HEAD", "/@/bundle.js", Some("\"stale\"")).await?;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, b"");
+        let head = ("HEAD", "/@/bundle.js");
+        ui_expect(&app, head, Some(&etag), UNCHANGED).await?;
+        let h = ui_expect(&app, head, Some("\"stale\""), (StatusCode::OK, "")).await?;
         assert_eq!(header(&h, "content-length"), Some("14"));
 
         Ok(())
@@ -451,24 +447,17 @@ mod tests {
     async fn ui_etag_invalidates_on_change_and_covers_spa_shell() -> Result<()> {
         let (_base, ui_dir, app) = ui_app("ui-etag-bust")?;
 
-        let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"stale\"")).await?;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, b"console.log(1)");
+        let h = ui_expect(&app, BUNDLE, Some("\"stale\""), BUNDLE_V1).await?;
         let etag = etag_of(&h)?;
 
         std::fs::write(ui_dir.join("@/bundle.js"), "console.log(2)")?;
-        let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&etag)).await?;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, b"console.log(2)");
+        let h = ui_expect(&app, BUNDLE, Some(&etag), (StatusCode::OK, "console.log(2)")).await?;
         assert_ne!(header(&h, "etag"), Some(etag.as_str()));
 
-        let (s, h, b) = get_with_if_none_match(&app, "GET", "/demo/pulls/3", None).await?;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, b"<!doctype html><div id=app>v1</div>");
+        let shell = (StatusCode::OK, "<!doctype html><div id=app>v1</div>");
+        let h = ui_expect(&app, ("GET", "/demo/pulls/3"), None, shell).await?;
         let html_etag = etag_of(&h)?;
-        let (s, _, b) = get_with_if_none_match(&app, "GET", "/", Some(&html_etag)).await?;
-        assert_eq!(s, StatusCode::NOT_MODIFIED);
-        assert_eq!(b, b"");
+        ui_expect(&app, ("GET", "/"), Some(&html_etag), UNCHANGED).await?;
 
         Ok(())
     }
@@ -477,15 +466,10 @@ mod tests {
     async fn ui_etag_does_not_split_quoted_commas_into_wildcard() -> Result<()> {
         let (_base, _, app) = ui_app("ui-etag-quoted-comma")?;
 
-        let (s, h, b) = get_with_if_none_match(&app, "GET", "/@/bundle.js", Some("\"a,*,b\"")).await?;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, b"console.log(1)");
+        let h = ui_expect(&app, BUNDLE, Some("\"a,*,b\""), BUNDLE_V1).await?;
         let etag = etag_of(&h)?;
 
-        let (s, _, b) =
-            get_with_if_none_match(&app, "GET", "/@/bundle.js", Some(&format!("\"a,*,b\", {etag}"))).await?;
-        assert_eq!(s, StatusCode::NOT_MODIFIED);
-        assert_eq!(b, b"");
+        ui_expect(&app, BUNDLE, Some(&format!("\"a,*,b\", {etag}")), UNCHANGED).await?;
 
         Ok(())
     }
@@ -505,6 +489,18 @@ mod tests {
         Ok(body)
     }
 
+    async fn assert_http_err(
+        app: &Router,
+        (method, uri): (&str, &str),
+        payload: &Value,
+        (want, msg): (StatusCode, &str),
+    ) -> Result<()> {
+        let (status, err) = send_json(app, method, uri, payload).await?;
+        assert_eq!(status, want, "{method} {uri} {payload}: {err}");
+        assert!(error_text(&err).contains(msg), "{method} {uri} {payload}: {err}");
+        Ok(())
+    }
+
     async fn open_pr(app: &axum::Router, payload: Value) -> Result<(Value, u64)> {
         let pr = post_ok(app, "/api/v1/repos/demo/prs", &payload).await?;
         let number = pr.get("number").and_then(Value::as_u64);
@@ -518,16 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn rest_pr_create_persists_issue_link() -> Result<()> {
-        let base = temp_base("pr");
-        let forge_dir = base.join("forge");
-        let work = base.join("work");
-        let svc = Arc::new(AnvilService::open_memory(forge_dir.clone())?);
-        svc.create_repo("demo", "staging", "test")?;
-        let origin = forge_dir.join("demo.git").to_string_lossy().into_owned();
-        init_work(&work, "staging", &origin)?;
-        push_change(&work, "base")?;
-        git(&work, &["checkout", "-q", "-b", "feat/1"])?;
-        push_change(&work, "one")?;
+        let (_base, svc) = seed_feature_branch("pr", std::time::Duration::from_secs(2))?;
         svc.create_issue("demo", "Add b.txt", "", &[], "test")?;
         let (app, _) = build_router(Arc::clone(&svc));
 
@@ -564,8 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn rest_pr_update_edits_title_and_body() -> Result<()> {
-        let (_base, svc) = seeded_service("pr-update")?;
-        let (app, _) = build_router(Arc::clone(&svc));
+        let (_base, svc, app) = seeded_app("pr-update")?;
         let new_pr =
             json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b", "body": "Fixes #3" });
         let (_, n) = open_pr(&app, new_pr).await?;
@@ -604,8 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn rest_endpoints_ignore_unrelated_fields() -> Result<()> {
-        let (_base, svc) = seeded_service("ignored-fields")?;
-        let (app, _) = build_router(Arc::clone(&svc));
+        let (_base, svc, app) = seeded_app("ignored-fields")?;
         let issue = svc.create_issue("demo", "Old issue", "", &[], "test")?;
         let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Old PR", "", false, "test")?;
 
@@ -628,8 +613,7 @@ mod tests {
 
     #[tokio::test]
     async fn rest_pr_draft_create_toggle_and_block_merge() -> Result<()> {
-        let (_base, svc) = seeded_service("pr-draft")?;
-        let (app, _) = build_router(Arc::clone(&svc));
+        let (_base, _, app) = seeded_app("pr-draft")?;
 
         let ready = json!({ "head_branch": "drover/issue-3", "base_branch": "staging", "title": "Ready" });
         let (ready_pr, _) = open_pr(&app, ready).await?;
@@ -647,9 +631,8 @@ mod tests {
             Some(&json!(true))
         );
 
-        let (s, err) = post_json(&app, &merge_uri, &json!({ "allow_main": true })).await?;
-        assert_eq!(s, StatusCode::CONFLICT, "{err}");
-        assert_eq!(err.get("error"), Some(&json!("cannot merge a draft pull request")));
+        let blocked = (StatusCode::CONFLICT, "cannot merge a draft pull request");
+        assert_http_err(&app, ("POST", &merge_uri), &json!({ "allow_main": true }), blocked).await?;
 
         let ready = send_ok(&app, "PATCH", &uri, &json!({ "draft": false })).await?;
         assert_eq!(ready.get("draft"), Some(&json!(false)));
@@ -666,19 +649,14 @@ mod tests {
 
     #[tokio::test]
     async fn rest_pr_close_reopen_and_duplicate_conflicts() -> Result<()> {
-        let (_base, svc) = seeded_service("pr-close")?;
-        let (app, _) = build_router(Arc::clone(&svc));
+        let (_base, _, app) = seeded_app("pr-close")?;
         let prs = "/api/v1/repos/demo/prs";
         let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "First" });
 
         let (_, first) = open_pr(&app, new_pr.clone()).await?;
         let first_uri = format!("{prs}/{first}");
-        let (s, dup) = post_json(&app, prs, &new_pr).await?;
-        assert_eq!(s, StatusCode::CONFLICT, "{dup}");
-        assert_eq!(
-            error_text(&dup),
-            "PR demo #1 is already open from `drover/issue-3` into `main`"
-        );
+        let dup = "PR demo #1 is already open from `drover/issue-3` into `main`";
+        assert_http_err(&app, ("POST", prs), &new_pr, (StatusCode::CONFLICT, dup)).await?;
 
         let (s, bad) = send_json(&app, "PATCH", &first_uri, &json!({ "state": "merged" })).await?;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
@@ -695,9 +673,8 @@ mod tests {
         let merge_uri = format!("{second_uri}/merge");
         let merged = post_ok(&app, &merge_uri, &json!({ "allow_main": true })).await?;
         for state in ["open", "closed"] {
-            let (s, e) = send_json(&app, "PATCH", &second_uri, &json!({ "state": state })).await?;
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
-            assert!(error_text(&e).contains("cannot be closed or reopened"), "{e}");
+            let want = (StatusCode::BAD_REQUEST, "cannot be closed or reopened");
+            assert_http_err(&app, ("PATCH", &second_uri), &json!({ "state": state }), want).await?;
         }
         assert_eq!(get_json(&app, &second_uri).await?, merged);
 
@@ -831,15 +808,15 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_ticks_the_stream_only_after_a_successful_write() -> Result<()> {
-        let (base, svc) = seeded_service("mcp-ticks")?;
+        let (base, svc, app) = seeded_app("mcp-ticks")?;
         let mirror = base.join("mirror.git").to_string_lossy().into_owned();
         git(&base, &["init", "--bare", &mirror])?;
         let token = svc.create_agent_key("ticks")?;
-        let (app, _) = build_router(svc);
         let req = Request::get("/api/v1/stream").body(Body::empty())?;
         let mut stream = app.clone().oneshot(req).await?.into_body().into_data_stream();
         assert_eq!(queued_events(&mut stream).await?, "event: update\ndata: init\n\n");
 
+        let sha = git(&base.join("work"), &["rev-parse", "HEAD"])?;
         let pr = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b" });
         let writes = [
             ("anvil_repo_create", json!({ "name": "fresh" })),
@@ -848,10 +825,7 @@ mod tests {
             ("anvil_issue_comment", json!({ "number": 1, "body": "hi" })),
             ("anvil_pr_create", pr),
             ("anvil_pr_update", json!({ "number": 2, "body": "" })),
-            (
-                "anvil_check_set",
-                json!({ "sha": "abc", "name": "ci", "state": "pass" }),
-            ),
+            ("anvil_check_set", json!({ "sha": sha, "name": "ci", "state": "pass" })),
             ("anvil_mirror_push", json!({ "remote_url": mirror })),
             ("anvil_pr_merge", json!({ "number": 2, "allow_main": true })),
         ];
@@ -861,7 +835,7 @@ mod tests {
             ("anvil_issue_get", json!({ "number": 1 })),
             ("anvil_prs_list", json!({ "open": false })),
             ("anvil_pr_diff", json!({ "number": 2 })),
-            ("anvil_checks_list", json!({ "sha": "abc" })),
+            ("anvil_checks_list", json!({ "sha": sha })),
         ];
         assert_eq!(writes.len() + reads.len(), mcp::tool_definitions().len());
 
@@ -874,11 +848,8 @@ mod tests {
             args.as_object_mut().map(|o| o.insert("repo".into(), json!("demo")));
             let call = json!({ "name": tool, "arguments": args });
             let (_, body) = post_mcp(&app, Some(&token), "tools/call", call).await?;
-            assert_eq!(
-                body.pointer("/result/isError"),
-                Some(&json!(is_error)),
-                "{tool}: {body}"
-            );
+            let refused = body.pointer("/result/isError");
+            assert_eq!(refused, Some(&json!(is_error)), "{tool}: {body}");
             assert_eq!(queued_events(&mut stream).await?, events, "{tool}: {body}");
         }
         Ok(())
@@ -891,21 +862,15 @@ mod tests {
     }
 
     fn assert_mcp_pr_empty_body_updates(svc: &AnvilService) -> Result<()> {
-        let created = call_mcp_ok(
-            svc,
-            "anvil_pr_create",
-            &json!({
-                "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main",
-                "title": "WIP", "body": "old text", "draft": true
-            }),
-        )?;
+        let args = json!({
+            "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main",
+            "title": "WIP", "body": "old text", "draft": true
+        });
+        let created = call_mcp_ok(svc, "anvil_pr_create", &args)?;
         let pr_n = created.get("number").and_then(Value::as_u64).unwrap_or_default();
 
-        let cleared_ready = call_mcp_ok(
-            svc,
-            "anvil_pr_update",
-            &json!({ "repo": "demo", "number": pr_n, "body": "", "draft": false }),
-        )?;
+        let args = json!({ "repo": "demo", "number": pr_n, "body": "", "draft": false });
+        let cleared_ready = call_mcp_ok(svc, "anvil_pr_update", &args)?;
         assert_eq!(cleared_ready.get("body"), Some(&json!("")));
         assert_eq!(cleared_ready.get("draft"), Some(&json!(false)));
         assert_eq!(cleared_ready.get("title"), Some(&json!("WIP")));
@@ -931,11 +896,8 @@ mod tests {
         assert_mcp_pr_empty_body_updates(&svc)?;
 
         let issue = svc.create_issue("demo", "Issue title", "old issue body", &[], "test")?;
-        let updated_issue = call_mcp_ok(
-            &svc,
-            "anvil_issue_update",
-            &json!({ "repo": "demo", "number": issue.number, "body": "" }),
-        )?;
+        let args = json!({ "repo": "demo", "number": issue.number, "body": "" });
+        let updated_issue = call_mcp_ok(&svc, "anvil_issue_update", &args)?;
         assert_eq!(updated_issue.get("body"), Some(&json!("")));
         assert_eq!(updated_issue.get("title"), Some(&json!("Issue title")));
         assert_eq!(svc.get_issue("demo", issue.number)?.body, "");
@@ -950,9 +912,8 @@ mod tests {
             None => ("POST", String::new(), "anvil_issue_create"),
         };
         let (app, _) = build_router(Arc::clone(svc));
-        let (status, err) = send_json(&app, method, &format!("/api/v1/repos/{repo}/issues{path}"), &args).await?;
-        assert_eq!(status, want, "{args}: {err}");
-        assert!(err.to_string().contains(msg), "{args}: {err}");
+        let uri = format!("/api/v1/repos/{repo}/issues{path}");
+        assert_http_err(&app, (method, &uri), &args, (want, msg)).await?;
         assert_mcp_err(svc, tool, &args, msg)
     }
 
@@ -978,6 +939,60 @@ mod tests {
         }
         assert_eq!(serde_json::to_value(svc.list_issues("demo", false)?)?, json!([before]));
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_short_or_uppercase_sha_check_satisfies_a_required_check() -> Result<()> {
+        for (len, over_mcp) in [(10, false), (10, true), (40, false), (40, true)] {
+            let r = Reviewed::seed("check-sha")?;
+            let (svc, app, head) = (&r.svc, &r.app, &r.head);
+            svc.set_protection("demo", None, Some(&["ci".to_string()]), None, "test")?;
+            let sha: String = head.to_uppercase().chars().take(len).collect();
+            let uri = format!("/api/v1/repos/demo/checks/{sha}");
+            let args = json!({ "repo": "demo", "sha": sha, "name": "ci", "state": "PASS" });
+            let (run, listed) = if over_mcp {
+                let run = call_mcp_ok(svc, "anvil_check_set", &args)?;
+                (run, call_mcp_ok(svc, "anvil_checks_list", &args)?)
+            } else {
+                (post_ok(app, &uri, &args).await?, get_json(app, &uri).await?)
+            };
+            assert_eq!(run.get("sha"), Some(&json!(head)));
+            assert_eq!(run.get("state"), Some(&json!("pass")));
+            assert_eq!(listed, json!([run]), "{sha}");
+            let events = serde_json::to_string(&svc.recent_events(Some("demo"), 1)?)?;
+            assert!(events.contains("check.updated") && events.contains(head), "{events}");
+            post_ok(app, &format!("/api/v1/repos/demo/prs/{}/merge", r.n), &json!({})).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_writes_refuse_unknown_repos_commits_and_states_and_store_nothing() -> Result<()> {
+        let (base, svc, app) = seeded_app("check-refused")?;
+        let head = &git(&base.join("work"), &["rev-parse", "HEAD"])?;
+        let unknown = &"0".repeat(40);
+        let (bad, lost) = (StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND);
+        for (repo, sha, state, want, msg) in [
+            ("ghost", "not-a-sha", "pass", lost, "repo `ghost` not found"),
+            ("ghost", head, "pass", lost, "repo `ghost` not found"),
+            ("demo", "main", "pass", bad, "invalid commit sha"),
+            ("demo", unknown, "pass", lost, "does not name exactly one commit"),
+            ("demo", head, "bogus", bad, "`pending`, `pass` or `fail`"),
+            ("demo", head, "success", bad, "`pending`, `pass` or `fail`"),
+        ] {
+            let args = json!({ "repo": repo, "sha": sha, "name": "ci", "state": state });
+            let uri = format!("/api/v1/repos/{repo}/checks/{sha}");
+            assert_http_err(&app, ("POST", &uri), &args, (want, msg)).await?;
+            assert_mcp_err(&svc, "anvil_check_set", &args, msg)?;
+            let listed = if state == "pass" { want } else { StatusCode::OK };
+            assert_eq!(get(&app, &uri).await?.0, listed, "GET {uri}");
+        }
+        svc.create_repo("ghost", "main", "test")?;
+        assert_eq!(get(&app, &format!("/api/v1/repos/ghost/checks/{head}")).await?.0, lost);
+        assert_eq!(svc.list_checks("demo", head)?.len(), 0);
+        assert!(!svc.recent_events(None, 50)?.iter().any(|e| e.kind == "check.updated"));
         Ok(())
     }
 
@@ -1013,7 +1028,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_api_over_http() -> Result<()> {
-        let (_base, app) = seeded_app("search")?;
+        let (_base, _, app) = seeded_app("search")?;
         let r = get_json(&app, "/api/v1/repos/demo/search?q=B&ref=drover/issue-3").await?;
         assert_eq!(r.pointer("/ref"), Some(&json!("drover/issue-3")));
         assert_eq!(r.pointer("/matches/0/path"), Some(&json!("src/a.rs")));
@@ -1043,7 +1058,7 @@ mod tests {
 
     #[tokio::test]
     async fn pr_line_comments_over_http() -> Result<()> {
-        let (_base, app) = seeded_app("pr-comments")?;
+        let (_base, _, app) = seeded_app("pr-comments")?;
         let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b" });
         let (_, n) = open_pr(&app, new_pr).await?;
         let uri = format!("/api/v1/repos/demo/prs/{n}/comments");
@@ -1071,12 +1086,12 @@ mod tests {
         }
         let (s, _) = post_json(&app, "/api/v1/repos/demo/prs/999/comments", &json!({ "body": "x" })).await?;
         assert_eq!(s, StatusCode::NOT_FOUND, "a missing PR is 404, not 400");
-        let (s, _, _) = get(&app, "/api/v1/repos/demo/prs/999/comments").await?;
-        assert_eq!(s, StatusCode::NOT_FOUND);
         let (s, e) = post_json(&app, &uri, &json!({ "body": "x", "file_path": "nope.rs", "line": 1 })).await?;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
-        let (s, _, _) = get(&app, "/api/v1/repos/nope/prs/1/comments").await?;
-        assert_eq!(s, StatusCode::NOT_FOUND);
+        for missing in ["demo/prs/999", "nope/prs/1"] {
+            let uri = format!("/api/v1/repos/{missing}/comments");
+            assert_eq!(get(&app, &uri).await?.0, StatusCode::NOT_FOUND, "{uri}");
+        }
         Ok(())
     }
 
@@ -1204,9 +1219,8 @@ mod tests {
 
     #[tokio::test]
     async fn another_spelling_of_a_repo_is_not_found_over_http() -> Result<()> {
-        let (base, svc) = seeded_service("spelling")?;
+        let (base, svc, app) = seeded_app("spelling")?;
         svc.set_protection("demo", None, Some(&["ci".to_string()]), None, "test")?;
-        let (app, _) = build_router(Arc::clone(&svc));
         let hook = base.join("forge/demo.git/hooks/pre-receive");
         let before = std::fs::read(&hook)?;
         let new_pr = json!({ "head_branch": "drover/issue-3", "base_branch": "dev", "title": "t" });
@@ -1258,9 +1272,8 @@ mod tests {
             assert_eq!(s, StatusCode::NOT_FOUND, "{method} {path}: {e}");
         }
 
-        let (s, e) = post_json(&app, "/api/v1/repos", &json!({ "name": "DEMO" })).await?;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
-        assert!(e.to_string().contains("`demo.git` already exists"), "{e}");
+        let taken = (StatusCode::BAD_REQUEST, "`demo.git` already exists");
+        assert_http_err(&app, ("POST", "/api/v1/repos"), &json!({ "name": "DEMO" }), taken).await?;
         assert_eq!(std::fs::read(&hook)?, before);
         assert_eq!(svc.get_pr("demo", 1)?.state, "open");
         assert_eq!(svc.get_protection("demo")?.require_checks, ["ci"]);
@@ -1269,21 +1282,18 @@ mod tests {
 
     #[tokio::test]
     async fn mirror_refuses_a_git_option_as_the_remote_with_400() -> Result<()> {
-        let (_base, app) = seeded_app("mirror-option")?;
+        let (_base, _, app) = seeded_app("mirror-option")?;
         let body = json!({ "remote_url": "--receive-pack=touch", "leak_check": false });
-        let (s, e) = post_json(&app, "/api/v1/repos/demo/mirror", &body).await?;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
-        assert!(e.to_string().contains("invalid remote url"), "{e}");
-        Ok(())
+        let want = (StatusCode::BAD_REQUEST, "invalid remote url");
+        assert_http_err(&app, ("POST", "/api/v1/repos/demo/mirror"), &body, want).await
     }
 
     #[tokio::test]
     async fn webhook_add_refuses_a_non_http_url_with_400_and_stores_nothing() -> Result<()> {
-        let (_base, app) = seeded_app("webhook-url")?;
+        let (_base, _, app) = seeded_app("webhook-url")?;
         for url in ["file:///etc/passwd", "-o/tmp/x", "http://"] {
-            let (s, e) = post_json(&app, "/api/v1/webhooks", &json!({ "url": url })).await?;
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
-            assert!(e.to_string().contains("invalid webhook url"), "{e}");
+            let want = (StatusCode::BAD_REQUEST, "invalid webhook url");
+            assert_http_err(&app, ("POST", "/api/v1/webhooks"), &json!({ "url": url }), want).await?;
         }
         let hooks = get_json(&app, "/api/v1/webhooks").await?;
         assert_eq!(hooks, json!([]));
@@ -1295,11 +1305,7 @@ mod tests {
         for (name, value) in headers {
             req = req.header(*name, *value);
         }
-        Ok(app
-            .clone()
-            .oneshot(req.body(Body::from(body.to_owned()))?)
-            .await?
-            .status())
+        Ok(send(app, req.body(Body::from(body.to_owned()))?).await?.0)
     }
 
     fn guarded(svc: &Arc<AnvilService>, ui_dir: Option<&PathBuf>) -> Result<Router> {
@@ -1416,7 +1422,7 @@ mod tests {
 
     #[tokio::test]
     async fn smart_http_serves_only_the_exact_repo_name() -> Result<()> {
-        let (_base, app) = seeded_app("git-spelling")?;
+        let (_base, _, app) = seeded_app("git-spelling")?;
         let refs = "info/refs?service=git-receive-pack";
         for (repo, want) in [
             ("demo.git", StatusCode::OK),
@@ -1510,8 +1516,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    fn seed_mergeable_pr(tag: &str, timeout: std::time::Duration) -> Result<(TempBase, Arc<AnvilService>, u64)> {
+    fn seed_feature_branch(tag: &str, timeout: std::time::Duration) -> Result<(TempBase, Arc<AnvilService>)> {
         let base = temp_base(tag);
         let (forge, work) = (base.join("forge"), base.join("work"));
         let svc = Arc::new(AnvilService::open_memory(forge.clone())?.with_pr_lock_timeout(timeout));
@@ -1520,6 +1525,12 @@ mod tests {
         push_change(&work, "base")?;
         git(&work, &["checkout", "-qb", "feat/1"])?;
         push_change(&work, "feat")?;
+        Ok((base, svc))
+    }
+
+    #[cfg(unix)]
+    fn seed_mergeable_pr(tag: &str, timeout: std::time::Duration) -> Result<(TempBase, Arc<AnvilService>, u64)> {
+        let (base, svc) = seed_feature_branch(tag, timeout)?;
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "Lock test", "", false, "test")?;
         Ok((base, svc, pr.number))
     }

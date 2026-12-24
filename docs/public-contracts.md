@@ -167,6 +167,14 @@ Land only the checked, reviewed head; never authorizes a production promotion. R
 head branch is gone or no longer points at the PR's `head_sha`. The PR is recorded as merged with the head actually
 fetched and merged, even if a concurrent read refreshed the branch tip.
 
+**`set_check` and `list_checks`**
+
+`verify_required_checks` compares the stored SHA with the PR's full head, so both functions first resolve `sha` with
+`resolve_commit_id`. Git prefers a branch or tag named like a short SHA over the commit itself, so an id that resolves to
+a commit not starting with it is refused. `set_check` fails before it writes: `BrowseError::NotFound` (HTTP `404`) for an
+unknown repo or commit, any other error (HTTP `400`) for a malformed SHA or `state`. `list_checks` falls back to the
+stored rows for a full SHA git no longer has, because the head of a merged and deleted branch can be pruned.
+
 **`rotate_owner_token`**
 
 Mint a new owner promotion/hotfix token for `repo` (replacing any previous one) and return it. Only its

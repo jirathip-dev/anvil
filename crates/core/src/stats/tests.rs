@@ -194,7 +194,7 @@ fn service_caches_per_commit_and_reads_checks_live() -> Result<()> {
     assert_eq!(first.checks.state, "none");
     let commit = first.stats.commit.clone();
     svc.set_check("demo", &commit, "gatekeeper", "pass", "ok", "test")?;
-    svc.set_check("demo", &commit, "lint", "running", "", "test")?;
+    svc.set_check("demo", &commit, "lint", "pending", "", "test")?;
     let second = svc.repo_stats("demo", Some(&commit))?;
     assert!(second.cached, "same commit by sha is a cache hit");
     assert_eq!(second.stats, first.stats);

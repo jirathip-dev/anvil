@@ -40,6 +40,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Resolve a check's SHA to the full commit, and refuse a check for an unknown repo or commit (`404`), a malformed SHA or a
+  `state` other than `pending`, `pass` or `fail` (`400`), over REST and MCP. A short or uppercase SHA, or a state such as
+  `success`, was stored but never counted, so the merge reported the check as missing. Checks stored that way before still
+  do not count; post them again (#83).
 - Retry a `ci`, `nightly` or `release` run that failed only because GitHub never gave a job a runner: after 15, 30, 60
   and 120 minutes, on the same commit. Real failures, cancelled runs and pull request runs are not retried (#110).
 - Keep GitHub's Latest release on the newest `build-<sha7>` of `main` when the release of an older commit is re-run. It
