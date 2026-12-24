@@ -87,6 +87,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use serde_json::{json, Value};
+    use tokio_stream::StreamExt;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -98,23 +99,24 @@ mod tests {
 
         assert_eq!(get(&app, "/api/v1/health").await?.0, StatusCode::OK);
 
-        let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
-        let mut request = json_request("POST", "/mcp", &payload)?;
-        assert_eq!(send(&app, request).await?.0, StatusCode::UNAUTHORIZED);
-
-        request = json_request("POST", "/mcp", &payload)?;
-        let bearer = format!("Bearer {token}").parse()?;
-        request.headers_mut().insert("authorization", bearer);
-        let (status, _, bytes) = send(&app, request).await?;
-        assert_eq!(status, StatusCode::OK);
-        let body: Value = serde_json::from_slice(&bytes)?;
-        let tools = body
-            .pointer("/result/tools")
-            .unwrap_or(&Value::Null)
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("expected tools array"))?;
-        assert_eq!(tools.len(), 15);
+        let (unauth, _) = post_mcp(&app, None, "tools/list", json!({})).await?;
+        assert_eq!(unauth, StatusCode::UNAUTHORIZED);
+        let (authed, body) = post_mcp(&app, Some(&token), "tools/list", json!({})).await?;
+        assert_eq!(authed, StatusCode::OK);
+        let tools = body.pointer("/result/tools").and_then(Value::as_array);
+        assert_eq!(tools.map(Vec::len), Some(15));
         Ok(())
+    }
+
+    async fn post_mcp(app: &Router, token: Option<&str>, method: &str, params: Value) -> Result<(StatusCode, Value)> {
+        let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let mut req = json_request("POST", "/mcp", &rpc)?;
+        if let Some(token) = token {
+            let bearer = format!("Bearer {token}").parse()?;
+            req.headers_mut().insert("authorization", bearer);
+        }
+        let (status, _, bytes) = send(app, req).await?;
+        Ok((status, serde_json::from_slice(&bytes)?))
     }
 
     fn etag_of(headers: &axum::http::HeaderMap) -> Result<String> {
@@ -705,56 +707,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_pr_rejects_malformed_draft_and_typed_args() -> Result<()> {
-        let (_base, svc) = seeded_service("mcp-draft-invalid")?;
-
-        for bad_draft in [json!("true"), json!("false"), json!(1), json!(null)] {
-            assert_mcp_err(
-                &svc,
-                "anvil_pr_create",
-                &json!({ "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main", "title": "WIP", "draft": bad_draft }),
-                "`draft` must be a boolean",
-            )?;
-        }
-        assert_mcp_err(
-            &svc,
-            "anvil_pr_create",
-            &json!({ "repo": "demo", "head_branch": "drover/issue-3", "base_branch": "main", "title": "Bad issue", "issue": "1" }),
-            "`issue` must be a non-negative integer",
-        )?;
-        anyhow::ensure!(
-            svc.list_prs("demo", false)?.is_empty(),
-            "rejected anvil_pr_create calls must not create any PR"
-        );
-
+    async fn mcp_refuses_mistyped_optional_args_and_changes_nothing() -> Result<()> {
+        let (_base, svc) = seeded_service("mcp-mistyped")?;
         let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Original", "", false, "test")?;
-
-        for bad_draft in [json!("true"), json!(0), json!(null)] {
-            assert_mcp_err(
-                &svc,
-                "anvil_pr_update",
-                &json!({ "repo": "demo", "number": pr.number, "title": "Still WIP", "draft": bad_draft }),
-                "`draft` must be a boolean",
-            )?;
+        let mut cases = vec![
+            ("anvil_pr_create", "issue", json!("42"), "a non-negative integer"),
+            ("anvil_pr_merge", "allow_main", json!("true"), "a boolean"),
+            ("anvil_prs_list", "open", json!("false"), "a boolean"),
+            ("anvil_issues_list", "open", json!("false"), "a boolean"),
+            ("anvil_issue_create", "labels", json!([123]), "an array of strings"),
+            ("anvil_issue_update", "labels", json!("bug"), "an array of strings"),
+            ("anvil_mirror_push", "leak_check", json!("false"), "a boolean"),
+        ];
+        for bad in [json!("true"), json!("false"), json!(0), json!(1), json!(null)] {
+            cases.push(("anvil_pr_create", "draft", bad.clone(), "a boolean"));
+            cases.push(("anvil_pr_update", "draft", bad, "a boolean"));
         }
-        let unchanged = svc.get_pr("demo", pr.number)?;
-        assert_eq!(unchanged.title, "Original");
-        assert!(!unchanged.draft);
+        for (tool, key, value, kind) in cases {
+            let args = json!({
+                "repo": "demo", "number": pr.number, "title": "x", "remote_url": "/x",
+                "head_branch": "drover/issue-3", key: value
+            });
+            assert_mcp_err(&svc, tool, &args, &format!("`{key}` must be {kind}"))?;
+        }
+        assert_eq!(json!(svc.list_prs("demo", false)?), json!([pr]));
+        assert_eq!(svc.list_issues("demo", false)?.len(), 0);
+        Ok(())
+    }
 
-        assert_mcp_err(
-            &svc,
-            "anvil_pr_merge",
-            &json!({ "repo": "demo", "number": pr.number, "allow_main": "true" }),
-            "`allow_main` must be a boolean",
-        )?;
-        assert_eq!(svc.get_pr("demo", pr.number)?.state, "open");
-        assert_mcp_err(
-            &svc,
-            "anvil_prs_list",
-            &json!({ "repo": "demo", "open": "false" }),
-            "`open` must be a boolean",
-        )?;
+    async fn queued_events(stream: &mut axum::body::BodyDataStream) -> Result<String> {
+        let mut text = String::new();
+        while let Ok(Some(chunk)) = tokio::time::timeout(std::time::Duration::ZERO, stream.next()).await {
+            text.push_str(std::str::from_utf8(&chunk?)?);
+        }
+        Ok(text)
+    }
 
+    #[tokio::test]
+    async fn mcp_ticks_the_stream_only_after_a_successful_write() -> Result<()> {
+        let (base, svc) = seeded_service("mcp-ticks")?;
+        let mirror = base.join("mirror.git").to_string_lossy().into_owned();
+        git(&base, &["init", "--bare", &mirror])?;
+        let token = svc.create_agent_key("ticks")?;
+        let (app, _) = build_router(svc);
+        let req = Request::get("/api/v1/stream").body(Body::empty())?;
+        let mut stream = app.clone().oneshot(req).await?.into_body().into_data_stream();
+        assert_eq!(queued_events(&mut stream).await?, "event: update\ndata: init\n\n");
+
+        let pr = json!({ "head_branch": "drover/issue-3", "base_branch": "main", "title": "b" });
+        let writes = [
+            ("anvil_repo_create", json!({ "name": "fresh" })),
+            ("anvil_issue_create", json!({ "title": "a" })),
+            ("anvil_issue_update", json!({ "number": 1, "body": "" })),
+            ("anvil_issue_comment", json!({ "number": 1, "body": "hi" })),
+            ("anvil_pr_create", pr),
+            ("anvil_pr_update", json!({ "number": 2, "body": "" })),
+            (
+                "anvil_check_set",
+                json!({ "sha": "abc", "name": "ci", "state": "pass" }),
+            ),
+            ("anvil_mirror_push", json!({ "remote_url": mirror })),
+            ("anvil_pr_merge", json!({ "number": 2, "allow_main": true })),
+        ];
+        let reads = [
+            ("anvil_repos_list", json!({})),
+            ("anvil_issues_list", json!({})),
+            ("anvil_issue_get", json!({ "number": 1 })),
+            ("anvil_prs_list", json!({ "open": false })),
+            ("anvil_pr_diff", json!({ "number": 2 })),
+            ("anvil_checks_list", json!({ "sha": "abc" })),
+        ];
+        assert_eq!(writes.len() + reads.len(), mcp::tool_definitions().len());
+
+        let tick = "event: update\ndata: tick\n\n";
+        let refused = writes.clone().map(|(tool, _)| (tool, json!({}), true, ""));
+        let written = writes.map(|(tool, args)| (tool, args, false, tick));
+        let read = reads.map(|(tool, args)| (tool, args, false, ""));
+        let missing = [("anvil_issue_get", json!({ "number": 99 }), true, "")];
+        for (tool, mut args, is_error, events) in refused.into_iter().chain(written).chain(read).chain(missing) {
+            args.as_object_mut().map(|o| o.insert("repo".into(), json!("demo")));
+            let call = json!({ "name": tool, "arguments": args });
+            let (_, body) = post_mcp(&app, Some(&token), "tools/call", call).await?;
+            assert_eq!(
+                body.pointer("/result/isError"),
+                Some(&json!(is_error)),
+                "{tool}: {body}"
+            );
+            assert_eq!(queued_events(&mut stream).await?, events, "{tool}: {body}");
+        }
         Ok(())
     }
 

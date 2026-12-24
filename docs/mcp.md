@@ -39,8 +39,8 @@ anvil key revoke my-agent        # the key stops working at once
 }
 ```
 
-A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also ticks the
-[event stream](api.md#events-and-the-stream).
+A missing, unknown or revoked key gets `401`. A `tools/call` over HTTP that writes and succeeds also ticks the
+[event stream](api.md#events-and-the-stream); a read or a refused call does not.
 
 ## Methods
 
