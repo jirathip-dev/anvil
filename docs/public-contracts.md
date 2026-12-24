@@ -167,6 +167,13 @@ Land only the checked, reviewed head; never authorizes a production promotion. R
 head branch is gone or no longer points at the PR's `head_sha`. The PR is recorded as merged with the head actually
 fetched and merged, even if a concurrent read refreshed the branch tip.
 
+**`set_protection` and `set_protection_with_token`**
+
+`set_protection` is for trusted callers: the CLI, run as the forge's user. Anything that takes requests from the network
+must call `set_protection_with_token`. It returns `WeakeningRefused` (HTTP `403`) and changes nothing when the change
+drops a branch pattern or required check, or turns `reject_co_authored_by` off, without the repo's owner token. Settings
+are read, compared and written in one write transaction, so two processes cannot undo each other's change.
+
 **`set_check` and `list_checks`**
 
 `verify_required_checks` compares the stored SHA with the PR's full head, so both functions first resolve `sha` with

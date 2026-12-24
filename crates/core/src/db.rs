@@ -298,7 +298,7 @@ impl AnvilStore {
         )
     }
 
-    fn with_write_tx<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn with_write_tx<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
         let out = op()?;
         tx.commit()?;

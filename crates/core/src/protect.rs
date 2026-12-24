@@ -1,3 +1,5 @@
+use crate::db::sha256_hex;
+use crate::model::BranchProtection;
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
@@ -42,6 +44,67 @@ pub const INTERNAL_MERGE_ENV: &str = "ANVIL_INTERNAL_MERGE";
 
 /// Env var carrying the owner promotion/hotfix token on a local push.
 pub const OWNER_TOKEN_ENV: &str = "ANVIL_OWNER_TOKEN";
+
+/// HTTP header carrying the owner token on a protection change that weakens it.
+pub const OWNER_TOKEN_HEADER: &str = "X-Anvil-Owner-Token";
+
+/// Returned by [`crate::AnvilService::set_protection_with_token`] when a change weakens protection without the owner token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeakeningRefused {
+    NoOwnerToken,
+    MissingToken,
+    WrongToken,
+}
+
+impl std::fmt::Display for WeakeningRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("refusing to weaken branch protection: ")?;
+        match self {
+            Self::NoOwnerToken => {
+                f.write_str("this repo has no owner token; run `anvil repos protect` on the forge host instead")
+            }
+            Self::MissingToken => write!(f, "send the repo's owner token in the `{OWNER_TOKEN_HEADER}` header"),
+            Self::WrongToken => write!(f, "the `{OWNER_TOKEN_HEADER}` header is not the repo's owner token"),
+        }
+    }
+}
+
+impl std::error::Error for WeakeningRefused {}
+
+fn weakens(prev: &BranchProtection, next: &BranchProtection) -> bool {
+    let drops_branch = prev
+        .protected_branches
+        .iter()
+        .any(|old| !next.protected_branches.iter().any(|new| new.eq_ignore_ascii_case(old)));
+    let drops_check = prev.require_checks.iter().any(|old| !next.require_checks.contains(old));
+    drops_branch || drops_check || (prev.reject_co_authored_by && !next.reject_co_authored_by)
+}
+
+fn same_hash(a: &str, b: &str) -> bool {
+    let differing = a
+        .bytes()
+        .zip(b.bytes())
+        .fold(0_u8, |diff, (x, y)| std::hint::black_box(diff | (x ^ y)));
+    a.len() == b.len() && differing == 0
+}
+
+pub(crate) fn authorize_change(
+    prev: &BranchProtection,
+    next: &BranchProtection,
+    owner_token_hash: Option<&str>,
+    token: Option<&str>,
+) -> Result<(), WeakeningRefused> {
+    if !weakens(prev, next) {
+        return Ok(());
+    }
+    let hash = owner_token_hash.ok_or(WeakeningRefused::NoOwnerToken)?;
+    let token = token.ok_or(WeakeningRefused::MissingToken)?;
+    if same_hash(&sha256_hex(token), hash) {
+        Ok(())
+    } else {
+        Err(WeakeningRefused::WrongToken)
+    }
+}
 
 pub(crate) fn is_production_branch(branch: &str) -> bool {
     ["main", "master"].iter().any(|name| branch.eq_ignore_ascii_case(name))

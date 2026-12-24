@@ -129,6 +129,14 @@ impl std::fmt::Display for PrLockBusyError {
 
 impl std::error::Error for PrLockBusyError {}
 
+/// New protection settings for a repo; `None` keeps the current value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProtectionChange<'a> {
+    pub protected_branches: Option<&'a [String]>,
+    pub require_checks: Option<&'a [String]>,
+    pub reject_co_authored_by: Option<bool>,
+}
+
 const ISSUE_STATES: [&str; 2] = ["open", "closed"];
 
 fn parse_issue_state(state: &str) -> Result<&'static str> {
@@ -781,16 +789,46 @@ impl AnvilService {
         reject_co_authored_by: Option<bool>,
         actor: &str,
     ) -> Result<BranchProtection> {
-        let updated = self.update_protection(repo, |p, _| {
-            if let Some(branches) = protected_branches {
+        let change = ProtectionChange {
+            protected_branches,
+            require_checks,
+            reject_co_authored_by,
+        };
+        self.change_protection(repo, &change, actor, |_, _, _| Ok(()))
+    }
+
+    /// Like [`Self::set_protection`] for a caller that is not trusted: a change that weakens protection fails with [`protect::WeakeningRefused`] unless `owner_token` is the repo's owner token.
+    pub fn set_protection_with_token(
+        &self,
+        repo: &str,
+        change: &ProtectionChange<'_>,
+        owner_token: Option<&str>,
+        actor: &str,
+    ) -> Result<BranchProtection> {
+        self.change_protection(repo, change, actor, |prev, next, owner| {
+            Ok(protect::authorize_change(prev, next, owner, owner_token)?)
+        })
+    }
+
+    fn change_protection(
+        &self,
+        repo: &str,
+        change: &ProtectionChange<'_>,
+        actor: &str,
+        authorize: impl FnOnce(&BranchProtection, &BranchProtection, Option<&str>) -> Result<()>,
+    ) -> Result<BranchProtection> {
+        let updated = self.update_protection(repo, |p, owner| {
+            let prev = p.clone();
+            if let Some(branches) = change.protected_branches {
                 p.protected_branches = branches.to_vec();
             }
-            if let Some(checks) = require_checks {
+            if let Some(checks) = change.require_checks {
                 p.require_checks = checks.to_vec();
             }
-            if let Some(reject) = reject_co_authored_by {
+            if let Some(reject) = change.reject_co_authored_by {
                 p.reject_co_authored_by = reject;
             }
+            authorize(&prev, p, owner.as_deref())
         })?;
         self.emit(
             repo,
@@ -809,7 +847,10 @@ impl AnvilService {
     pub fn rotate_owner_token(&self, repo: &str, actor: &str) -> Result<String> {
         let token = db::mint_token("anvo_")?;
         let hash = db::sha256_hex(&token);
-        let _ = self.update_protection(repo, |_, owner| *owner = Some(hash))?;
+        let _ = self.update_protection(repo, |_, owner| {
+            *owner = Some(hash);
+            Ok(())
+        })?;
         self.emit(repo, "repo.owner_token_rotated", actor, &json!({}));
         Ok(token)
     }
@@ -817,47 +858,46 @@ impl AnvilService {
     fn update_protection(
         &self,
         repo: &str,
-        change: impl FnOnce(&mut BranchProtection, &mut Option<String>),
+        change: impl FnOnce(&mut BranchProtection, &mut Option<String>) -> Result<()>,
     ) -> Result<BranchProtection> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
         self.with_store(|s| {
-            let (prev, prev_owner) = stored_protection(s, repo)?;
-            let (mut next, mut owner) = (prev.clone(), prev_owner.clone());
-            change(&mut next, &mut owner);
-            Self::validate_protection(&next.protected_branches, &next.require_checks)?;
-            protect::install_hook(
-                &bare,
-                &next.protected_branches,
-                owner.as_deref(),
-                next.reject_co_authored_by,
-            )?;
-            if let Err(err) = s.put_protection(
-                repo,
-                &next.protected_branches,
-                &next.require_checks,
-                owner.as_deref(),
-                next.reject_co_authored_by,
-            ) {
-                if let Err(restore) = protect::install_hook(
+            let mut hook_replaced = false;
+            let saved = s.with_write_tx(|| {
+                let (mut next, mut owner) = stored_protection(s, repo)?;
+                change(&mut next, &mut owner)?;
+                Self::validate_protection(&next.protected_branches, &next.require_checks)?;
+                protect::install_hook(
                     &bare,
-                    &prev.protected_branches,
-                    prev_owner.as_deref(),
-                    prev.reject_co_authored_by,
-                ) {
-                    return Err(err.context(format!("restoring the previous hook also failed: {restore:#}")));
+                    &next.protected_branches,
+                    owner.as_deref(),
+                    next.reject_co_authored_by,
+                )?;
+                hook_replaced = true;
+                s.put_protection(
+                    repo,
+                    &next.protected_branches,
+                    &next.require_checks,
+                    owner.as_deref(),
+                    next.reject_co_authored_by,
+                )?;
+                Ok(stored_protection(s, repo)?.0)
+            });
+            saved.map_err(|err| {
+                if !hook_replaced {
+                    return err;
                 }
-                return Err(err);
-            }
-            Ok(stored_protection(s, repo)?.0)
+                match install_stored_hook(s, &bare, repo) {
+                    Ok(()) => err,
+                    Err(restore) => err.context(format!("restoring the previous hook also failed: {restore:#}")),
+                }
+            })
         })
     }
 
     fn install_protection_hook(&self, repo: &str) -> Result<()> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
-        self.with_store(|s| {
-            let (p, owner) = stored_protection(s, repo)?;
-            protect::install_hook(&bare, &p.protected_branches, owner.as_deref(), p.reject_co_authored_by)
-        })
+        self.with_store(|s| install_stored_hook(s, &bare, repo))
     }
 
     /// Install or refresh the protection hook on every bare repo in the forge dir (backfill/reconcile).
@@ -994,6 +1034,11 @@ impl AnvilService {
     pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
         self.with_store(|s| s.revoke_agent_key(name))
     }
+}
+
+fn install_stored_hook(store: &AnvilStore, bare: &Path, repo: &str) -> Result<()> {
+    let (p, owner) = stored_protection(store, repo)?;
+    protect::install_hook(bare, &p.protected_branches, owner.as_deref(), p.reject_co_authored_by)
 }
 
 fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection, Option<String>)> {

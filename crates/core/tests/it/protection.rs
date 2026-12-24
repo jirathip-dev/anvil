@@ -323,6 +323,31 @@ fn failed_hook_install_leaves_stored_settings_and_token_unchanged() -> Result<()
 }
 
 #[test]
+fn concurrent_changes_from_two_processes_do_not_undo_each_other() -> Result<()> {
+    let base = temp_base("protect-race");
+    let (forge, db) = (base.join("forge"), base.join("anvil.db"));
+    let owner = AnvilService::open(forge.clone(), &db)?;
+    let agent = AnvilService::open(forge, &db)?;
+    owner.create_repo("demo", "staging", "test")?;
+    for round in 0..20 {
+        let (branches, checks) = ([format!("release/{round}")], [format!("check-{round}")]);
+        std::thread::scope(|scope| {
+            let strengthen = scope.spawn(|| owner.set_protection("demo", None, Some(&checks), None, "owner"));
+            agent.set_protection("demo", Some(&branches), None, None, "agent")?;
+            strengthen
+                .join()
+                .map_err(|_| anyhow::anyhow!("owner thread panicked"))?
+        })?;
+        let stored = owner.get_protection("demo")?;
+        assert_eq!(
+            (stored.protected_branches, stored.require_checks),
+            (branches.to_vec(), checks.to_vec())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reject_co_authored_by_blocks_ai_trailers_on_push() -> Result<()> {
     let fx = fixture("ai-push")?;
     let updated = fx.svc.set_protection("demo", None, None, Some(true), "test")?;

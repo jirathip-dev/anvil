@@ -1200,11 +1200,6 @@ mod tests {
         assert_eq!(stored.protected_branches, ["main", "master", "staging"]);
         assert!(stored.reject_co_authored_by);
 
-        send_ok(&app, "PATCH", uri, &json!({ "require_checks": [] })).await?;
-        assert!(svc.get_protection("demo")?.reject_co_authored_by);
-        send_ok(&app, "PATCH", uri, &json!({ "reject_co_authored_by": false })).await?;
-        assert!(!svc.get_protection("demo")?.reject_co_authored_by);
-
         let bad = json!({ "protected_branches": ["$(touch pwned)"] });
         let (s, e) = send_json(&app, "PATCH", uri, &bad).await?;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
@@ -1214,6 +1209,72 @@ mod tests {
         let (s, e) = send_json(&app, "PATCH", missing, &json!({ "require_checks": [] })).await?;
         assert_eq!(s, StatusCode::NOT_FOUND, "{e}");
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn weakening_protection_over_http_needs_the_owner_token() -> Result<()> {
+        let (base, work, svc, server) = serve_demo("weaken").await?;
+        push_change(&work, "base")?;
+        svc.set_protection("demo", None, Some(&["ci".into(), "lint".into()]), Some(true), "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        let uri = "/api/v1/repos/demo/protection";
+        let patch = |payload: &Value, token: Option<&str>| {
+            let mut req = json_request("PATCH", uri, payload)?;
+            if let Some(token) = token {
+                req.headers_mut().insert("x-anvil-owner-token", token.parse()?);
+            }
+            anyhow::Ok(send(&app, req))
+        };
+        let hook = base.join("forge/demo.git/hooks/pre-receive");
+        let weaker = [
+            json!({ "protected_branches": [] }),
+            json!({ "protected_branches": ["main", "master", "release/*"] }),
+            json!({ "require_checks": ["ci", "extra"] }),
+            json!({ "reject_co_authored_by": false }),
+        ];
+
+        let mut token = None;
+        for (sent, want) in [
+            (None, "anvil repos protect"),
+            (Some("guess"), "anvil repos protect"),
+            (None, "X-Anvil-Owner-Token"),
+            (Some(""), "not the repo's owner token"),
+            (Some("guess"), "not the repo's owner token"),
+        ] {
+            if want != "anvil repos protect" && token.is_none() {
+                token = Some(svc.rotate_owner_token("demo", "test")?);
+            }
+            let before = (svc.get_protection("demo")?, std::fs::read(&hook)?);
+            for payload in &weaker {
+                let (s, _, body) = patch(payload, sent)?.await?;
+                let body = String::from_utf8_lossy(&body);
+                assert!(
+                    s == StatusCode::FORBIDDEN && body.contains(want),
+                    "{payload}: {s} {body}"
+                );
+            }
+            assert_eq!((svc.get_protection("demo")?, std::fs::read(&hook)?), before);
+        }
+        assert_refused(push_change_try(&work, "direct")?, "direct push");
+
+        let stronger = json!({
+            "protected_branches": ["release/*", "STAGING", "master", "main"],
+            "require_checks": ["extra", "lint", "ci"],
+            "reject_co_authored_by": true,
+        });
+        assert_eq!(patch(&stronger, None)?.await?.0, StatusCode::OK);
+        assert_eq!(svc.get_protection("demo")?.require_checks, ["extra", "lint", "ci"]);
+
+        for payload in &weaker {
+            assert_eq!(patch(payload, token.as_deref())?.await?.0, StatusCode::OK, "{payload}");
+        }
+        let weakened = svc.get_protection("demo")?;
+        assert_eq!(weakened.require_checks, ["ci", "extra"]);
+        assert!(!weakened.reject_co_authored_by);
+        let pushed = git_try(&work, &["push", "-q", "origin", "HEAD"])?;
+        assert!(pushed.0, "{}", pushed.1);
+        server.abort();
         Ok(())
     }
 

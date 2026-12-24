@@ -32,7 +32,7 @@ git push http://127.0.0.1:7781/git/<repo>.git <branch>
 Requests go to `git http-backend` with the forge dir as its root, so every repo under it is served by its exact name,
 and pushes run the repo's hooks, including [branch protection](commands.md#branch-protection). The daemon strips
 `ANVIL_INTERNAL_MERGE` and `ANVIL_OWNER_TOKEN` from its own environment before running git, so the only way to
-give the owner token over HTTP is `git push -o anvil-owner-token=<token>`. Request bodies are capped at 128 MiB.
+give the owner token on a push over HTTP is `git push -o anvil-owner-token=<token>`. Request bodies are capped at 128 MiB.
 Gzipped request bodies (`Content-Encoding: gzip`) and Git protocol v2 (`Git-Protocol: version=2`) are supported.
 
 ## Repositories and protection
@@ -56,6 +56,17 @@ Protection settings look like this; `PATCH` replaces each field it is given and 
   "reject_co_authored_by": false,
   "updated_at": 1766102400
 }
+```
+
+A `PATCH` that only adds protection needs no credential. One that weakens it must send the repo's owner token in an
+`X-Anvil-Owner-Token` header. Weakening means leaving out a stored branch pattern or required check, or turning
+`reject_co_authored_by` off. Patterns are compared as text in any letter case, so replacing `main` with `*` counts as
+weakening too. Without the right token the answer is `403` and nothing changes. A repo without an owner token refuses
+every weakening `PATCH`; use `anvil repos protect` on the forge host, which needs no token.
+
+```sh
+curl -X PATCH -H 'Content-Type: application/json' -H "X-Anvil-Owner-Token: $TOKEN" \
+  -d '{"require_checks": []}' http://127.0.0.1:7781/api/v1/repos/demo/protection
 ```
 
 Creating a repo that already exists keeps its settings. A name that differs from an existing repo only by case is

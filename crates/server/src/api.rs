@@ -2,9 +2,10 @@ use anvil_core::browse::BrowseError;
 use anvil_core::model::{
     BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
 };
-use anvil_core::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError};
+use anvil_core::protect::{WeakeningRefused, OWNER_TOKEN_HEADER};
+use anvil_core::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError, ProtectionChange};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -214,6 +215,7 @@ struct ProtectionBody {
 async fn protection_update(
     State(st): State<AppState>,
     Path(repo): Path<String>,
+    headers: HeaderMap,
     Json(b): Json<ProtectionBody>,
 ) -> ApiJson<BranchProtection> {
     require_repo(&st, &repo)?;
@@ -223,15 +225,23 @@ async fn protection_update(
     )
     .map_err(ApiError::bad_request)?;
     let actor = actor_or_http(b.actor);
+    let owner_token = headers
+        .get(OWNER_TOKEN_HEADER)
+        .map(|value| value.to_str().unwrap_or_default().to_owned());
     let out = blocking(&st, move |svc| {
-        svc.set_protection(
-            &repo,
-            b.protected_branches.as_deref(),
-            b.require_checks.as_deref(),
-            b.reject_co_authored_by,
-            &actor,
-        )
-        .map_err(ApiError::internal)
+        let change = ProtectionChange {
+            protected_branches: b.protected_branches.as_deref(),
+            require_checks: b.require_checks.as_deref(),
+            reject_co_authored_by: b.reject_co_authored_by,
+        };
+        svc.set_protection_with_token(&repo, &change, owner_token.as_deref(), &actor)
+            .map_err(|err| {
+                if err.is::<WeakeningRefused>() {
+                    ApiError(StatusCode::FORBIDDEN, err.to_string())
+                } else {
+                    ApiError::internal(err)
+                }
+            })
     })
     .await?;
     st.notify();

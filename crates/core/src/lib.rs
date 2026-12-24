@@ -12,7 +12,7 @@ pub mod service;
 pub mod stats;
 pub mod webhook;
 
-pub use service::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError};
+pub use service::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError, ProtectionChange};
 
 #[must_use]
 pub fn default_forge_dir() -> std::path::PathBuf {

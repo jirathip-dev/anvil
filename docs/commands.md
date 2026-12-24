@@ -132,6 +132,9 @@ git push -o anvil-owner-token=<token> origin staging:main     # local and Smart 
 ANVIL_OWNER_TOKEN=<token> git push origin staging:main        # local filesystem remotes
 ```
 
+`anvil repos protect` writes the settings directly and never asks for the token. Weakening protection over the REST API
+[needs it](api.md#repositories-and-protection).
+
 Required checks (`--require-check`) are read from the checks recorded for the PR's head commit
 (`POST /api/v1/repos/{repo}/checks/{sha}` or the `anvil_check_set` MCP tool); nothing is re-run.
 

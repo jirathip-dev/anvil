@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Require the repo's owner token to weaken branch protection over REST. Anyone who could reach the port could
+  `PATCH /api/v1/repos/{repo}/protection` to unprotect `main` or drop the required checks, then push or merge past them.
+  Dropping a branch pattern or a required check, or turning `reject_co_authored_by` off, now needs an
+  `X-Anvil-Owner-Token` header and is `403` without it. **A repo without an owner token can only be weakened with
+  `anvil repos protect` on the forge host**, which works as before. Adding protection stays open (#91).
 - Refuse requests with a foreign `Host` and writes from a foreign `Origin` with `403` on every route except `/mcp`. Any
   web page the owner opened could merge a pull request, or read and write the whole forge through DNS rebinding.
   `POST .../merge` now needs `Content-Type: application/json` (`{}` is enough). **If you open anvil under a name other

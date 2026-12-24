@@ -14,7 +14,7 @@ anvil is a forge for one owner and their agents on machines they control. Know w
 
 - `anvil serve` binds `127.0.0.1:7781` by default. The REST API (`/api/v1`) and Git Smart HTTP (`/git/...`) have
   **no authentication**: anyone who can reach the port can read every repo, push feature branches, file issues,
-  record checks and merge pull requests.
+  record checks and merge pull requests. The one exception is [weakening branch protection](#branch-protection).
 - Expose it only on loopback or on a private network you trust, such as a tailnet or a VPN, restricted to your own
   devices. Never bind it to a public interface or put it behind a public reverse proxy.
 - A web page open in the owner's browser can reach loopback too, so every route except `/mcp` checks who is asking and
@@ -42,6 +42,15 @@ anvil is a forge for one owner and their agents on machines they control. Know w
 - The only ways past branch protection are anvil's own merge, which sets `ANVIL_INTERNAL_MERGE=1` on its push, and the
   repo's owner token. The daemon strips both variables before it runs git for a client, so over HTTP the token must be
   sent as `git push -o anvil-owner-token=<token>`. The token is random, shown once, and stored only as its sha256.
+- Who may change the protection settings:
+  - `anvil repos protect`, run on the forge host as the forge's user, may change anything. Only it can create or rotate
+    the owner token.
+  - `PATCH /api/v1/repos/{repo}/protection` lets anyone who can reach the port add protection: more branches, more
+    required checks, or turning on `reject_co_authored_by`.
+  - A `PATCH` that weakens protection (drops a branch pattern or a required check, or turns `reject_co_authored_by` off)
+    must carry the repo's owner token in an `X-Anvil-Owner-Token` header, or it gets `403` and changes nothing. On a
+    repo without an owner token it is always refused.
+  - MCP has no tool that changes protection.
 - A merge also needs every required check (`anvil repos protect --require-check`) to be `pass` on the pull
   request's live head commit, and refuses a `main` or `master` base (in any letter case) unless `allow_main` is given.
 - Protection guards against mistakes and misbehaving agents on the network path. It does not guard against someone
