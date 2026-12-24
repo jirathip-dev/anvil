@@ -51,24 +51,35 @@ fn asset_path(root: &Path, url_path: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn content_type(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
+fn extension(path: &Path) -> String {
+    path.extension()
         .and_then(|e| e.to_str())
-        .map_or_default(str::to_ascii_lowercase);
-    match ext.as_str() {
+        .map_or_default(str::to_ascii_lowercase)
+}
+
+pub(crate) fn image_type(path: &Path) -> Option<&'static str> {
+    match extension(path).as_str() {
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn content_type(path: &Path) -> &'static str {
+    if let Some(image) = image_type(path) {
+        return image;
+    }
+    match extension(path).as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" | "map" => "application/json",
         "webmanifest" => "application/manifest+json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "ico" => "image/x-icon",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",

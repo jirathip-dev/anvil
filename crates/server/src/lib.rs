@@ -180,6 +180,92 @@ mod tests {
         Ok(())
     }
 
+    const RAW_FILES: [(&str, &[u8], &str); 8] = [
+        ("logo.png", b"\x89PNG\r\n\x1a\n\0\xff", "image/png"),
+        ("photo.JPG", b"\xff\xd8\xff\xe0\0\x10JFIF", "image/jpeg"),
+        ("photo.jpeg", b"\xff\xd8\xff\xe1\0", "image/jpeg"),
+        ("anim.gif", b"GIF89a\x01\0\x01\0", "image/gif"),
+        ("pic.webp", b"RIFF\x04\0\0\0WEBP", "image/webp"),
+        ("art.svg", b"<svg><script>alert(1)</script></svg>\n", "image/svg+xml"),
+        (
+            "page.html",
+            b"<script>alert(1)</script>\r\n",
+            "application/octet-stream",
+        ),
+        ("LICENSE", b"caf\xe9\n", "application/octet-stream"),
+    ];
+
+    fn assert_contained(headers: &axum::http::HeaderMap, uri: &str) {
+        assert_eq!(header(headers, "x-content-type-options"), Some("nosniff"), "{uri}");
+        assert_eq!(
+            header(headers, "content-security-policy"),
+            Some("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+            "{uri}"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_serves_exact_bytes_with_allowlisted_types() -> Result<()> {
+        let (base, app) = seeded_app("raw")?;
+        let work = base.join("work");
+        std::fs::create_dir_all(work.join("img"))?;
+        for (name, bytes, _) in RAW_FILES {
+            std::fs::write(work.join("img").join(name), bytes)?;
+        }
+        let sha = commit(&work, "img/note.txt", "images")?;
+        git(&work, &["push", "origin", "drover/issue-3"])?;
+
+        for git_ref in ["drover/issue-3", "drover%2Fissue-3", &sha] {
+            for (name, bytes, ctype) in RAW_FILES {
+                let uri = format!("/api/v1/repos/demo/raw/{git_ref}/img/{name}");
+                let (s, h, b) = get(&app, &uri).await?;
+                assert_eq!(s, StatusCode::OK, "{uri}");
+                assert_eq!(b, bytes, "{uri}");
+                assert_eq!(header(&h, "content-type"), Some(ctype), "{uri}");
+                assert_contained(&h, &uri);
+            }
+        }
+        let health = get_json(&app, "/api/v1/health").await?;
+        assert_eq!(health.pointer("/features"), Some(&json!(["raw"])));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_refusals_have_blob_statuses_and_safe_headers() -> Result<()> {
+        let (base, app) = seeded_app("raw-err")?;
+        let work = base.join("work");
+        let limit = anvil_core::browse::MAX_RAW_BYTES;
+        for (name, len) in [("fits.png", limit), ("over.png", limit + 1)] {
+            std::fs::File::create(work.join(name))?.set_len(len)?;
+        }
+        commit(&work, "note.txt", "large files")?;
+        git(&work, &["push", "origin", "drover/issue-3"])?;
+
+        let fits = "/api/v1/repos/demo/raw/drover/issue-3/fits.png";
+        let (s, h, _) = get_with_if_none_match(&app, "HEAD", fits, None).await?;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(header(&h, "content-length"), Some(limit.to_string().as_str()));
+        assert_contained(&h, fits);
+
+        for (method, path, want) in [
+            ("GET", "demo/raw/drover/issue-3/over.png", StatusCode::PAYLOAD_TOO_LARGE),
+            ("GET", "demo/raw/main/nope.png", StatusCode::NOT_FOUND),
+            ("GET", "demo/raw/nope/logo.png", StatusCode::NOT_FOUND),
+            ("GET", "ghost/raw/main/logo.png", StatusCode::NOT_FOUND),
+            ("GET", "demo/raw/main/src", StatusCode::BAD_REQUEST),
+            ("GET", "demo/raw/main", StatusCode::BAD_REQUEST),
+            ("GET", "demo/raw/main/%2e%2e/x", StatusCode::BAD_REQUEST),
+            ("GET", "demo/raw/main/%ff", StatusCode::BAD_REQUEST),
+            ("POST", "demo/raw/main/README.md", StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            let uri = format!("/api/v1/repos/{path}");
+            let (s, h, _) = get_with_if_none_match(&app, method, &uri, None).await?;
+            assert_eq!(s, want, "{method} {uri}");
+            assert_contained(&h, &uri);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn browse_commits_commit_compare_over_http() -> Result<()> {
         let (_base, app) = seeded_app("browse-log")?;
@@ -1140,6 +1226,7 @@ mod tests {
             "branches",
             "tree/main",
             "blob/main/README.md",
+            "raw/main/README.md",
             "commits/main",
             &format!("commit/{sha}"),
             "compare/main...drover/issue-3",

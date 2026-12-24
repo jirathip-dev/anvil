@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest file `raw` returns.
+pub const MAX_RAW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_STAT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 16 * 1024;
@@ -20,13 +22,14 @@ const README_NAMES: &[&str] = &["readme.md", "readme.markdown", "readme", "readm
 pub enum BrowseError {
     Invalid(String),
     NotFound(String),
+    TooLarge(String),
     Git(String),
 }
 
 impl fmt::Display for BrowseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(m) | Self::NotFound(m) | Self::Git(m) => f.write_str(m),
+            Self::Invalid(m) | Self::NotFound(m) | Self::TooLarge(m) | Self::Git(m) => f.write_str(m),
         }
     }
 }
@@ -576,10 +579,16 @@ fn find_readme(repo: &Repo, entries: &[TreeEntry]) -> BrowseResult<Option<Readme
     Ok(None)
 }
 
-/// Read a file. `rest` is `<ref>/<path>`.
-pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
-    let repo = Repo::open(forge_dir, repo)?;
-    let (git_ref, path) = split_ref_path(&repo, rest)?;
+struct FileAt {
+    git_ref: String,
+    commit: String,
+    path: String,
+    sha: String,
+    size: u64,
+}
+
+fn find_file(repo: &Repo, rest: &str) -> BrowseResult<FileAt> {
+    let (git_ref, path) = split_ref_path(repo, rest)?;
     if path.is_empty() {
         return Err(BrowseError::Invalid("missing file path".into()));
     }
@@ -595,6 +604,25 @@ pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
         .trim()
         .to_string();
     let size = parse_u64(&repo.text(&["cat-file", "-s", &sha])?);
+    Ok(FileAt {
+        git_ref,
+        commit,
+        path,
+        sha,
+        size,
+    })
+}
+
+/// Read a file. `rest` is `<ref>/<path>`.
+pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
+    let repo = Repo::open(forge_dir, repo)?;
+    let FileAt {
+        git_ref,
+        commit,
+        path,
+        sha,
+        size,
+    } = find_file(&repo, rest)?;
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
     let too_large = size > MAX_BLOB_BYTES;
     let (binary, content, lines) = if too_large {
@@ -621,6 +649,19 @@ pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
         lines,
         content,
     })
+}
+
+/// Read a file's path and exact bytes, up to `MAX_RAW_BYTES`. `rest` is `<ref>/<path>`.
+pub fn raw(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<(String, Vec<u8>)> {
+    let repo = Repo::open(forge_dir, repo)?;
+    let FileAt { path, sha, size, .. } = find_file(&repo, rest)?;
+    if size > MAX_RAW_BYTES {
+        return Err(BrowseError::TooLarge(format!(
+            "`{path}` is {size} bytes, over the {MAX_RAW_BYTES} byte limit"
+        )));
+    }
+    let bytes = repo.bytes(&["cat-file", "blob", &sha])?;
+    Ok((path, bytes))
 }
 
 const LOG_FORMAT: &str = "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s%x00%b%x1e";

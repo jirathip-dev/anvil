@@ -21,6 +21,9 @@
 
 - `BrowseError::NotFound` — The repo, ref, path or commit does not exist.
 
+- `BrowseError::TooLarge` — The file is over `MAX_RAW_BYTES`. `raw` checks the size before it reads the object. The HTTP
+  API returns it as `413`.
+
 - `BrowseError::Git` — git failed for another reason.
 
 ## [`crates/core/src/git.rs`](../crates/core/src/git.rs)

@@ -39,7 +39,7 @@ Gzipped request bodies (`Content-Encoding: gzip`) and Git protocol v2 (`Git-Prot
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/health` | | `{"ok": true, "service": "anvil"}` |
+| `GET` | `/api/v1/health` | | `{"ok": true, "service": "anvil", "features": ["raw"]}` |
 | `GET` | `/api/v1/repos` | | repos with default branch and open issue/PR counts |
 | `POST` | `/api/v1/repos` | `{"name", "default_branch"?}` | the new repo |
 | `GET` | `/api/v1/repos/{repo}/protection` | | protection settings |
@@ -140,12 +140,22 @@ command is refused with `400`; see [Mirrors](commands.md#mirrors).
 | `GET` | `/api/v1/repos/{repo}/branches` | | branches and tags |
 | `GET` | `/api/v1/repos/{repo}/tree/{ref}[/{path}]` | | a directory listing |
 | `GET` | `/api/v1/repos/{repo}/blob/{ref}/{path}` | | a file |
+| `GET` | `/api/v1/repos/{repo}/raw/{ref}/{path}` | | the file's bytes, up to 16 MiB |
 | `GET` | `/api/v1/repos/{repo}/commits/{ref}` | `?limit=&skip=` | the log from a ref |
 | `GET` | `/api/v1/repos/{repo}/commit/{sha}` | | one commit with its diff |
 | `GET` | `/api/v1/repos/{repo}/compare/{base}...{head}` | `?limit=` | commits and diff since the merge base |
 
 A ref that contains `/` (`feature/utc`) is matched against the repo's branches and tags. `compare` also takes
 `base..head` for a straight tree diff.
+
+`raw` takes the same refs and paths as `blob`: a missing file is `404` and a directory is `400`. A file over 16 MiB is
+`413`. `Content-Type` follows the file extension for PNG, JPEG, GIF, WebP, SVG, AVIF and ICO images; anything else is
+`application/octet-stream`. Every `raw` response has `X-Content-Type-Options: nosniff` and
+`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`, so an SVG opened directly cannot run
+script on the forge's origin.
+
+`features` in `/api/v1/health` lists optional routes. A server without `raw` there, or without `features`, is too old to
+have the `raw` route.
 
 ## Events and the stream
 

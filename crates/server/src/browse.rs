@@ -1,8 +1,11 @@
 use crate::api::{ApiError, AppState};
+use crate::ui::image_type;
 use anvil_core::browse::{self, BrowseError, DEFAULT_LOG_LIMIT};
 use anvil_core::search;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::map_response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -10,11 +13,17 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+const RAW_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/repos/{repo}/branches", get(branches))
         .route("/api/v1/repos/{repo}/tree/{*rest}", get(tree))
         .route("/api/v1/repos/{repo}/blob/{*rest}", get(blob))
+        .route(
+            "/api/v1/repos/{repo}/raw/{*rest}",
+            get(raw).layer(map_response(contain_raw)),
+        )
         .route("/api/v1/repos/{repo}/commits/{*git_ref}", get(commits))
         .route("/api/v1/repos/{repo}/commit/{sha}", get(commit))
         .route("/api/v1/repos/{repo}/compare/{*spec}", get(compare))
@@ -29,22 +38,30 @@ impl From<BrowseError> for ApiError {
         let code = match e {
             BrowseError::Invalid(_) => StatusCode::BAD_REQUEST,
             BrowseError::NotFound(_) => StatusCode::NOT_FOUND,
+            BrowseError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             BrowseError::Git(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self(code, e.to_string())
     }
 }
 
-async fn run<T, F>(st: &AppState, f: F) -> Result<Json<Value>, ApiError>
+async fn read<T, F>(st: &AppState, f: F) -> Result<T, ApiError>
 where
-    T: Serialize,
     F: FnOnce(PathBuf) -> Result<T, BrowseError> + Send + 'static,
     T: Send + 'static,
 {
     let forge_dir = st.service.forge_dir.clone();
-    let out = tokio::task::spawn_blocking(move || f(forge_dir))
+    Ok(tokio::task::spawn_blocking(move || f(forge_dir))
         .await
-        .map_err(ApiError::internal)??;
+        .map_err(ApiError::internal)??)
+}
+
+async fn run<T, F>(st: &AppState, f: F) -> Result<Json<Value>, ApiError>
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(PathBuf) -> Result<T, BrowseError> + Send + 'static,
+{
+    let out = read(st, f).await?;
     Ok(Json(serde_json::to_value(out).map_err(ApiError::internal)?))
 }
 
@@ -58,6 +75,19 @@ async fn tree(State(st): State<AppState>, Path((repo, rest)): Path<(String, Stri
 
 async fn blob(State(st): State<AppState>, Path((repo, rest)): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
     run(&st, move |fd| browse::blob(&fd, &repo, &rest)).await
+}
+
+async fn raw(State(st): State<AppState>, Path((repo, rest)): Path<(String, String)>) -> Result<Response, ApiError> {
+    let (path, bytes) = read(&st, move |fd| browse::raw(&fd, &repo, &rest)).await?;
+    let ctype = image_type(path.as_ref()).unwrap_or("application/octet-stream");
+    Ok(([(header::CONTENT_TYPE, ctype)], bytes).into_response())
+}
+
+async fn contain_raw(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(RAW_CSP));
+    resp
 }
 
 #[derive(Deserialize)]

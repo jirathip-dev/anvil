@@ -63,6 +63,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `GET /api/v1/repos/{repo}/raw/{ref}/{path}` returns a file's bytes (up to 16 MiB, else `413`), so clients can draw
+  PNG, JPEG, GIF and WebP images. Responses are sandboxed, so an SVG cannot run script on the forge's origin.
+  `/api/v1/health` now has `features`, which lists `raw` (#102).
 - Close and reopen pull requests: `"state"` in `PATCH /api/v1/repos/{repo}/prs/{n}` and in the `anvil_pr_update` MCP
   tool, plus `anvil pr close` and `anvil pr reopen`. A merged PR can be neither closed nor reopened (#89).
 - One open PR per head and base branch: creating or reopening a second one is `409 Conflict`, and a merge closes any

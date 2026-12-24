@@ -174,7 +174,7 @@ fn actor_or_http(actor: Option<String>) -> String {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "anvil" }))
+    Json(json!({ "ok": true, "service": "anvil", "features": ["raw"] }))
 }
 
 async fn repos_list(State(st): State<AppState>) -> ApiJson<Vec<RepoInfo>> {
