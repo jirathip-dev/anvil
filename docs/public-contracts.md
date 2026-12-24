@@ -144,6 +144,16 @@ more results really exist. A repo that fails is recorded in `repos_failed` and s
 
 ## [`crates/core/src/service.rs`](../crates/core/src/service.rs)
 
+**`import_history`**
+
+The whole request is checked before the write transaction starts, and what depends on stored rows is checked inside it, so a
+refused import leaves no row and emits no event. Issues and PRs share one number sequence and comments are stored by number
+alone, so a number held by the other kind is refused even with `skip_existing`; skipping it would mix two threads. An open
+PR for a head and base branch that already have one is refused with `DuplicatePrError`, like `create_pr`. Imported numbers
+are capped at 2147483647 so that numbering can always continue. An open PR takes `head_sha` from its live branch when that
+branch exists, because a stored head that differs would count as a move on the next read and change `updated_at`. The HTTP
+contract is in [api.md](api.md#history-import).
+
 **`create_pr`**
 
 Refuses with `DuplicatePrError` when an open PR already has the same head and base branch. The check and the insert are

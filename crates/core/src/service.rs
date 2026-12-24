@@ -6,7 +6,7 @@ use crate::model::{
     PullRequest, RepoInfo, WebhookSub,
 };
 use crate::stats::{self, ChecksSummary, RepoStats, StatsReport, STATS_VERSION};
-use crate::{browse, db, diff_lines, protect, webhook};
+use crate::{browse, db, diff_lines, import, protect, webhook};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -139,7 +139,7 @@ pub struct ProtectionChange<'a> {
 
 const ISSUE_STATES: [&str; 2] = ["open", "closed"];
 
-fn parse_issue_state(state: &str) -> Result<&'static str> {
+pub(crate) fn parse_issue_state(state: &str) -> Result<&'static str> {
     ISSUE_STATES
         .into_iter()
         .find(|known| known.eq_ignore_ascii_case(state))
@@ -155,7 +155,7 @@ fn parse_check_state(state: &str) -> Result<&'static str> {
         .ok_or_else(|| anyhow!("check `state` must be `pending`, `pass` or `fail`, not `{state}`"))
 }
 
-fn ensure_issue_title(title: &str) -> Result<()> {
+pub(crate) fn ensure_issue_title(title: &str) -> Result<()> {
     anyhow::ensure!(!title.trim().is_empty(), "issue `title` must not be blank");
     Ok(())
 }
@@ -283,6 +283,31 @@ impl AnvilService {
 
     pub fn get_issue(&self, repo: &str, number: u64) -> Result<Issue> {
         self.with_repo_store(repo, |s| s.get_issue(repo, number))
+    }
+
+    /// Import issues, PRs and comments with their original numbers and timestamps, all or nothing. See the public API contracts.
+    pub fn import_history(
+        &self,
+        repo: &str,
+        mut req: crate::model::ImportRequest,
+        actor: &str,
+    ) -> Result<crate::model::ImportSummary> {
+        let live_heads = git::resolve_branch_heads(&self.forge_dir, repo, import::open_head_branches(&req))?;
+        import::settle_head_shas(&mut req, &live_heads);
+        let summary = self.with_repo_store(repo, |s| s.import_history(repo, &req))?;
+        self.emit(
+            repo,
+            "history.imported",
+            actor,
+            &json!({
+                "issues_imported": summary.issues_imported,
+                "issues_skipped": summary.issues_skipped,
+                "prs_imported": summary.prs_imported,
+                "prs_skipped": summary.prs_skipped,
+                "comments_imported": summary.comments_imported,
+            }),
+        );
+        Ok(summary)
     }
 
     /// File an issue. Refuses a blank `title`, and an unknown `repo` with [`git::RepoNotFound`].

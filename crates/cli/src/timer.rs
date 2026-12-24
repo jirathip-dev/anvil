@@ -2,6 +2,7 @@ use anvil_server::AllowedHost;
 use anyhow::{bail, Context, Result};
 use farrier_service::{Env, Files, Job, Launchd, Log, ProcessType, Restart, Schedule, Service, Status};
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 pub(crate) const SERVE: &str = "dev.anvil.serve";
@@ -13,6 +14,7 @@ pub(crate) struct ServeArgs {
     pub allowed_hosts: Vec<AllowedHost>,
     pub forge_dir: Option<PathBuf>,
     pub db: Option<PathBuf>,
+    pub import_limit_mb: Option<NonZeroUsize>,
 }
 
 impl ServeArgs {
@@ -31,6 +33,7 @@ impl ServeArgs {
             allowed_hosts,
             forge_dir: abs(forge_dir)?,
             db: abs(db)?,
+            import_limit_mb: None,
         })
     }
 
@@ -48,6 +51,9 @@ impl ServeArgs {
         cmd.push_str(&format!(" --bind {}", shell_word(&self.bind)));
         for host in &self.allowed_hosts {
             cmd.push_str(&format!(" --allowed-host {}", shell_word(&host.to_string())));
+        }
+        if let Some(mb) = self.import_limit_mb {
+            cmd.push_str(&format!(" --import-limit-mb {mb}"));
         }
         cmd
     }
@@ -73,6 +79,9 @@ pub(crate) fn serve_job(exe: &Path, args: &ServeArgs, home: &Path) -> Result<Job
     let mut words: Vec<OsString> = vec![exe.into(), "serve".into(), "--bind".into(), args.bind.clone().into()];
     for host in &args.allowed_hosts {
         words.extend(["--allowed-host".into(), host.to_string().into()]);
+    }
+    if let Some(mb) = args.import_limit_mb {
+        words.extend(["--import-limit-mb".into(), mb.to_string().into()]);
     }
     if let Some(dir) = &args.forge_dir {
         words.extend(["--forge-dir".into(), dir.into()]);
@@ -243,6 +252,7 @@ mod tests {
         let mut a = args();
         a.forge_dir = Some(PathBuf::from("/srv/forge"));
         a.allowed_hosts = vec!["forge.example.ts.net:3443".parse()?];
+        a.import_limit_mb = NonZeroUsize::new(512);
         let job = serve_job(Path::new("/opt/anvil/bin/anvil"), &a, &home)?;
         let files = Service::new(job, &env(&home, &Calls::default())).files();
         let (path, text) = files.first().context("one plist")?;
@@ -255,6 +265,8 @@ mod tests {
             "<string>127.0.0.1:7781</string>",
             "<string>--allowed-host</string>",
             "<string>forge.example.ts.net:3443</string>",
+            "<string>--import-limit-mb</string>",
+            "<string>512</string>",
             "<string>--forge-dir</string>",
             "<string>/srv/forge</string>",
             "<key>KeepAlive</key>",
@@ -304,6 +316,7 @@ mod tests {
             allowed_hosts: Vec::new(),
             forge_dir: Some(PathBuf::from("/Users/me/My Forge")),
             db: Some(PathBuf::from("/tmp/it's.db")),
+            import_limit_mb: None,
         };
         assert_eq!(
             a.install_command(true),
@@ -336,12 +349,13 @@ mod tests {
             allowed_hosts: vec!["forge.lan".parse()?, "[fd00::1]:9000".parse()?],
             forge_dir: Some(PathBuf::from("/srv/my forge")),
             db: Some(PathBuf::from("/srv/anvil.db")),
+            import_limit_mb: NonZeroUsize::new(512),
         };
         let svc = service(&home, &a, &Calls::default())?;
         let st = svc.status()?;
         assert_eq!(st.files, Files::Missing);
         let fix = "fix: anvil --forge-dir '/srv/my forge' --db /srv/anvil.db timer install --bind 0.0.0.0:9000 \
-                   --allowed-host forge.lan --allowed-host '[fd00::1]:9000'"
+                   --allowed-host forge.lan --allowed-host '[fd00::1]:9000' --import-limit-mb 512"
             .to_owned();
         let lines = status_lines(&svc, &st, &a);
         assert!(lines.contains(&fix), "{lines:?}");

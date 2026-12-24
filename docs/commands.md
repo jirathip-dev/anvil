@@ -168,7 +168,7 @@ A webhook with no `--event` (or with `*`) gets every event; with no `--repo`, ev
 ## Serving
 
 ```sh
-anvil serve [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--ui-dir DIR]
+anvil serve [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--import-limit-mb MIB] [--ui-dir DIR]
 anvil mcp                     # MCP over stdio
 ```
 
@@ -185,11 +185,19 @@ port only; `HOST` allows the bound port, 80 and 443:
 anvil serve --allowed-host forge.example.ts.net:3443 --allowed-host localhost:5173
 ```
 
+`--import-limit-mb` sets the largest [history import](api.md#history-import) body in MiB (default 128). Imports are held
+in memory, so raise it only for as long as you need it.
+
+An import is one write transaction, so nothing else can write until it is done. Meanwhile requests to the server wait, and
+a separate `anvil` process fails with `database is locked` after 5 seconds. An import of 20 MB took about 1 second and one
+of 100 MB about 10 seconds on a Mac mini. Run a large import when nobody else uses the forge, or split it into several
+smaller ones.
+
 ## The background service
 
 ```sh
-anvil timer install [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--force]
-anvil timer status [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--json]
+anvil timer install [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--import-limit-mb MIB] [--force]
+anvil timer status [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--import-limit-mb MIB] [--json]
 ```
 
 `install` writes and loads the user job `dev.anvil.serve` (launchd on macOS, systemd on Linux) running this

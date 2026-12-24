@@ -72,6 +72,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `POST /api/v1/repos/{repo}/import` imports issues, pull requests and comments from another forge in one transaction, with
+  their original numbers, states, labels and timestamps. `skip_existing` makes a repeated import safe. The body may be up to
+  128 MiB; `--import-limit-mb` on `anvil serve` and `anvil timer install` changes that (#129).
 - `GET /api/v1/repos/{repo}/raw/{ref}/{path}` returns a file's bytes (up to 16 MiB, else `413`), so clients can draw
   PNG, JPEG, GIF and WebP images. Responses are sandboxed, so an SVG cannot run script on the forge's origin.
   `/api/v1/health` now has `features`, which lists `raw` (#102).

@@ -4,6 +4,7 @@ mod comment_tests;
 pub mod db;
 mod diff_lines;
 pub mod git;
+mod import;
 pub mod model;
 mod promotion;
 pub mod protect;

@@ -16,18 +16,27 @@ use api::AppState;
 use axum::Router;
 pub use guard::AllowedHost;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-pub(crate) fn build_router(service: Arc<AnvilService>) -> (Router, broadcast::Sender<()>) {
+const DEFAULT_IMPORT_LIMIT_MB: usize = 128;
+
+fn router_with_import_limit(
+    service: Arc<AnvilService>,
+    import_limit_mb: Option<NonZeroUsize>,
+) -> (Router, broadcast::Sender<()>) {
+    let import_limit = import_limit_mb
+        .map_or(DEFAULT_IMPORT_LIMIT_MB, NonZeroUsize::get)
+        .saturating_mul(1024 * 1024);
     let (events_tx, _) = broadcast::channel(64);
     let state = AppState {
         service,
         events_tx: events_tx.clone(),
     };
     let router = Router::new()
-        .merge(api::router())
+        .merge(api::router(import_limit))
         .merge(browse::router())
         .merge(git_http::router())
         .merge(mcp::router())
@@ -35,8 +44,13 @@ pub(crate) fn build_router(service: Arc<AnvilService>) -> (Router, broadcast::Se
     (router, events_tx)
 }
 
-fn guarded_app(service: Arc<AnvilService>, policy: guard::Policy, ui_dir: Option<&PathBuf>) -> Router {
-    let (router, _) = build_router(service);
+fn guarded_app(
+    service: Arc<AnvilService>,
+    policy: guard::Policy,
+    ui_dir: Option<&PathBuf>,
+    import_limit_mb: Option<NonZeroUsize>,
+) -> Router {
+    let (router, _) = router_with_import_limit(service, import_limit_mb);
     let router = match ui_dir {
         Some(dir) => ui::attach(router, dir.clone()),
         None => router,
@@ -44,12 +58,13 @@ fn guarded_app(service: Arc<AnvilService>, policy: guard::Policy, ui_dir: Option
     guard::attach(router, policy)
 }
 
-/// Serve the API, git and MCP routes, and the SPA in `ui_dir`, to the bound address, loopback and `allowed_hosts`.
+/// Serve the API, git and MCP routes, and the SPA in `ui_dir`, to the bound address, loopback and `allowed_hosts`. A history import body may hold `import_limit_mb` MiB (default 128).
 pub async fn serve(
     service: Arc<AnvilService>,
     bind: &str,
     allowed_hosts: &[AllowedHost],
     ui_dir: Option<PathBuf>,
+    import_limit_mb: Option<NonZeroUsize>,
 ) -> Result<()> {
     if let Some(dir) = &ui_dir {
         anyhow::ensure!(dir.is_dir(), "--ui-dir {} is not a directory", dir.display());
@@ -57,7 +72,8 @@ pub async fn serve(
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
-    let router = guarded_app(service, guard::Policy::new(addr, allowed_hosts), ui_dir.as_ref());
+    let policy = guard::Policy::new(addr, allowed_hosts);
+    let router = guarded_app(service, policy, ui_dir.as_ref(), import_limit_mb);
     eprintln!("anvil listening on http://{addr}");
     if addr.ip().is_unspecified() && allowed_hosts.is_empty() {
         eprintln!("anvil answers only to loopback names; pass --allowed-host for each name or IP other devices use");
@@ -89,6 +105,10 @@ mod tests {
     use serde_json::{json, Value};
     use tokio_stream::StreamExt;
     use tower::ServiceExt;
+
+    fn build_router(service: Arc<AnvilService>) -> (Router, broadcast::Sender<()>) {
+        router_with_import_limit(service, None)
+    }
 
     #[tokio::test]
     async fn api_and_mcp_bearer_auth_work() -> Result<()> {
@@ -1114,7 +1134,12 @@ mod tests {
         let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
         svc.create_repo("demo", "staging", "test")?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let app = guarded_app(Arc::clone(&svc), guard::Policy::new(listener.local_addr()?, &[]), None);
+        let app = guarded_app(
+            Arc::clone(&svc),
+            guard::Policy::new(listener.local_addr()?, &[]),
+            None,
+            None,
+        );
         let remote = format!("http://{}/git/demo.git", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         init_work(&work, "staging", &remote)?;
@@ -1372,7 +1397,7 @@ mod tests {
     fn guarded(svc: &Arc<AnvilService>, ui_dir: Option<&PathBuf>) -> Result<Router> {
         let extra = ["forge.example".parse()?, "dev.example:5173".parse()?];
         let policy = guard::Policy::new("127.0.0.1:7781".parse()?, &extra);
-        Ok(guarded_app(Arc::clone(svc), policy, ui_dir))
+        Ok(guarded_app(Arc::clone(svc), policy, ui_dir, None))
     }
 
     #[tokio::test]
@@ -1875,6 +1900,251 @@ mod tests {
 
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(merged.state, "merged");
+        Ok(())
+    }
+
+    fn sample_import_payload(skip_existing: bool) -> serde_json::Value {
+        json!({
+            "issues": [{
+                "number": 42, "title": "Imported issue", "body": "Original body",
+                "state": "closed", "labels": ["bug", "migrated"],
+                "created_at": 1_700_000_100, "updated_at": 1_700_000_200, "closed_at": 1_700_000_300,
+                "comments": [{ "author": "alice", "body": "first comment", "created_at": 1_700_000_150 }]
+            }],
+            "prs": [{
+                "number": 99, "issue": 42, "head_branch": "feat/42", "base_branch": "staging",
+                "title": "Imported PR", "body": "Fixes #42",
+                "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "merged", "draft": false, "labels": [],
+                "merge_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "created_at": 1_700_000_110, "updated_at": 1_700_000_250, "merged_at": 1_700_000_250,
+                "comments": [{ "author": "bob", "body": "lgtm", "created_at": 1_700_000_220 }]
+            }],
+            "skip_existing": skip_existing,
+            "actor": "drover"
+        })
+    }
+
+    const IMPORT_URI: &str = "/api/v1/repos/demo/import";
+
+    fn import_app(tag: &str) -> Result<(TempBase, Arc<AnvilService>, Router)> {
+        let base = temp_base(tag);
+        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
+        svc.create_repo("demo", "staging", "test")?;
+        let (app, _) = build_router(Arc::clone(&svc));
+        Ok((base, svc, app))
+    }
+
+    fn import_with(mut payload: Value, list: &str, fields: &Value) -> Value {
+        let mut item = json!({ "number": 7, "title": "Later item", "created_at": 1, "updated_at": 2 });
+        if let (Some(item), Some(fields)) = (item.as_object_mut(), fields.as_object()) {
+            if list == "prs" {
+                item.extend([
+                    ("head_branch".into(), json!("feat/7")),
+                    ("base_branch".into(), json!("staging")),
+                ]);
+            }
+            item.extend(fields.clone());
+        }
+        if let Some(items) = payload.get_mut(list).and_then(Value::as_array_mut) {
+            items.push(item);
+        }
+        payload
+    }
+
+    fn import_one(list: &str, fields: &Value) -> Value {
+        import_with(json!({ list: [], "skip_existing": true }), list, fields)
+    }
+
+    async fn assert_import_refused(app: &Router, payload: &Value, code: StatusCode, want: &str) -> Result<()> {
+        let (status, body) = post_json(app, IMPORT_URI, payload).await?;
+        assert_eq!(status, code, "{want}: {body}");
+        assert!(error_text(&body).contains(want), "{want}: {body}");
+        Ok(())
+    }
+
+    fn assert_stored(svc: &AnvilService, issues: &[u64], prs: &[u64]) -> Result<()> {
+        let stored: Vec<_> = svc.list_issues("demo", false)?.iter().map(|i| i.number).collect();
+        assert_eq!(stored, issues);
+        let stored: Vec<_> = svc.list_prs("demo", false)?.iter().map(|p| p.number).collect();
+        assert_eq!(stored, prs);
+        for number in [42, 99] {
+            assert_eq!(svc.list_comments("demo", number)?, []);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_import_preserves_numbers_timestamps_and_skips_existing_idempotently() -> Result<()> {
+        let (_base, svc, app) = import_app("history-import")?;
+        let payload = sample_import_payload(false);
+        let counts = |new: u64, skipped: u64| {
+            json!({ "issues_imported": new, "issues_skipped": skipped, "prs_imported": new, "prs_skipped": skipped,
+                "comments_imported": new * 2 })
+        };
+        assert_eq!(post_ok(&app, IMPORT_URI, &payload).await?, counts(1, 0));
+        let events = svc.recent_events(Some("demo"), 1)?;
+        let event = events.first().map(|e| (e.kind.as_str(), e.actor.as_str(), &e.data));
+        assert_eq!(event, Some(("history.imported", "drover", &counts(1, 0))));
+
+        assert_import_refused(&app, &payload, StatusCode::BAD_REQUEST, "already has that number").await?;
+        let rerun = post_ok(&app, IMPORT_URI, &sample_import_payload(true)).await?;
+        assert_eq!(rerun, counts(0, 1));
+        for (list, number) in [("issues", 42), ("prs", 99)] {
+            let stored = get_json(&app, &format!("/api/v1/repos/demo/{list}/{number}")).await?;
+            let sent = payload.pointer(&format!("/{list}/0")).and_then(Value::as_object);
+            for (field, want) in sent.into_iter().flatten().filter(|(field, _)| *field != "comments") {
+                assert_eq!(stored.get(field), Some(want), "{list} {field}");
+            }
+            let comments = get_json(&app, &format!("/api/v1/repos/demo/issues/{number}/comments")).await?;
+            assert_eq!(comments.as_array().map(Vec::len), Some(1));
+            for field in ["author", "body", "created_at"] {
+                let want = payload.pointer(&format!("/{list}/0/comments/0/{field}"));
+                assert_eq!(comments.pointer(&format!("/0/{field}")), want, "{list} {field}");
+            }
+        }
+        assert_eq!(svc.create_issue("demo", "Next", "", &[], "test")?.number, 100);
+        post_ok(
+            &app,
+            IMPORT_URI,
+            &import_one("issues", &json!({ "number": 2_147_483_647 })),
+        )
+        .await?;
+        assert_eq!(svc.create_issue("demo", "Next", "", &[], "test")?.number, 2_147_483_648);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_import_stores_nothing_when_a_later_item_is_refused() -> Result<()> {
+        let (_base, svc, app) = import_app("history-rollback")?;
+        let too_big = 2_147_483_648_u64;
+        for (list, fields, want) in [
+            ("issues", json!({ "number": 42 }), "#42 is used twice"),
+            ("issues", json!({ "number": 99 }), "#99 is used twice"),
+            ("prs", json!({ "number": 42 }), "#42 is used twice"),
+            ("issues", json!({ "number": 0 }), "number must be"),
+            ("issues", json!({ "number": too_big }), "number must be"),
+            ("prs", json!({ "number": i64::MAX }), "number must be"),
+            ("prs", json!({ "issue": too_big }), "number must be"),
+            ("issues", json!({ "title": " " }), "`title` must not be blank"),
+            ("issues", json!({ "state": "merged" }), "`state` must be"),
+            ("prs", json!({ "state": "done" }), "`state` must be"),
+            ("issues", json!({ "closed_at": 9 }), "`closed_at`"),
+            ("prs", json!({ "merged_at": 9 }), "`merged_at`"),
+            ("prs", json!({ "state": "closed", "merge_sha": "b" }), "`merge_sha`"),
+            ("prs", json!({ "head_branch": "-x" }), "invalid branch name"),
+            ("prs", json!({ "base_branch": "main^{tree}" }), "invalid branch name"),
+        ] {
+            for skip_existing in [false, true] {
+                let payload = import_with(sample_import_payload(skip_existing), list, &fields);
+                assert_import_refused(&app, &payload, StatusCode::BAD_REQUEST, want).await?;
+            }
+        }
+        assert_stored(&svc, &[], &[])?;
+        let events = svc.recent_events(None, 50)?;
+        assert!(events.iter().all(|e| e.kind != "history.imported"));
+        let (status, _) = post_json(&app, "/api/v1/repos/ghost/import", &sample_import_payload(false)).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_import_rolls_back_on_a_number_or_open_pr_that_is_taken() -> Result<()> {
+        let (_base, svc, app) = import_app("history-taken")?;
+        let (issue, pr) = (json!({ "number": 1 }), json!({ "number": 2, "state": "OPEN" }));
+        post_ok(&app, IMPORT_URI, &import_one("issues", &issue)).await?;
+        post_ok(&app, IMPORT_URI, &import_one("prs", &pr)).await?;
+        for (list, fields, code, want) in [
+            ("prs", issue, StatusCode::BAD_REQUEST, "an issue already"),
+            ("issues", pr.clone(), StatusCode::BAD_REQUEST, "a PR already"),
+            ("prs", json!({}), StatusCode::CONFLICT, "PR demo #2 is already open"),
+        ] {
+            let payload = import_with(sample_import_payload(true), list, &fields);
+            assert_import_refused(&app, &payload, code, want).await?;
+            assert_stored(&svc, &[1], &[2])?;
+        }
+        let first = import_one("prs", &json!({ "base_branch": "main" }));
+        let pair = import_with(first, "prs", &json!({ "number": 8, "base_branch": "main" }));
+        assert_import_refused(&app, &pair, StatusCode::CONFLICT, "already open").await?;
+        assert_stored(&svc, &[1], &[2])?;
+        for fields in [
+            pr,
+            json!({ "state": "closed" }),
+            json!({ "number": 8, "base_branch": "main" }),
+        ] {
+            post_ok(&app, IMPORT_URI, &import_one("prs", &fields)).await?;
+        }
+        assert_stored(&svc, &[1], &[8, 7, 2])
+    }
+
+    #[tokio::test]
+    async fn history_import_of_an_open_pr_keeps_its_timestamps_when_listed() -> Result<()> {
+        let (base, svc, app) = import_app("history-open-head")?;
+        let work = base.join("work");
+        init_work(&work, "feat/7", &base.join("forge/demo.git").to_string_lossy())?;
+        let live = push_change(&work, "one")?;
+        let short: String = live.chars().take(8).collect();
+        let (old, upper) = ("AB".repeat(20), live.to_uppercase());
+        let sent = [
+            (json!({}), &live),
+            (json!({ "head_sha": upper }), &live),
+            (json!({ "head_sha": live, "state": "OPEN" }), &live),
+            (json!({ "head_sha": short }), &live),
+            (json!({ "head_sha": old }), &live),
+            (json!({ "head_sha": old, "state": "closed" }), &old.to_lowercase()),
+            (json!({ "head_sha": old, "head_branch": "gone" }), &old.to_lowercase()),
+        ];
+        let mut payload = json!({ "prs": [] });
+        for (number, (fields, _)) in (10..).zip(&sent) {
+            let own = json!({ "number": number, "base_branch": format!("base-{number}"), "updated_at": 1_700_000_001 });
+            payload = import_with(payload, "prs", &own);
+            let item = payload.pointer_mut(&format!("/prs/{}", number - 10));
+            if let (Some(item), Some(fields)) = (item.and_then(Value::as_object_mut), fields.as_object()) {
+                item.extend(fields.clone());
+            }
+        }
+        post_ok(&app, IMPORT_URI, &payload).await?;
+        for _ in 0..2 {
+            let listed = svc.list_prs("demo", false)?;
+            assert_eq!(listed.len(), sent.len());
+            for (pr, (fields, want)) in listed.iter().rev().zip(&sent) {
+                assert_eq!((pr.updated_at, &pr.head_sha), (1_700_000_001, *want), "{fields}");
+            }
+        }
+        assert_eq!(svc.get_pr("demo", 10)?.updated_at, 1_700_000_001);
+        let events = svc.recent_events(Some("demo"), 50)?;
+        assert!(events.iter().all(|e| e.kind != "pr.synchronize"), "{events:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_import_lists_comments_oldest_first() -> Result<()> {
+        let (_base, svc, app) = import_app("history-comment-order")?;
+        let comment = |body: &str, at: i64| json!({ "author": "a", "body": body, "created_at": at });
+        let comments = [comment("c", 20), comment("a", 10), comment("d", 20), comment("b", 15)];
+        for (list, number) in [("issues", 7), ("prs", 8)] {
+            let payload = import_one(list, &json!({ "number": number, "comments": comments }));
+            post_ok(&app, IMPORT_URI, &payload).await?;
+            let stored = svc.list_comments("demo", number)?;
+            let bodies: Vec<_> = stored.iter().map(|c| c.body.as_str()).collect();
+            assert_eq!(bodies, ["a", "b", "c", "d"], "{list}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_import_takes_over_2_mb_up_to_the_configured_limit() -> Result<()> {
+        let (_base, svc, app) = import_app("history-large")?;
+        let body = "x".repeat(3 * 1024 * 1024);
+        let payload = import_one("issues", &json!({ "body": body }));
+        let (small, _) = router_with_import_limit(Arc::clone(&svc), Some(NonZeroUsize::MIN));
+        for (app, uri) in [(&small, IMPORT_URI), (&app, "/api/v1/repos/demo/issues")] {
+            let (status, _, _) = send(app, json_request("POST", uri, &payload)?).await?;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+        }
+        assert_stored(&svc, &[], &[])?;
+        post_ok(&app, IMPORT_URI, &payload).await?;
+        assert_eq!(svc.get_issue("demo", 7)?.body.len(), body.len());
         Ok(())
     }
 }

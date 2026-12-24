@@ -1,7 +1,9 @@
+use crate::import;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, LineAnchor, PrState, PullRequest,
-    WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, ImportComment, ImportIssue, ImportPr, ImportRequest,
+    ImportSummary, Issue, IssueComment, LineAnchor, PrState, PullRequest, WebhookSub,
 };
+use crate::service::parse_issue_state;
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -236,7 +238,7 @@ impl AnvilStore {
         p: P,
         f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let rows = stmt.query_map(p, f)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -247,7 +249,11 @@ impl AnvilStore {
         p: P,
         f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>> {
-        Ok(self.conn.query_row(sql, p, f).optional()?)
+        Ok(self.conn.prepare_cached(sql)?.query_row(p, f).optional()?)
+    }
+
+    fn execute_cached<P: rusqlite::Params>(&self, sql: &str, p: P) -> Result<usize> {
+        Ok(self.conn.prepare_cached(sql)?.execute(p)?)
     }
 
     pub(crate) fn get_repo_stats(&self, repo: &str, sha: &str, version: u32) -> Result<Option<(String, i64)>> {
@@ -315,7 +321,10 @@ impl AnvilStore {
             params![repo],
             |r| r.get(0),
         )?;
-        Ok(u64::try_from(max_n + 1).unwrap_or(1))
+        let next = max_n
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("{repo} has no issue or PR number left after {max_n}"))?;
+        Ok(u64::try_from(next)?)
     }
 
     pub(crate) fn all_repo_counts(&self) -> Result<HashMap<String, (u64, u64)>> {
@@ -487,6 +496,133 @@ impl AnvilStore {
         let sql = format!("{PR_SELECT} WHERE repo = ?1 AND number = ?2");
         self.query_opt(&sql, params![repo, i64::try_from(number)?], row_to_pr)?
             .ok_or_else(|| anyhow!("PR {repo} #{number} not found"))
+    }
+
+    /// Validate the whole request, then import it in one transaction: either every item is stored or none is.
+    pub fn import_history(&self, repo: &str, req: &ImportRequest) -> Result<ImportSummary> {
+        import::validate(req)?;
+        self.with_write_tx(|| {
+            let mut summary = ImportSummary::default();
+            for item in &req.issues {
+                self.import_one_issue(repo, item, req.skip_existing, &mut summary)?;
+            }
+            for item in &req.prs {
+                self.import_one_pr(repo, item, req.skip_existing, &mut summary)?;
+            }
+            Ok(summary)
+        })
+    }
+
+    fn already_imported(&self, repo: &str, kind: &str, num: i64, skip_existing: bool) -> Result<bool> {
+        let taken_by: Option<String> = self.query_opt(
+            "SELECT kind FROM (
+               SELECT 'issue' AS kind FROM issues WHERE repo = ?1 AND number = ?2
+               UNION ALL
+               SELECT 'PR' AS kind FROM prs WHERE repo = ?1 AND number = ?2
+             ) ORDER BY kind = ?3 DESC LIMIT 1",
+            params![repo, num, kind],
+            |r| r.get(0),
+        )?;
+        let Some(taken_by) = taken_by else {
+            return Ok(false);
+        };
+        let article = if taken_by == "issue" { "an" } else { "a" };
+        anyhow::ensure!(
+            skip_existing && taken_by == kind,
+            "cannot import {kind} {repo} #{num}: {article} {taken_by} already has that number"
+        );
+        Ok(true)
+    }
+
+    fn insert_imported_comments(&self, repo: &str, num: i64, comments: &[ImportComment]) -> Result<usize> {
+        let mut oldest_first: Vec<_> = comments.iter().collect();
+        oldest_first.sort_by_key(|c| c.created_at);
+        for c in oldest_first {
+            self.execute_cached(
+                "INSERT INTO issue_comments (repo, number, author, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![repo, num, &c.author, &c.body, c.created_at],
+            )?;
+        }
+        Ok(comments.len())
+    }
+
+    fn import_one_issue(
+        &self,
+        repo: &str,
+        item: &ImportIssue,
+        skip_existing: bool,
+        summary: &mut ImportSummary,
+    ) -> Result<()> {
+        let num = i64::try_from(item.number)?;
+        if self.already_imported(repo, "issue", num, skip_existing)? {
+            summary.issues_skipped += 1;
+            return Ok(());
+        }
+        let state = parse_issue_state(&item.state)?;
+        let labels_json = serde_json::to_string(&item.labels)?;
+        self.execute_cached(
+            "INSERT INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                repo,
+                num,
+                &item.title,
+                &item.body,
+                state,
+                labels_json,
+                item.created_at,
+                item.updated_at,
+                item.closed_at
+            ],
+        )?;
+        summary.issues_imported += 1;
+        summary.comments_imported += self.insert_imported_comments(repo, num, &item.comments)?;
+        Ok(())
+    }
+
+    fn import_one_pr(
+        &self,
+        repo: &str,
+        item: &ImportPr,
+        skip_existing: bool,
+        summary: &mut ImportSummary,
+    ) -> Result<()> {
+        let num = i64::try_from(item.number)?;
+        if self.already_imported(repo, "PR", num, skip_existing)? {
+            summary.prs_skipped += 1;
+            return Ok(());
+        }
+        let state = import::parse_pr_state(&item.state)?;
+        let (head, base) = (&item.head_branch, &item.base_branch);
+        if state == "open" && !self.open_prs_between(repo, head, base)?.is_empty() {
+            return Err(self.duplicate_pr_error(repo, head, base)?);
+        }
+        let labels_json = serde_json::to_string(&item.labels)?;
+        self.execute_cached(
+            "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                repo,
+                num,
+                item.issue.map(i64::try_from).transpose()?,
+                head,
+                base,
+                &item.title,
+                &item.body,
+                &item.head_sha,
+                state,
+                labels_json,
+                &item.merge_sha,
+                item.created_at,
+                item.updated_at,
+                item.merged_at,
+                i64::from(item.draft)
+            ],
+        )?;
+        summary.prs_imported += 1;
+        summary.comments_imported += self.insert_imported_comments(repo, num, &item.comments)?;
+        Ok(())
     }
 
     #[allow(
@@ -967,6 +1103,17 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ForgeEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbering_stops_with_an_error_when_no_number_is_left() -> Result<()> {
+        let store = AnvilStore::open_memory()?;
+        store.create_issue("demo", "First", "", &[])?;
+        store.conn.execute("UPDATE issues SET number = ?1", [i64::MAX])?;
+        let err = failed(store.create_issue("demo", "Next", "", &[]))?;
+        assert!(err.to_string().contains("no issue or PR number left"), "{err}");
+        assert_eq!(store.list_issues("demo", false)?.len(), 1);
+        Ok(())
+    }
 
     const LEGACY_PROTECTION: &str = "CREATE TABLE repo_protection (
           repo TEXT PRIMARY KEY,

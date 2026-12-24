@@ -143,6 +143,71 @@ curl -s -X POST http://127.0.0.1:7781/api/v1/repos/demo/prs \
   -d '{"head_branch":"feature/utc","base_branch":"staging","title":"Parse dates in UTC","body":"Fixes #1"}'
 ```
 
+## History import
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/repos/{repo}/import` | `{"issues"?, "prs"?, "skip_existing"?, "actor"?}` | the counts below |
+
+For a one-time move from another forge: it stores issues, pull requests and their comments with their original numbers,
+states, labels and timestamps. The import is all or nothing: if one item is refused, nothing is stored. Create the repo
+first, and push its branches before you import open PRs.
+
+| Item | Required | Optional |
+| --- | --- | --- |
+| `issues[]` | `number`, `title`, `created_at`, `updated_at` | `body`, `state` (`open`), `labels`, `closed_at`, `comments` |
+| `prs[]` | `number`, `title`, `head_branch`, `base_branch`, `created_at`, `updated_at` | `body`, `state` (`open`), `draft`, `labels`, `issue`, `head_sha`, `merge_sha`, `merged_at`, `comments` |
+| `comments[]` | `author`, `body`, `created_at` | |
+
+- Every timestamp is a whole number of **seconds** since the Unix epoch, not milliseconds.
+- `number` and a PR's `issue` are from 1 to 2147483647. Issues and PRs share one number sequence, so a number can be used
+  once in a payload, and an issue cannot take a PR's number or the reverse. New issues and PRs continue after the highest
+  number. A PR's `issue` is stored as given, even if the repo has no such issue.
+- `state` is `open` or `closed`, and for a PR also `merged`, in any case and stored lowercase. `closed_at` is only for a
+  closed issue; `merged_at` and `merge_sha` are only for a merged PR. They may be left out there. GitHub also gives open
+  PRs a `merge_commit_sha`: do not send it.
+- An issue `title` must not be blank, and both branches must be valid branch names. The branches need not exist.
+- For an open PR whose `head_branch` is in the repo, `head_sha` is read from that branch and the value you send is not
+  used, so its timestamps stay as sent. For any other PR it is stored as sent, in lowercase. If you push the branch of an
+  open PR only after the import, the PR can look moved: that sets `updated_at` and logs `pr.synchronize`.
+- The comments of one item may be in any order; they are stored oldest `created_at` first.
+- An open PR counts for the rule of one open PR per `head_branch` and `base_branch` pair.
+
+By default a number that is already in the repo is refused. With `"skip_existing": true`, an issue whose number is already
+an issue, or a PR whose number is already a PR, is left exactly as it is and counted as skipped, so a repeated import adds
+nothing twice. **Changed fields and new comments of a skipped item are dropped.** The payload must still be valid.
+
+```json
+{ "issues_imported": 1, "issues_skipped": 0, "prs_imported": 1, "prs_skipped": 0, "comments_imported": 2 }
+```
+
+| Status | When |
+| --- | --- |
+| `400` | an invalid field, a number used twice, or a number already in the repo; also JSON that cannot be parsed |
+| `404` | the repo does not exist |
+| `409` | an open PR for the same head and base branch exists, in the repo or earlier in the payload |
+| `413` | the body is over the size limit |
+| `422` | a required field is missing or has the wrong type |
+
+`413`, `422` and the `400` for JSON that cannot be parsed have a plain text body instead of `{"error"}`. The body may be up
+to 128 MiB; [`--import-limit-mb`](commands.md#serving) changes that. Other `/api/v1` routes keep a 2 MB limit. A large
+import [blocks other work](commands.md#serving) while it is stored.
+
+A successful import logs one `history.imported` event whose data is the counts, also when everything was skipped. Its items
+log no events of their own.
+
+```sh
+curl -s -X POST http://127.0.0.1:7781/api/v1/repos/demo/import -H 'Content-Type: application/json' -d '{
+  "skip_existing": true,
+  "issues": [{ "number": 42, "title": "Dates are off by one", "state": "closed", "labels": ["bug"],
+    "created_at": 1700000100, "updated_at": 1700000300, "closed_at": 1700000300,
+    "comments": [{ "author": "alice", "body": "Seen in UTC+7", "created_at": 1700000150 }] }],
+  "prs": [{ "number": 43, "issue": 42, "title": "Parse dates in UTC", "state": "merged",
+    "head_branch": "feature/utc", "base_branch": "main", "created_at": 1700000200, "updated_at": 1700000300,
+    "merged_at": 1700000300 }]
+}'
+```
+
 ## Mirrors
 
 | Method | Path | Body | Returns |
@@ -188,7 +253,7 @@ keep-alive every 15 seconds. It carries no payload: on a tick, re-read what you 
 
 Event kinds: `repo.created`, `repo.protection`, `repo.owner_token_rotated`, `repo.mirrored`, `issue.opened`,
 `issue.updated`, `issue.commented`, `pr.opened`, `pr.edited`, `pr.closed`, `pr.reopened`, `pr.close_failed`,
-`pr.synchronize`, `pr.merged`, `pr.commented`, `check.updated`.
+`pr.synchronize`, `pr.merged`, `pr.commented`, `check.updated`, `history.imported`.
 
 ## Webhooks
 

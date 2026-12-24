@@ -160,3 +160,84 @@ pub struct HookReport {
     pub installed: bool,
     pub error: Option<String>,
 }
+
+/// One historical comment imported alongside an issue or pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
+/// One historical issue to import with preserved number, state, labels, and timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportIssue {
+    pub number: u64,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default = "default_open_state")]
+    pub state: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub closed_at: Option<i64>,
+    #[serde(default)]
+    pub comments: Vec<ImportComment>,
+}
+
+/// One historical pull request to import with preserved number, state, metadata, and timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportPr {
+    pub number: u64,
+    #[serde(default)]
+    pub issue: Option<u64>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default = "default_open_state")]
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub merge_sha: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub merged_at: Option<i64>,
+    #[serde(default)]
+    pub comments: Vec<ImportComment>,
+}
+
+/// Bulk history import payload accepted by `POST /api/v1/repos/{repo}/import`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRequest {
+    #[serde(default)]
+    pub issues: Vec<ImportIssue>,
+    #[serde(default)]
+    pub prs: Vec<ImportPr>,
+    #[serde(default)]
+    pub skip_existing: bool,
+}
+
+/// Counts returned after importing issue and PR history into Anvil.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    pub issues_imported: usize,
+    pub issues_skipped: usize,
+    pub prs_imported: usize,
+    pub prs_skipped: usize,
+    pub comments_imported: usize,
+}
+
+fn default_open_state() -> String {
+    "open".into()
+}

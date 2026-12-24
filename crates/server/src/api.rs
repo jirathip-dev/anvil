@@ -1,10 +1,11 @@
 use anvil_core::browse::BrowseError;
 use anvil_core::model::{
-    BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
+    BranchProtection, CheckRun, ForgeEvent, ImportIssue, ImportPr, ImportRequest, ImportSummary, Issue, IssueComment,
+    PullRequest, RepoInfo, WebhookSub,
 };
 use anvil_core::protect::{WeakeningRefused, OWNER_TOKEN_HEADER};
 use anvil_core::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError, ProtectionChange};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -60,7 +61,7 @@ impl IntoResponse for ApiError {
 
 type ApiJson<T> = Result<Json<T>, ApiError>;
 
-pub(crate) fn router() -> Router<AppState> {
+pub(crate) fn router(import_limit: usize) -> Router<AppState> {
     let repo_routes = Router::new()
         .route("/protection", get(protection_get).patch(protection_update))
         .route("/issues", get(issues_list).post(issue_create))
@@ -73,7 +74,11 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/prs/{number}/merge", post(pr_merge))
         .route("/prs/{number}/merge-reviewed", post(pr_merge_reviewed))
         .route("/checks/{sha}", get(checks_list).post(check_set))
-        .route("/mirror", post(mirror_push));
+        .route("/mirror", post(mirror_push))
+        .route(
+            "/import",
+            post(history_import).layer(DefaultBodyLimit::max(import_limit)),
+        );
 
     Router::new().nest(
         "/api/v1",
@@ -282,6 +287,31 @@ async fn issue_create(
 ) -> ApiJson<Issue> {
     let actor = b.actor.as_deref().unwrap_or("http");
     notify_json(&st, st.service.create_issue(&repo, &b.title, &b.body, &b.labels, actor))
+}
+
+#[derive(Deserialize)]
+struct HistoryImportBody {
+    #[serde(default)]
+    issues: Vec<ImportIssue>,
+    #[serde(default)]
+    prs: Vec<ImportPr>,
+    #[serde(default)]
+    skip_existing: bool,
+    actor: Option<String>,
+}
+
+async fn history_import(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Json(b): Json<HistoryImportBody>,
+) -> ApiJson<ImportSummary> {
+    let actor = actor_or_http(b.actor);
+    let req = ImportRequest {
+        issues: b.issues,
+        prs: b.prs,
+        skip_existing: b.skip_existing,
+    };
+    blocking_notify(&st, move |svc| svc.import_history(&repo, req, &actor)).await
 }
 
 #[derive(Deserialize)]

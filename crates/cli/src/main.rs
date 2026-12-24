@@ -8,6 +8,7 @@ use anvil_core::model::PullRequest;
 use anvil_core::{default_db_path, default_forge_dir, AnvilService};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -82,6 +83,9 @@ struct ListenArgs {
     )]
     #[arg(long = "allowed-host", value_name = "HOST[:PORT]")]
     allowed_hosts: Vec<anvil_server::AllowedHost>,
+    #[arg(help = "Largest history import (`POST .../import`) to accept, in MiB [default: 128]")]
+    #[arg(long, value_name = "MIB")]
+    import_limit_mb: Option<NonZeroUsize>,
 }
 
 #[derive(clap::Args)]
@@ -541,7 +545,7 @@ async fn run_serve(svc: Arc<AnvilService>, listen: &ListenArgs, ui_dir: Option<P
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     });
-    anvil_server::serve(svc, &listen.bind, &listen.allowed_hosts, ui_dir).await
+    anvil_server::serve(svc, &listen.bind, &listen.allowed_hosts, ui_dir, listen.import_limit_mb).await
 }
 
 fn self_update(args: SelfUpdateArgs) -> Result<()> {
@@ -588,8 +592,15 @@ fn self_update(args: SelfUpdateArgs) -> Result<()> {
 
 fn timer_cmd(sub: &TimerCmd, forge_dir: Option<PathBuf>, db: Option<PathBuf>, json: bool) -> Result<()> {
     let (TimerCmd::Install { listen, .. } | TimerCmd::Status { listen }) = sub;
-    let ListenArgs { bind, allowed_hosts } = listen.clone();
-    let args = timer::ServeArgs::absolute(bind, allowed_hosts, forge_dir, db)?;
+    let ListenArgs {
+        bind,
+        allowed_hosts,
+        import_limit_mb,
+    } = listen.clone();
+    let args = timer::ServeArgs {
+        import_limit_mb,
+        ..timer::ServeArgs::absolute(bind, allowed_hosts, forge_dir, db)?
+    };
     let service = timer::host_service(&args)?;
     match sub {
         TimerCmd::Install { force, .. } => println!("{}", timer::install(&service, *force)?),
