@@ -245,8 +245,61 @@ mod tests {
                 assert_contained(&h, &uri);
             }
         }
+        Ok(())
+    }
+
+    const FEATURE_ROUTES: [(&str, &[&str]); 10] = [
+        ("repos", &["repos"]),
+        ("issues", &["repos/demo/issues"]),
+        ("prs", &["repos/demo/prs"]),
+        ("checks", &["repos/demo/checks/{sha}"]),
+        ("events", &["events"]),
+        ("stream", &["stream"]),
+        (
+            "browse",
+            &[
+                "repos/demo/branches",
+                "repos/demo/tree/main",
+                "repos/demo/blob/main/README.md",
+                "repos/demo/commits/main",
+                "repos/demo/commit/{sha}",
+                "repos/demo/compare/main...drover/issue-3",
+                "repos/demo/search?q=hi",
+            ],
+        ),
+        ("protection", &["repos/demo/protection"]),
+        ("stats", &["repos/demo/stats", "repos/demo/stats/main"]),
+        ("raw", &["repos/demo/raw/main/README.md"]),
+    ];
+
+    #[tokio::test]
+    async fn health_lists_features_that_all_have_working_routes() -> Result<()> {
+        let (base, _, app) = seeded_app("health-features")?;
+        let sha = git(&base.join("work"), &["rev-parse", "main"])?;
         let health = get_json(&app, "/api/v1/health").await?;
-        assert_eq!(health.pointer("/features"), Some(&json!(["raw"])));
+        assert_eq!(
+            health.pointer("/features"),
+            Some(&json!(FEATURE_ROUTES.map(|(name, _)| name)))
+        );
+        for (name, paths) in FEATURE_ROUTES {
+            for path in paths {
+                let uri = format!("/api/v1/{}", path.replace("{sha}", &sha));
+                let resp = app.clone().oneshot(Request::get(&uri).body(Body::empty())?).await?;
+                assert_eq!(resp.status(), StatusCode::OK, "{name}: {uri}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_without_features_is_unchanged_for_older_clients() -> Result<()> {
+        let base = temp_base("health-old");
+        let svc = Arc::new(AnvilService::open_memory(base.join("forge"))?);
+        let (app, _) = build_router(svc);
+        let mut health = get_json(&app, "/api/v1/health").await?;
+        let features = health.as_object_mut().and_then(|fields| fields.remove("features"));
+        assert!(features.is_some());
+        assert_eq!(health, json!({ "ok": true, "service": "anvil" }));
         Ok(())
     }
 

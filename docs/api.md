@@ -39,7 +39,7 @@ Gzipped request bodies (`Content-Encoding: gzip`) and Git protocol v2 (`Git-Prot
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/health` | | `{"ok": true, "service": "anvil", "features": ["raw"]}` |
+| `GET` | `/api/v1/health` | | `{"ok": true, "service": "anvil", "features": ["repos", ...]}` |
 | `GET` | `/api/v1/repos` | | repos with default branch and open issue/PR counts |
 | `POST` | `/api/v1/repos` | `{"name", "default_branch"?}` | the new repo |
 | `GET` | `/api/v1/repos/{repo}/protection` | | protection settings |
@@ -238,8 +238,22 @@ A ref that contains `/` (`feature/utc`) is matched against the repo's branches a
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`, so an SVG opened directly cannot run
 script on the forge's origin.
 
-`features` in `/api/v1/health` lists optional routes. A server without `raw` there, or without `features`, is too old to
-have the `raw` route.
+## Features
+
+`features` in `/api/v1/health` lists what this server supports, so a client does not have to probe slow routes. The answer
+is fixed for a build and reads neither git nor the database.
+
+| Feature | Routes |
+| --- | --- |
+| `repos`, `issues`, `prs`, `checks` | the repository, issue, pull request and check routes above |
+| `events`, `stream` | `/api/v1/events` and `/api/v1/stream` |
+| `browse` | `branches`, `tree`, `blob`, `commits`, `commit`, `compare` and `search` |
+| `protection` | `/api/v1/repos/{repo}/protection` |
+| `stats` | `/api/v1/repos/{repo}/stats[/{ref}]` |
+| `raw` | `/api/v1/repos/{repo}/raw/{ref}/{path}` |
+
+A name that is missing means the server does not have those routes. A server without `features` is older than this list, so
+probe it instead.
 
 ## Events and the stream
 

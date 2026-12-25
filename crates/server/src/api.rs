@@ -61,6 +61,19 @@ impl IntoResponse for ApiError {
 
 type ApiJson<T> = Result<Json<T>, ApiError>;
 
+const FEATURES: [&str; 10] = [
+    "repos",
+    "issues",
+    "prs",
+    "checks",
+    "events",
+    "stream",
+    "browse",
+    "protection",
+    "stats",
+    "raw",
+];
+
 pub(crate) fn router(import_limit: usize) -> Router<AppState> {
     let repo_routes = Router::new()
         .route("/protection", get(protection_get).patch(protection_update))
@@ -182,7 +195,7 @@ fn actor_or_http(actor: Option<String>) -> String {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "anvil", "features": ["raw"] }))
+    Json(json!({ "ok": true, "service": "anvil", "features": FEATURES }))
 }
 
 async fn repos_list(State(st): State<AppState>) -> ApiJson<Vec<RepoInfo>> {
