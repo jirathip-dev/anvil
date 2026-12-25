@@ -115,7 +115,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> 
     headers.get(name)?.to_str().ok()
 }
 
-async fn output_with_input(mut cmd: Command, input: Bytes) -> std::io::Result<Output> {
+pub(crate) async fn output_with_input(mut cmd: Command, input: Bytes) -> std::io::Result<Output> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -11,6 +11,10 @@
 
 With `--ui-dir`, any other path serves the web UI.
 
+A request with `Accept-Encoding: gzip` gets text, script, WebAssembly, SVG and font files of the web UI from 1 KiB, and
+JSON answers to a `GET` under `/api/v1` from 32 KiB, with `Content-Encoding: gzip`. Each UI file has a separate `ETag` for
+its plain and its gzipped form. `/git/` and `/mcp` answers are never compressed by anvil.
+
 The REST API and git routes have **no authentication**: bind anvil to `127.0.0.1` or a private network you
 trust, never to a public interface ([SECURITY.md](../SECURITY.md)). Writes accept an optional `"actor"` field that
 is recorded on the event log (default `http`). Errors come back as `{"error": "..."}` with a 4xx or 5xx status.

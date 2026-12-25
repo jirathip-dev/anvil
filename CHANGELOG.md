@@ -72,6 +72,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Gzip the web UI's files and large JSON answers for clients that accept it, so the first load is quick on a phone: the
+  1.8 MB `anvil_web_bg.wasm` is sent as 0.7 MB. Each content is compressed once with the system `gzip` and kept in memory;
+  `/git/` answers are unchanged (#141).
 - `POST /api/v1/repos/{repo}/import` imports issues, pull requests and comments from another forge in one transaction, with
   their original numbers, states, labels and timestamps. `skip_existing` makes a repeated import safe. The body may be up to
   128 MiB; `--import-limit-mb` on `anvil serve` and `anvil timer install` changes that (#129).

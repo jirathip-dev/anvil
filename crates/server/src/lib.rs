@@ -7,12 +7,14 @@ mod api;
 mod browse;
 mod git_http;
 mod guard;
+mod gzip;
 pub mod mcp;
 mod ui;
 
 use anvil_core::AnvilService;
 use anyhow::Result;
 use api::AppState;
+use axum::middleware::from_fn_with_state;
 use axum::Router;
 pub use guard::AllowedHost;
 use std::net::SocketAddr;
@@ -38,6 +40,10 @@ fn router_with_import_limit(
     let router = Router::new()
         .merge(api::router(import_limit))
         .merge(browse::router())
+        .route_layer(from_fn_with_state(
+            Arc::<gzip::GzipCache>::default(),
+            gzip::compress_json,
+        ))
         .merge(git_http::router())
         .merge(mcp::router())
         .with_state(state);
@@ -544,6 +550,127 @@ mod tests {
 
         ui_expect(&app, BUNDLE, Some(&format!("\"a,*,b\", {etag}")), UNCHANGED).await?;
 
+        Ok(())
+    }
+
+    async fn get_with(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>)> {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (name, value) in extra {
+            req = req.header(*name, *value);
+        }
+        send(app, req.body(Body::empty())?).await
+    }
+
+    async fn gunzip(bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let mut cmd = tokio::process::Command::new("gzip");
+        cmd.arg("-dc");
+        let out = git_http::output_with_input(cmd, bytes.into()).await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "gzip -dc: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(out.stdout)
+    }
+
+    const GZIP: (&str, &str) = ("accept-encoding", "gzip, deflate, br");
+
+    #[tokio::test]
+    async fn ui_files_are_gzipped_when_accepted_and_revalidate_per_variant() -> Result<()> {
+        let (_base, ui_dir, app) = ui_app("ui-gzip")?;
+        let wasm = b"\0asm\x01\0\0\0 anvil".repeat(4000);
+        std::fs::write(ui_dir.join("@/app.wasm"), &wasm)?;
+        let uri = "/@/app.wasm";
+
+        let (_, plain, body) = get(&app, uri).await?;
+        assert_eq!(body, wasm);
+        assert_eq!(header(&plain, "content-encoding"), None);
+        assert_eq!(header(&plain, "vary"), Some("accept-encoding"));
+
+        let (status, gzipped, body) = get_with(&app, "GET", uri, &[GZIP]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header(&gzipped, "content-encoding"), Some("gzip"));
+        assert_eq!(header(&gzipped, "content-type"), Some("application/wasm"));
+        assert_eq!(header(&gzipped, "vary"), Some("accept-encoding"));
+        assert!(body.len() < wasm.len());
+        let sent = body.len().to_string();
+        assert_eq!(gunzip(body).await?, wasm);
+
+        let (_, head, body) = get_with(&app, "HEAD", uri, &[GZIP]).await?;
+        assert_eq!(body, b"");
+        assert_eq!(header(&head, "content-length"), Some(sent.as_str()));
+        assert_eq!(header(&head, "content-encoding"), Some("gzip"));
+
+        let (plain_tag, gzip_tag) = (etag_of(&plain)?, etag_of(&gzipped)?);
+        assert_ne!(plain_tag, gzip_tag);
+        let identity = ("accept-encoding", "identity");
+        for (encoding, tag, want) in [
+            (identity, &plain_tag, StatusCode::NOT_MODIFIED),
+            (GZIP, &gzip_tag, StatusCode::NOT_MODIFIED),
+            (identity, &gzip_tag, StatusCode::OK),
+            (GZIP, &plain_tag, StatusCode::OK),
+        ] {
+            let (status, h, body) = get_with(&app, "GET", uri, &[encoding, ("if-none-match", tag)]).await?;
+            assert_eq!(status, want, "{encoding:?} {tag}");
+            assert_eq!(header(&h, "vary"), Some("accept-encoding"));
+            if want == StatusCode::NOT_MODIFIED {
+                assert_eq!(body, b"");
+                assert_eq!(header(&h, "etag"), Some(tag.as_str()));
+                assert_eq!(header(&h, "content-encoding"), None);
+            }
+        }
+
+        std::fs::write(ui_dir.join("@/app.wasm"), b"\0asm v2".repeat(4000))?;
+        let (status, _, body) = get_with(&app, "GET", uri, &[GZIP, ("if-none-match", &gzip_tag)]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(gunzip(body).await?, b"\0asm v2".repeat(4000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ui_images_and_tiny_files_stay_plain() -> Result<()> {
+        let (_base, ui_dir, app) = ui_app("ui-gzip-skip")?;
+        std::fs::write(ui_dir.join("@/icon.png"), "p".repeat(4000))?;
+        for (uri, vary) in [("/@/icon.png", None), ("/@/bundle.js", Some("accept-encoding"))] {
+            let (status, h, _) = get_with(&app, "GET", uri, &[GZIP]).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(header(&h, "content-encoding"), None, "{uri}");
+            assert_eq!(header(&h, "vary"), vary, "{uri}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_json_answers_are_gzipped_and_git_is_left_alone() -> Result<()> {
+        let (_base, svc, app) = seeded_app("json-gzip")?;
+        svc.create_issue("demo", "big", &"phone ".repeat(20_000), &[], "test")?;
+        svc.create_issue("demo", "small", "", &[], "test")?;
+
+        let uri = "/api/v1/repos/demo/issues/1";
+        let (_, h, plain) = get(&app, uri).await?;
+        assert_eq!(header(&h, "content-encoding"), None);
+        assert_eq!(header(&h, "vary"), Some("accept-encoding"));
+        let (status, h, body) = get_with(&app, "GET", uri, &[GZIP]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header(&h, "content-encoding"), Some("gzip"));
+        assert_eq!(header(&h, "content-type"), Some("application/json"));
+        assert_eq!(header(&h, "content-length"), Some(body.len().to_string().as_str()));
+        assert!(body.len() < plain.len());
+        assert_eq!(gunzip(body).await?, plain);
+
+        let (_, h, _) = get_with(&app, "GET", "/api/v1/repos/demo/issues/2", &[GZIP]).await?;
+        assert_eq!(header(&h, "content-encoding"), None);
+
+        let refs = "/git/demo.git/info/refs?service=git-upload-pack";
+        let (_, plain_headers, plain) = get(&app, refs).await?;
+        let (status, h, body) = get_with(&app, "GET", refs, &[GZIP]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((h, body), (plain_headers, plain));
         Ok(())
     }
 

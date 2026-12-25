@@ -176,6 +176,10 @@ anvil mcp                     # MCP over stdio
 `ANVIL_UI_DIR`) it also serves a single-page app from that directory, falling back to its `index.html`; API, git
 and MCP routes win.
 
+Browsers get the UI's files and large JSON answers [gzipped](api.md#http-api). `serve` runs the system's `gzip` once for each
+content and keeps the result in memory (up to 32 MiB each for files and JSON), so replacing a UI file needs no restart.
+Without a `gzip` on the `PATH`, everything is sent uncompressed.
+
 `serve` answers only to its bound address and to `127.0.0.1`, `localhost` and `[::1]` with the bound port
 ([why](../SECURITY.md#network-localhost-or-a-private-network-only)). To open it under another name or IP, such as a
 tailnet name, a `tailscale serve` proxy or a UI dev server, pass `--allowed-host` once for each. `HOST:PORT` allows that

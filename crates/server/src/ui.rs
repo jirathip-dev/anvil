@@ -1,4 +1,5 @@
-use axum::body::Body;
+use crate::gzip::{self, GzipCache};
+use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -7,12 +8,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
+const MIN_GZIP: usize = 1024;
+
+struct Ui {
+    root: PathBuf,
+    gzip: GzipCache,
+}
 
 pub(crate) fn attach(router: Router, ui_dir: PathBuf) -> Router {
-    let root = Arc::new(ui_dir);
+    let ui = Arc::new(Ui {
+        root: ui_dir,
+        gzip: GzipCache::default(),
+    });
     router.fallback(move |req: Request<Body>| {
-        let root = Arc::clone(&root);
-        async move { serve(&root, req.method(), req.uri().path(), req.headers()).await }
+        let ui = Arc::clone(&ui);
+        async move { serve(&ui, req.method(), req.uri().path(), req.headers()).await }
     })
 }
 
@@ -90,6 +100,19 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
+fn is_compressible(ctype: &str) -> bool {
+    ctype.starts_with("text/")
+        || [
+            "application/json",
+            "application/manifest+json",
+            "application/wasm",
+            "font/otf",
+            "font/ttf",
+            "image/svg+xml",
+        ]
+        .contains(&ctype)
+}
+
 fn read_inside(root: &Path, candidate: &Path) -> Option<Vec<u8>> {
     let real_root = root.canonicalize().ok()?;
     let real = candidate.canonicalize().ok()?;
@@ -99,7 +122,7 @@ fn read_inside(root: &Path, candidate: &Path) -> Option<Vec<u8>> {
     std::fs::read(real).ok()
 }
 
-fn content_etag(bytes: &[u8]) -> String {
+pub(crate) fn content_etag(bytes: &[u8]) -> String {
     const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
     let mut hash = OFFSET_BASIS;
@@ -108,6 +131,10 @@ fn content_etag(bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(PRIME);
     }
     format!("\"{:x}-{hash:032x}\"", bytes.len())
+}
+
+fn gzip_etag(etag: &str) -> String {
+    format!("{}-gz\"", etag.strip_suffix('"').unwrap_or(etag))
 }
 
 fn etag_opaque_value(tag: &str) -> Option<&str> {
@@ -181,15 +208,9 @@ fn not_modified(etag: &str) -> Response {
     resp
 }
 
-fn with_headers(
-    status: StatusCode,
-    ctype: &'static str,
-    body: Vec<u8>,
-    etag: Option<&str>,
-    head_only: bool,
-) -> Response {
+fn with_headers(status: StatusCode, ctype: &'static str, body: Bytes, etag: Option<&str>, head_only: bool) -> Response {
     let len = body.len();
-    let payload = if head_only { Vec::new() } else { body };
+    let payload = if head_only { Bytes::new() } else { body };
     let mut resp = (status, payload).into_response();
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
@@ -207,7 +228,7 @@ fn with_headers(
     resp
 }
 
-async fn serve(root: &Arc<PathBuf>, method: &Method, url_path: &str, headers: &HeaderMap) -> Response {
+async fn serve(ui: &Arc<Ui>, method: &Method, url_path: &str, headers: &HeaderMap) -> Response {
     if is_backend_path(url_path) {
         return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "not found" }))).into_response();
     }
@@ -215,34 +236,53 @@ async fn serve(root: &Arc<PathBuf>, method: &Method, url_path: &str, headers: &H
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let head_only = method == Method::HEAD;
-    let root = Arc::clone(root);
+    let files = Arc::clone(ui);
     let url_path = url_path.to_string();
     let found = tokio::task::spawn_blocking(move || {
-        if let Some(p) = asset_path(&root, &url_path) {
-            if let Some(bytes) = read_inside(&root, &p) {
-                let etag = content_etag(&bytes);
-                return Some((content_type(&p), bytes, etag));
-            }
-        }
-        read_inside(&root, &root.join("index.html")).map(|b| {
-            let etag = content_etag(&b);
-            ("text/html; charset=utf-8", b, etag)
-        })
+        let root = &files.root;
+        let asset = asset_path(root, &url_path).and_then(|p| Some((content_type(&p), read_inside(root, &p)?)));
+        let (ctype, bytes) =
+            asset.or_else(|| Some(("text/html; charset=utf-8", read_inside(root, &root.join("index.html"))?)))?;
+        let etag = content_etag(&bytes);
+        Some((ctype, Bytes::from(bytes), etag))
     })
     .await
     .ok()
     .flatten();
-    match found {
-        Some((_, _, etag)) if if_none_match_matches(headers, &etag) => not_modified(&etag),
-        Some((ctype, bytes, etag)) => with_headers(StatusCode::OK, ctype, bytes, Some(&etag), head_only),
-        None => with_headers(
+    let Some((ctype, plain, etag)) = found else {
+        return with_headers(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
-            b"anvil: ui index.html not found".to_vec(),
+            Bytes::from_static(b"anvil: ui index.html not found"),
             None,
             head_only,
-        ),
+        );
+    };
+    let compressible = is_compressible(ctype);
+    let respond = |etag: &str, body: Bytes, gzipped: bool| {
+        let unchanged = if_none_match_matches(headers, etag);
+        let mut resp = if unchanged {
+            not_modified(etag)
+        } else {
+            with_headers(StatusCode::OK, ctype, body, Some(etag), head_only)
+        };
+        if compressible {
+            gzip::mark_variant(resp.headers_mut(), gzipped && !unchanged);
+        }
+        resp
+    };
+    if compressible && plain.len() >= MIN_GZIP && gzip::accepted(headers) {
+        let gzip_tag = gzip_etag(&etag);
+        let gzipped = if if_none_match_matches(headers, &gzip_tag) {
+            Some(Bytes::new())
+        } else {
+            ui.gzip.compress(&etag, &plain).await
+        };
+        if let Some(body) = gzipped {
+            return respond(&gzip_tag, body, true);
+        }
     }
+    respond(&etag, plain, false)
 }
 
 #[cfg(test)]
@@ -349,5 +389,27 @@ mod tests {
             headers.append(header::IF_NONE_MATCH, v);
         }
         assert!(if_none_match_matches(&headers, &etag));
+    }
+
+    #[tokio::test]
+    async fn without_a_gzip_program_the_plain_file_and_its_304_are_served() -> anyhow::Result<()> {
+        let base = crate::test_support::temp_base("ui-no-gzip");
+        std::fs::create_dir_all(&*base)?;
+        std::fs::write(base.join("app.js"), "a".repeat(4096))?;
+        let ui = Arc::new(Ui {
+            root: base.to_path_buf(),
+            gzip: GzipCache::new("anvil-no-such-gzip", 1024 * 1024),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+        let resp = serve(&ui, &Method::GET, "/app.js", &headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_ENCODING), None);
+        let etag = resp.headers().get(header::ETAG).cloned();
+        headers.insert(header::IF_NONE_MATCH, etag.ok_or_else(|| anyhow::anyhow!("no ETag"))?);
+        let resp = serve(&ui, &Method::GET, "/app.js", &headers).await;
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        Ok(())
     }
 }
