@@ -4,6 +4,7 @@ mod comment_tests;
 pub mod db;
 mod diff_lines;
 pub mod git;
+mod import;
 pub mod model;
 mod promotion;
 pub mod protect;
@@ -12,7 +13,7 @@ pub mod service;
 pub mod stats;
 pub mod webhook;
 
-pub use service::{AnvilService, DraftMergeError, PrLockBusyError};
+pub use service::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError, ProtectionChange};
 
 #[must_use]
 pub fn default_forge_dir() -> std::path::PathBuf {
@@ -29,11 +30,15 @@ fn home_dir() -> std::path::PathBuf {
 }
 
 #[cfg(test)]
+#[path = "../tests/it/support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::service::extract_issue_refs;
+    use crate::test_support::{commit, git, init_work, temp_base, TempBase};
     use anyhow::Result;
-    use std::process::Command;
 
     #[test]
     fn hmac_sha256_matches_rfc_vector() {
@@ -71,13 +76,8 @@ mod tests {
         assert_eq!(refs("  > fixes #3"), Vec::<u64>::new());
     }
 
-    fn seed_demo(tag: &str) -> Result<(std::path::PathBuf, AnvilService)> {
-        let base = std::env::temp_dir().join(format!(
-            "anvil-test-{tag}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
+    fn seed_demo(tag: &str) -> Result<(TempBase, AnvilService)> {
+        let base = temp_base(tag);
         let forge_dir = base.join("forge");
         let work = base.join("work");
         let svc = AnvilService::open_memory(forge_dir.clone())?;
@@ -85,31 +85,16 @@ mod tests {
         assert_eq!(repo.name, "demo");
 
         let bare_repo = forge_dir.join("demo.git");
-        let run = |args: &[&str], dir: &std::path::Path| -> Result<()> {
-            let st = Command::new("git").current_dir(dir).args(args).status()?;
-            anyhow::ensure!(st.success(), "git {args:?} failed");
-            Ok(())
-        };
-        std::fs::create_dir_all(&work)?;
-        run(&["init", "-b", "staging"], &work)?;
-        run(&["config", "user.name", "t"], &work)?;
-        run(&["config", "user.email", "t@local"], &work)?;
-        std::fs::write(work.join("a.txt"), "hello\n")?;
-        run(&["add", "."], &work)?;
-        run(&["commit", "-m", "init"], &work)?;
-        run(&["remote", "add", "origin", &bare_repo.to_string_lossy()], &work)?;
-        run(&["push", "-u", "origin", "staging"], &work)?;
-        run(&["checkout", "-b", "feat/1"], &work)?;
-        std::fs::write(work.join("b.txt"), "world\n")?;
-        run(&["add", "."], &work)?;
-        run(&["commit", "-m", "feat"], &work)?;
-        run(&["push", "-u", "origin", "feat/1"], &work)?;
+        init_work(&work, "staging", &bare_repo.to_string_lossy())?;
+        commit_and_push(&work, "a.txt", "hello\n")?;
+        git(&work, &["checkout", "-b", "feat/1"])?;
+        commit_and_push(&work, "b.txt", "world\n")?;
         Ok((base, svc))
     }
 
     #[test]
     fn bare_repo_issue_pr_merge_and_main_guard() -> Result<()> {
-        let (base, svc) = seed_demo("merge")?;
+        let (_base, svc) = seed_demo("merge")?;
         let issue = svc.create_issue("demo", "Add b.txt", "body", &["feat".into()], "test")?;
         assert_eq!(issue.number, 1);
         let pr = svc.create_pr("demo", Some(1), "feat/1", "staging", "Add b.txt", "", false, "test")?;
@@ -124,13 +109,12 @@ mod tests {
         assert_eq!(merged.state, "merged");
         assert!(merged.merge_sha.is_some());
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn update_pr_edits_title_and_body() -> Result<()> {
-        let (base, svc) = seed_demo("update-pr")?;
+        let (_base, svc) = seed_demo("update-pr")?;
         let pr = svc.create_pr(
             "demo",
             None,
@@ -143,11 +127,11 @@ mod tests {
         )?;
 
         let body = "## For humans\n\nAdds b.txt.\n";
-        let edited = svc.update_pr("demo", pr.number, None, Some(body), None, "test")?;
+        let edited = svc.update_pr("demo", pr.number, None, Some(body), None, None, "test")?;
         assert_eq!((edited.title.as_str(), edited.body.as_str()), ("Add b.txt", body));
         assert!(edited.updated_at >= pr.updated_at);
 
-        let retitled = svc.update_pr("demo", pr.number, Some("Add b.txt file"), None, None, "test")?;
+        let retitled = svc.update_pr("demo", pr.number, Some("Add b.txt file"), None, None, None, "test")?;
         assert_eq!(
             (retitled.title.as_str(), retitled.body.as_str()),
             ("Add b.txt file", body)
@@ -156,26 +140,25 @@ mod tests {
         let events = svc.recent_events(Some("demo"), 10)?;
         assert_eq!(events.iter().filter(|e| e.kind == "pr.edited").count(), 2);
 
-        let missing = svc.update_pr("demo", 999, Some("x"), None, None, "test");
+        let missing = svc.update_pr("demo", 999, Some("x"), None, None, None, "test");
         assert!(missing.is_err_and(|e| e.to_string().contains("#999 not found")));
-        let empty = svc.update_pr("demo", pr.number, None, None, None, "test");
+        let empty = svc.update_pr("demo", pr.number, None, None, None, None, "test");
         assert!(empty.is_err_and(|e| e.to_string().contains("nothing to update")));
         assert_eq!(svc.get_pr("demo", pr.number)?.body, body);
 
         svc.merge_pr("demo", pr.number, false, "test")?;
-        let merged = svc.update_pr("demo", pr.number, Some("too late"), None, None, "test");
+        let merged = svc.update_pr("demo", pr.number, Some("too late"), None, None, None, "test");
         assert!(merged.is_err_and(|e| e.to_string().contains("only open PRs can be edited")));
         assert_eq!(svc.get_pr("demo", pr.number)?.title, "Add b.txt file");
         let events = svc.recent_events(Some("demo"), 20)?;
         assert_eq!(events.iter().filter(|e| e.kind == "pr.edited").count(), 2);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn draft_pr_create_toggle_and_block_merge() -> Result<()> {
-        let (base, svc) = seed_demo("draft-pr")?;
+        let (_base, svc) = seed_demo("draft-pr")?;
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "WIP", "", true, "test")?;
         assert!(pr.draft);
         assert!(svc.get_pr("demo", pr.number)?.draft);
@@ -185,22 +168,22 @@ mod tests {
         assert!(err.is_err_and(|e| e.is::<DraftMergeError>() && e.to_string() == "cannot merge a draft pull request"));
         assert_eq!(svc.get_pr("demo", pr.number)?.state, "open");
 
-        let ready = svc.update_pr("demo", pr.number, None, None, Some(false), "test")?;
+        let ready = svc.update_pr("demo", pr.number, None, None, Some(false), None, "test")?;
         assert!(!ready.draft);
         assert_eq!(ready.title, "WIP");
 
-        let drafted_again = svc.update_pr("demo", pr.number, None, None, Some(true), "test")?;
+        let drafted_again = svc.update_pr("demo", pr.number, None, None, Some(true), None, "test")?;
         assert!(drafted_again.draft);
         assert!(svc
             .merge_pr("demo", pr.number, false, "test")
             .is_err_and(|e| e.is::<DraftMergeError>()));
 
-        svc.update_pr("demo", pr.number, None, None, Some(false), "test")?;
+        svc.update_pr("demo", pr.number, None, None, Some(false), None, "test")?;
         let merged = svc.merge_pr("demo", pr.number, false, "test")?;
         assert_eq!(merged.state, "merged");
         assert!(!merged.draft);
         assert!(svc
-            .update_pr("demo", pr.number, None, None, Some(true), "test")
+            .update_pr("demo", pr.number, None, None, Some(true), None, "test")
             .is_err_and(|e| e.to_string().contains("only open PRs can be edited")));
 
         let events = svc.recent_events(Some("demo"), 20)?;
@@ -219,68 +202,35 @@ mod tests {
             ]
         );
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn create_pr_links_only_existing_issues() -> Result<()> {
-        let (base, svc) = seed_demo("link")?;
+        let (_base, svc) = seed_demo("link")?;
         let issue = svc.create_issue("demo", "Add b.txt", "body", &[], "test")?;
         assert_eq!(issue.number, 1);
-        let pr = svc.create_pr("demo", Some(1), "feat/1", "staging", "Add b.txt", "", false, "test")?;
+        let open = |issue: Option<u64>, base: &str, body: &str| {
+            svc.create_pr("demo", issue, "feat/1", base, "Add b.txt", body, false, "test")
+        };
+        let pr = open(Some(1), "staging", "")?;
         assert_eq!(svc.get_pr("demo", pr.number)?.issue, Some(1));
-        let from_body = svc.create_pr(
-            "demo",
-            None,
-            "feat/1",
-            "staging",
-            "From body",
-            "Closes #1",
-            false,
-            "test",
-        )?;
-        assert_eq!(svc.get_pr("demo", from_body.number)?.issue, Some(1));
-        let explicit = svc.create_pr(
-            "demo",
-            Some(1),
-            "feat/1",
-            "staging",
-            "Explicit",
-            "Fixes #9",
-            false,
-            "test",
-        )?;
-        assert_eq!(svc.get_pr("demo", explicit.number)?.issue, Some(1));
-        let unlinked = svc.create_pr("demo", None, "feat/1", "staging", "Unlinked", "see #1", false, "test")?;
-        assert_eq!(svc.get_pr("demo", unlinked.number)?.issue, None);
-        let err = svc.create_pr("demo", Some(999), "feat/1", "staging", "Missing", "", false, "test");
+        let dangling = format!("Fixes #{}", pr.number);
+        for (base, issue, body, want) in [
+            ("from-body", None, "Closes #1", Some(1)),
+            ("explicit", Some(1), "Fixes #9", Some(1)),
+            ("unlinked", None, "see #1", None),
+            ("dangling", None, dangling.as_str(), None),
+        ] {
+            let number = open(issue, base, body)?.number;
+            assert_eq!(svc.get_pr("demo", number)?.issue, want, "{base}");
+        }
+        let err = open(Some(999), "missing", "");
         assert!(err.is_err_and(|e| e.to_string().contains("#999 not found")));
-        let dangling = svc.create_pr(
-            "demo",
-            None,
-            "feat/1",
-            "staging",
-            "Dangling",
-            &format!("Fixes #{}", pr.number),
-            false,
-            "test",
-        )?;
-        assert_eq!(svc.get_pr("demo", dangling.number)?.issue, None);
-        let resolved = svc.create_pr(
-            "demo",
-            None,
-            "feat/1",
-            "staging",
-            "Resolved",
-            "Fixes #999\nCloses #1",
-            false,
-            "test",
-        )?;
+        let resolved = open(None, "resolved", "Fixes #999\nCloses #1")?;
         assert_eq!(svc.get_pr("demo", resolved.number)?.issue, Some(1));
         assert_eq!(opened_event_issue(&svc, resolved.number)?, Some(1));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -293,18 +243,20 @@ mod tests {
         Ok(opened.data.get("issue").and_then(serde_json::Value::as_u64))
     }
 
-    fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git").current_dir(dir).args(args).output()?;
-        anyhow::ensure!(out.status.success(), "git {args:?} failed");
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    fn commit_and_push(work: &std::path::Path, file: &str, content: &str) -> Result<String> {
+        let sha = commit(work, file, content)?;
+        git(work, &["push", "-u", "origin", "HEAD"])?;
+        Ok(sha)
     }
 
-    fn commit_and_push(work: &std::path::Path, content: &str) -> Result<String> {
-        std::fs::write(work.join("b.txt"), content)?;
-        git(work, &["add", "."])?;
-        git(work, &["commit", "-m", content.trim()])?;
-        git(work, &["push", "-u", "origin", "HEAD"])?;
-        git(work, &["rev-parse", "HEAD"])
+    fn repo_named<'a>(repos: &'a [model::RepoInfo], name: &str) -> Result<&'a model::RepoInfo> {
+        let found = repos.iter().find(|r| r.name == name);
+        found.ok_or_else(|| anyhow::anyhow!("missing {name}"))
+    }
+
+    fn listed_head(svc: &AnvilService) -> Result<String> {
+        let first = svc.list_prs("demo", true)?.into_iter().next();
+        Ok(first.ok_or_else(|| anyhow::anyhow!("no open PR"))?.head_sha)
     }
 
     fn sync_events(svc: &AnvilService) -> Result<Vec<model::ForgeEvent>> {
@@ -314,51 +266,33 @@ mod tests {
 
     #[test]
     fn pr_head_sha_follows_direct_push_and_emits_synchronize() -> Result<()> {
-        let base = std::env::temp_dir().join(format!("anvil-test-sync-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
-        let (forge_dir, work) = (base.join("forge"), base.join("work"));
-        let svc = AnvilService::open_memory(forge_dir.clone())?;
-        svc.create_repo("demo", "staging", "test")?;
-        std::fs::create_dir_all(&work)?;
-        let bare_repo = forge_dir.join("demo.git");
-        for args in [
-            &["init", "-b", "staging"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@local"],
-            &["remote", "add", "origin", &bare_repo.to_string_lossy()],
-        ] {
-            git(&work, args)?;
-        }
-        commit_and_push(&work, "base\n")?;
-        git(&work, &["checkout", "-b", "feat/1"])?;
-        let first = commit_and_push(&work, "v1\n")?;
+        let (base, svc) = seed_demo("sync")?;
+        let work = base.join("work");
+        let first = commit_and_push(&work, "b.txt", "v1\n")?;
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", false, "test")?;
         assert_eq!(pr.head_sha, first);
 
-        let second = commit_and_push(&work, "v2\n")?;
+        let second = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, second);
-        let listed = svc.list_prs("demo", true)?;
-        assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(second.as_str()));
+        assert_eq!(listed_head(&svc)?, second);
         let events = sync_events(&svc)?;
         assert_eq!(events.len(), 1);
         let data = &events.first().ok_or_else(|| anyhow::anyhow!("no pr.synchronize"))?.data;
         assert_eq!(data.get("before").and_then(|v| v.as_str()), Some(first.as_str()));
         assert_eq!(data.get("sha").and_then(|v| v.as_str()), Some(second.as_str()));
 
-        let third = commit_and_push(&work, "v3\n")?;
+        let third = commit_and_push(&work, "b.txt", "v3\n")?;
         let moved = svc.sync_pr_heads("demo", "git-push")?;
         assert_eq!(moved.first().map(|p| p.head_sha.as_str()), Some(third.as_str()));
         assert_eq!(svc.sync_pr_heads("demo", "git-push")?.len(), 0);
         assert_eq!(sync_events(&svc)?.len(), 2);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn list_repos_returns_grouped_open_counts_and_branches_without_git_forks() -> Result<()> {
-        let base = std::env::temp_dir().join(format!("anvil-test-list-repos-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
+        let base = temp_base("list-repos");
         let forge_dir = base.join("forge");
         let svc = AnvilService::open_memory(forge_dir.clone())?;
 
@@ -379,43 +313,32 @@ mod tests {
         let _ = svc.create_pr("alpha", None, "main", "main", "p1", "", false, "test")?;
 
         let _ = svc.create_pr("beta", None, "feat/one", "staging", "p1", "", false, "test")?;
-        let _ = svc.create_pr("beta", None, "feat/one", "staging", "p2", "", false, "test")?;
+        let _ = svc.create_pr("beta", None, "feat/one", "main", "p2", "", false, "test")?;
 
         let repos = svc.list_repos()?;
         assert_eq!(repos.len(), 3);
 
-        let alpha = repos
-            .iter()
-            .find(|r| r.name == "alpha")
-            .ok_or_else(|| anyhow::anyhow!("missing alpha"))?;
+        let alpha = repo_named(&repos, "alpha")?;
         assert_eq!(alpha.default_branch, "main");
         assert_eq!(alpha.branches, vec!["main"]);
         assert_eq!((alpha.open_issues, alpha.open_prs), (2, 1));
 
-        let beta = repos
-            .iter()
-            .find(|r| r.name == "beta")
-            .ok_or_else(|| anyhow::anyhow!("missing beta"))?;
+        let beta = repo_named(&repos, "beta")?;
         assert_eq!(beta.default_branch, "staging");
         assert_eq!(beta.branches, vec!["feat/one", "staging"]);
         assert_eq!((beta.open_issues, beta.open_prs), (0, 2));
 
-        let empty = repos
-            .iter()
-            .find(|r| r.name == "empty")
-            .ok_or_else(|| anyhow::anyhow!("missing empty"))?;
+        let empty = repo_named(&repos, "empty")?;
         assert_eq!(empty.default_branch, "main");
         assert_eq!(empty.branches, Vec::<String>::new());
         assert_eq!((empty.open_issues, empty.open_prs), (0, 0));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn list_prs_single_pass_refreshes_only_moved_open_prs() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("anvil-test-list-prs-pass-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("list-prs-pass");
         let forge_dir = root.join("forge");
         let svc = AnvilService::open_memory(forge_dir.clone())?;
         svc.create_repo("demo", "staging", "test")?;
@@ -464,14 +387,12 @@ mod tests {
         assert_eq!(svc.list_prs("demo", true)?.len(), 3);
         assert_eq!(sync_events(&svc)?.len(), 1);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn list_prs_and_list_repos_handle_lock_branch_non_utf8_packed_refs_and_head_chains() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("anvil-test-ref-edge-cases-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("ref-edge-cases");
         let forge_dir = root.join("forge");
         let svc = AnvilService::open_memory(forge_dir.clone())?;
         svc.create_repo("demo", "staging", "test")?;
@@ -508,32 +429,18 @@ mod tests {
         )?;
         assert_eq!(pr.head_sha, current_sha);
 
-        let listed = svc.list_prs("demo", true)?;
-        let found = listed
-            .iter()
-            .find(|p| p.number == pr.number)
-            .ok_or_else(|| anyhow::anyhow!("missing PR"))?;
-        assert_eq!(found.head_sha, current_sha);
+        assert_eq!(listed_head(&svc)?, current_sha);
         assert_eq!(sync_events(&svc)?.len(), 0);
 
         std::fs::write(repo_dir.join("refs/heads/build.LOCK"), format!("{newer_sha}\n"))?;
-        let refreshed = svc.list_prs("demo", true)?;
-        let found = refreshed
-            .iter()
-            .find(|p| p.number == pr.number)
-            .ok_or_else(|| anyhow::anyhow!("missing PR"))?;
-        assert_eq!(found.head_sha, newer_sha);
+        assert_eq!(listed_head(&svc)?, newer_sha);
         assert_eq!(sync_events(&svc)?.len(), 1);
 
         let repos = svc.list_repos()?;
-        let demo = repos
-            .iter()
-            .find(|r| r.name == "demo")
-            .ok_or_else(|| anyhow::anyhow!("missing demo"))?;
+        let demo = repo_named(&repos, "demo")?;
         assert_eq!(demo.default_branch, "staging");
         assert_eq!(demo.branches, vec!["alias", "build.LOCK", "staging"]);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -548,7 +455,7 @@ mod tests {
 
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
         git(&repo_dir, &["pack-refs", "--all"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "feat", "", false, "test")?;
         assert_eq!(pr.head_sha, v2);
@@ -559,8 +466,7 @@ mod tests {
             if std::fs::read(&loose).is_ok() {
                 return Ok(());
             }
-            let listed = svc.list_prs("demo", true)?;
-            assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v2.as_str()));
+            assert_eq!(listed_head(&svc)?, v2);
             assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
             assert_eq!(svc.sync_pr_heads("demo", "git-push")?.len(), 0);
             assert_eq!(sync_events(&svc)?.len(), 0);
@@ -572,12 +478,10 @@ mod tests {
         drop(std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)));
         check?;
 
-        let v3 = commit_and_push(&work, "v3\n")?;
-        let refreshed = svc.list_prs("demo", true)?;
-        assert_eq!(refreshed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
+        assert_eq!(listed_head(&svc)?, v3);
         assert_eq!(sync_events(&svc)?.len(), 1);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -589,29 +493,23 @@ mod tests {
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
 
         if git(&repo_dir, &["refs", "migrate", "--ref-format=reftable"]).is_err() {
-            drop(std::fs::remove_dir_all(&base));
             return Ok(());
         }
 
         let repos = svc.list_repos()?;
-        let demo = repos
-            .iter()
-            .find(|r| r.name == "demo")
-            .ok_or_else(|| anyhow::anyhow!("missing demo"))?;
+        let demo = repo_named(&repos, "demo")?;
         assert_eq!(demo.default_branch, "staging");
         assert_eq!(demo.branches, vec!["feat/1", "staging"]);
 
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "reftable PR", "", false, "test")?;
         assert_eq!(pr.head_sha, v1);
 
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
-        let listed = svc.list_prs("demo", true)?;
-        assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v2.as_str()));
+        assert_eq!(listed_head(&svc)?, v2);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
         assert_eq!(sync_events(&svc)?.len(), 1);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -621,16 +519,15 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
-        let v3 = commit_and_push(&work, "v3\n")?;
-        let v4 = commit_and_push(&work, "v4\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
+        let v4 = commit_and_push(&work, "b.txt", "v4\n")?;
 
         git(&repo_dir, &["update-ref", "refs/heads/Topic", &v1])?;
         if std::fs::read(repo_dir.join("refs/heads/topic")).is_err() {
             assert!(svc
                 .create_pr("demo", None, "topic", "staging", "t", "", false, "test")
                 .is_err());
-            drop(std::fs::remove_dir_all(&base));
             return Ok(());
         }
 
@@ -641,17 +538,11 @@ mod tests {
         let moved = svc.sync_pr_heads("demo", "test")?;
         assert_eq!(moved.len(), 1);
         assert_eq!(moved.first().map(|p| p.head_sha.as_str()), Some(v2.as_str()));
-        assert_eq!(
-            svc.list_prs("demo", true)?.first().map(|p| p.head_sha.as_str()),
-            Some(v2.as_str())
-        );
+        assert_eq!(listed_head(&svc)?, v2);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
 
         git(&repo_dir, &["update-ref", "refs/heads/Topic", &v3])?;
-        assert_eq!(
-            svc.list_prs("demo", true)?.first().map(|p| p.head_sha.as_str()),
-            Some(v3.as_str())
-        );
+        assert_eq!(listed_head(&svc)?, v3);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v3);
         assert_eq!(svc.sync_pr_heads("demo", "test")?.len(), 0);
 
@@ -666,7 +557,6 @@ mod tests {
         assert_eq!(upper_sha, Some(v4.as_str()));
         assert_eq!(svc.get_pr("demo", pr_upper.number)?.head_sha, v4);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -736,8 +626,7 @@ mod tests {
         }
 
         let last = shas.last().ok_or_else(|| anyhow::anyhow!("missing final sha"))?;
-        let listed = svc.list_prs("demo", true)?;
-        assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(last.as_str()));
+        assert_eq!(listed_head(&svc)?, *last);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, *last);
         for ev in sync_events(&svc)? {
             let before = ev.data.get("before").and_then(|v| v.as_str()).and_then(sha_index);
@@ -745,7 +634,6 @@ mod tests {
             assert!(before < after, "stale backwards pr.synchronize event: {ev:?}");
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -755,11 +643,10 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
 
         if git(&repo_dir, &["refs", "migrate", "--ref-format=reftable"]).is_err() {
-            drop(std::fs::remove_dir_all(&base));
             return Ok(());
         }
 
@@ -770,13 +657,11 @@ mod tests {
         let pr = svc.create_pr("demo", None, "feat/1", "staging", "exact", "", false, "test")?;
         assert_eq!(pr.head_sha, v2);
 
-        let v3 = commit_and_push(&work, "v3\n")?;
-        let listed = svc.list_prs("demo", true)?;
-        assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
+        assert_eq!(listed_head(&svc)?, v3);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v3);
         assert_eq!(svc.sync_pr_heads("demo", "git-push")?.len(), 0);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -797,14 +682,10 @@ mod tests {
             .create_pr("demo", None, "invalid64", "staging", "bad", "", false, "test")
             .is_err());
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v1);
-        assert_eq!(
-            svc.list_prs("demo", true)?.first().map(|p| p.head_sha.as_str()),
-            Some(v1.as_str())
-        );
+        assert_eq!(listed_head(&svc)?, v1);
         assert_eq!(svc.sync_pr_heads("demo", "git-push")?.len(), 0);
         assert_eq!(sync_events(&svc)?.len(), 0);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -814,7 +695,7 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         let nbsp_ref = "refs/heads/dev\u{00A0}";
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/dev", &v1])?;
@@ -825,12 +706,10 @@ mod tests {
         assert_eq!(pr.head_sha, v2);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
 
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
         let _ = git(&repo_dir, &["update-ref", nbsp_ref, &v3])?;
-        let listed = svc.list_prs("demo", true)?;
-        assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
+        assert_eq!(listed_head(&svc)?, v3);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -840,8 +719,8 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/feature", &v1])?;
         let _ = git(&repo_dir, &["update-ref", "refs/heads/other", &v1])?;
@@ -865,7 +744,6 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert_eq!(moved.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -876,8 +754,8 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
-        let v3 = commit_and_push(&work, "v3\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
+        let v3 = commit_and_push(&work, "b.txt", "v3\n")?;
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/staging", &v2])?;
         let _ = git(&repo_dir, &["update-ref", "refs/heads/refs/heads/staging", &v1])?;
@@ -890,8 +768,7 @@ mod tests {
         let pr = svc.create_pr("demo", None, "topic", "main", "symlink topic", "", false, "test")?;
         assert_eq!(pr.head_sha, v2);
         let _ = git(&repo_dir, &["update-ref", "refs/heads/staging", &v3])?;
-        let listed = svc.list_prs("demo", true)?;
-        assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v3.as_str()));
+        assert_eq!(listed_head(&svc)?, v3);
 
         let _ = git(&repo_dir, &["config", "core.preferSymlinkRefs", "false"])?;
         let _ = git(&repo_dir, &["symbolic-ref", "refs/heads/a1", "refs/heads/staging"])?;
@@ -914,7 +791,6 @@ mod tests {
         let ok_pr = svc.create_pr("demo", None, "a4", "main", "depth 4 ok", "", false, "test")?;
         assert_eq!(ok_pr.head_sha, v3);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -924,7 +800,7 @@ mod tests {
         let repo_dir = base.join("forge/demo.git");
         let work = base.join("work");
         let v1 = git(&work, &["rev-parse", "HEAD"])?;
-        let v2 = commit_and_push(&work, "v2\n")?;
+        let v2 = commit_and_push(&work, "b.txt", "v2\n")?;
         assert_ne!(v1, v2);
 
         let _ = git(&repo_dir, &["update-ref", "refs/heads/topic", &v1])?;
@@ -937,8 +813,7 @@ mod tests {
         std::fs::write(repo_dir.join("packed-refs"), packed)?;
         std::fs::write(repo_dir.join("refs/heads/topic"), b"ref: refs/heads/bad\xff\n")?;
 
-        let listed = svc.list_prs("demo", true)?;
-        assert_eq!(listed.first().map(|p| p.head_sha.as_str()), Some(v2.as_str()));
+        assert_eq!(listed_head(&svc)?, v2);
         assert_eq!(svc.get_pr("demo", pr.number)?.head_sha, v2);
 
         std::fs::write(repo_dir.join("refs/heads/.topic"), format!("{v2}\n"))?;
@@ -959,10 +834,9 @@ mod tests {
         assert_eq!(demo_hex.default_branch, "staging");
         assert!(demo_hex.branches.iter().any(|b| b == "staging"));
         assert!(demo_hex.branches.iter().any(|b| b == "topic"));
-        let hex_pr = svc.create_pr("demo", None, "topic", "staging", "hex version", "", false, "test")?;
+        let hex_pr = svc.create_pr("demo", None, "topic", "main", "hex version", "", false, "test")?;
         assert_eq!(hex_pr.head_sha, v2);
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -1027,29 +901,25 @@ mod tests {
 
     #[test]
     fn service_handles_sha256_repo_with_utf8_bom_config() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("anvil-test-sha256-bom-service-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("sha256-bom-service");
         let (forge, topic_sha) = seed_sha256_forge(&root, "bom", |orig| {
             let mut out = vec![0xEF, 0xBB, 0xBF];
             out.extend_from_slice(&orig);
             out
         })?;
         assert_sha256_service_repo_and_pr(forge, "bom", &topic_sha)?;
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn service_handles_sha256_repo_with_multiline_config() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("anvil-test-sha256-multiline-service-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("sha256-multiline-service");
         let (forge, topic_sha) = seed_sha256_forge(&root, "multiline", |orig| {
             String::from_utf8_lossy(&orig)
                 .replace("objectformat = sha256", "objectformat = sha\\\n256")
                 .into_bytes()
         })?;
         assert_sha256_service_repo_and_pr(forge, "multiline", &topic_sha)?;
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

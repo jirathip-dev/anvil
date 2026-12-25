@@ -21,9 +21,41 @@ pub fn validate_repo_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// No bare repo in the forge dir has exactly this name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoNotFound(String);
+
+impl std::fmt::Display for RepoNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "repo `{}` not found", self.0)
+    }
+}
+
+impl std::error::Error for RepoNotFound {}
+
+fn find_entry(forge_dir: &Path, matches: impl Fn(&str) -> bool) -> Result<Option<String>> {
+    let entries = match std::fs::read_dir(forge_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading forge dir {}", forge_dir.display())),
+    };
+    for entry in entries {
+        if let Some(name) = entry?.file_name().to_str().filter(|name| matches(name)) {
+            return Ok(Some(name.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// The path of the existing bare repo whose on-disk name is exactly `{repo}.git`, else [`RepoNotFound`]; another spelling never matches, even on a case-insensitive filesystem.
 pub fn bare_path(forge_dir: &Path, repo: &str) -> Result<PathBuf> {
     validate_repo_name(repo)?;
-    Ok(forge_dir.join(format!("{repo}.git")))
+    let dir_name = format!("{repo}.git");
+    let path = forge_dir.join(&dir_name);
+    if find_entry(forge_dir, |name| name == dir_name)?.is_none() || !path.is_dir() {
+        return Err(RepoNotFound(repo.to_string()).into());
+    }
+    Ok(path)
 }
 
 pub(crate) fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String> {
@@ -129,6 +161,50 @@ pub(crate) fn is_valid_git_refname(refname: &[u8], allow_onelevel: bool) -> bool
 
 fn is_valid_branch_name(branch: &[u8]) -> bool {
     has_valid_git_ref_chars_and_components(branch)
+}
+
+pub(crate) fn validate_branch_name(branch: &str) -> Result<()> {
+    if branch.starts_with('-') || !is_valid_branch_name(branch.as_bytes()) {
+        bail!("invalid branch name {branch:?}");
+    }
+    Ok(())
+}
+
+const REMOTE_SCHEMES: [&str; 4] = ["https", "http", "ssh", "file"];
+
+fn validate_remote_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.starts_with('-') {
+        bail!("invalid remote url: it is empty or starts with `-`");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid remote url: it contains whitespace or control characters");
+    }
+    let after_scheme = url.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if after_scheme.starts_with("::") {
+        bail!("invalid remote url: `<transport>::<address>` remotes are not allowed");
+    }
+    let host = if let Some((scheme, rest)) = url.split_once("://") {
+        if !REMOTE_SCHEMES.contains(&scheme) {
+            bail!(
+                "invalid remote url: the scheme must be one of {}",
+                REMOTE_SCHEMES.join(", ")
+            );
+        }
+        if scheme == "file" {
+            return Ok(());
+        }
+        rest.split('/').next().unwrap_or_default()
+    } else {
+        match url.split_once(':') {
+            Some((host, _)) if !host.contains('/') => host,
+            _ => return Ok(()),
+        }
+    };
+    let name = host.rsplit('@').next().unwrap_or_default();
+    if name.is_empty() || name.starts_with('-') || host.starts_with('-') {
+        bail!("invalid remote url: the host is missing or starts with `-`");
+    }
+    Ok(())
 }
 
 fn is_valid_symlink_ref_target(target: &[u8]) -> bool {
@@ -1693,17 +1769,23 @@ pub fn list_bare_repos(forge_dir: &Path) -> Result<Vec<BareRepo>> {
 }
 
 pub fn init_bare_repo(forge_dir: &Path, name: &str, default_branch: &str) -> Result<PathBuf> {
-    std::fs::create_dir_all(forge_dir)?;
-    let path = bare_path(forge_dir, name)?;
-    if path.exists() {
-        return Ok(path);
-    }
     let branch = if default_branch.is_empty() {
         "main"
     } else {
         default_branch
     };
-    let _ = run_git(&["init", "--bare", "-b", branch, &path.to_string_lossy()], None)?;
+    validate_branch_name(branch)?;
+    std::fs::create_dir_all(forge_dir)?;
+    match bare_path(forge_dir, name) {
+        Err(e) if e.is::<RepoNotFound>() => {}
+        found => return found,
+    }
+    let dir_name = format!("{name}.git");
+    if let Some(taken) = find_entry(forge_dir, |entry| entry.eq_ignore_ascii_case(&dir_name))? {
+        bail!("cannot create repo `{name}`: `{taken}` already exists and repo names must differ by more than case");
+    }
+    let path = forge_dir.join(dir_name);
+    let _ = run_git(&["init", "--bare", "-b", branch, "--", &path.to_string_lossy()], None)?;
     drop(run_git(
         &[
             "--git-dir",
@@ -1723,9 +1805,6 @@ pub(crate) fn resolve_branch_heads<'a>(
     branches: impl IntoIterator<Item = &'a str>,
 ) -> Result<BTreeMap<String, String>> {
     let bare = bare_path(forge_dir, repo)?;
-    if !bare.is_dir() {
-        bail!("bare repo `{repo}` does not exist");
-    }
     let cfg = read_repo_config(&bare)?;
     let object_format = cfg.object_format()?;
     if uses_non_files_ref_storage_with_config(&bare, &cfg) {
@@ -1748,12 +1827,7 @@ pub(crate) fn resolve_branch_heads<'a>(
 /// Resolve `refs/heads/{branch}` to its commit SHA (pure Rust on `files` repos; `git show-ref --verify` fallback on non-`files` backends such as `reftable`).
 pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;
-    if !bare.is_dir() {
-        bail!("bare repo `{repo}` does not exist");
-    }
-    if !is_valid_branch_name(branch.as_bytes()) {
-        bail!("invalid branch name `{branch}`");
-    }
+    validate_branch_name(branch)?;
     let cfg = read_repo_config(&bare)?;
     let object_format = cfg.object_format()?;
     if uses_non_files_ref_storage_with_config(&bare, &cfg) {
@@ -1767,6 +1841,8 @@ pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<Str
 /// The unified diff `base...head`, in a fixed format whatever the repo's or user's git config says: no colour, no external diff tool or textconv, and `a/` / `b/` path prefixes (which `diff_lines` relies on to anchor comments).
 pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<String> {
     let repo_dir = bare_path(forge_dir, repo)?;
+    validate_branch_name(base)?;
+    validate_branch_name(head)?;
     let range = format!("refs/heads/{base}...refs/heads/{head}");
     run_git(
         &[
@@ -1778,7 +1854,9 @@ pub fn pr_diff(forge_dir: &Path, repo: &str, base: &str, head: &str) -> Result<S
             "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            "--end-of-options",
             &range,
+            "--",
         ],
         None,
     )
@@ -1892,6 +1970,7 @@ pub(crate) fn ai_coauthor_commits(
     head_sha: &str,
 ) -> Result<Vec<String>> {
     let bare = bare_path(forge_dir, repo)?;
+    validate_branch_name(base_branch)?;
     let range = format!("refs/heads/{base_branch}..{head_sha}");
     let log = run_git(
         &[
@@ -1900,7 +1979,9 @@ pub(crate) fn ai_coauthor_commits(
             "log",
             "-z",
             "--format=%h%x1f%B",
+            "--end-of-options",
             &range,
+            "--",
         ],
         None,
     )?;
@@ -1946,7 +2027,7 @@ fn squash_message(subject: &str, commit_messages: &[&str]) -> String {
     msg
 }
 
-/// Merge `head_branch` into `base_branch` in an isolated temporary clone and push back to bare repo.
+/// Merge `head_branch` into `base_branch` inside the bare repo, without a clone or a worktree.
 pub fn merge_branch(
     forge_dir: &Path,
     repo: &str,
@@ -1957,131 +2038,155 @@ pub fn merge_branch(
     identity: &CommitIdentity,
     extra_push_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<String> {
-    static MERGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let bare = bare_path(forge_dir, repo)?;
-    if !bare.exists() {
-        bail!("bare repo `{repo}` does not exist");
-    }
-    let seq = MERGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "anvil-merge-{repo}-{}-{}-{seq}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let cleanup = || {
-        drop(std::fs::remove_dir_all(&tmp));
-    };
-    let res = (|| -> Result<String> {
-        let bare_s = bare.to_string_lossy().to_string();
-        let tmp_s = tmp.to_string_lossy().to_string();
-        let ident = identity.env();
-        let _ = run_git(&["clone", "--branch", base_branch, &bare_s, &tmp_s], None)?;
-        ensure_on_branch(&bare, &tmp, base_branch)?;
-        let base_sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        let _ = run_git(&["config", "user.name", &identity.name], Some(&tmp))?;
-        let _ = run_git(&["config", "user.email", &identity.email], Some(&tmp))?;
-        fetch_checked(&tmp, head_branch, expected_head)?;
-        let snapshot = extra_push_env.iter().find(|(k, _)| *k == "ANVIL_PROMOTION_BASE");
-        let strategy = if let Some((_, base)) = snapshot {
-            verify_snapshot(&tmp, expected_head, base)?;
-            MergeStrategy::NoFf
-        } else {
-            MergeStrategy::for_head(head_branch)
-        };
-        match strategy {
-            MergeStrategy::NoFf if snapshot.is_some() => {
-                merge_snapshot(&tmp, &base_sha, expected_head, message, &ident)?;
-            }
-            MergeStrategy::NoFf => merge_no_ff(&tmp, expected_head, message, &ident)?,
-            MergeStrategy::Squash => squash_commit(&tmp, expected_head, message, &ident)
+    validate_branch_name(head_branch)?;
+    validate_branch_name(base_branch)?;
+    let ident = identity.env();
+    let base_sha = resolve_base(&bare, base_branch)?;
+    ensure_head(&bare, head_branch, expected_head)?;
+    let snapshot = extra_push_env.iter().find(|(k, _)| *k == "ANVIL_PROMOTION_BASE");
+    let sha = if let Some((_, approved)) = snapshot {
+        verify_snapshot(&bare, &base_sha, expected_head, approved)?;
+        commit_snapshot(&bare, &base_sha, expected_head, message, &ident)?
+    } else {
+        match MergeStrategy::for_head(head_branch) {
+            MergeStrategy::NoFf => commit_no_ff(&bare, &base_sha, expected_head, message, &ident)?,
+            MergeStrategy::Squash => commit_squash(&bare, &base_sha, expected_head, message, &ident)
                 .with_context(|| format!("squashing `{head_branch}` into `{base_branch}`"))?,
         }
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&tmp))?.trim().to_string();
-        push_internal(&bare, &tmp, &sha, base_branch, &base_sha, extra_push_env)?;
-        Ok(sha)
-    })();
-    let res = res.map_err(|err| {
-        if tmp.join(".git").is_dir() && run_git(&["ls-files", "--unmerged"], Some(&tmp)).is_ok_and(|s| !s.is_empty()) {
-            err.context(MergeConflict)
-        } else {
-            err
-        }
-    });
-    cleanup();
-    res
+    };
+    push_internal(&bare, &sha, base_branch, &base_sha, extra_push_env)?;
+    Ok(sha)
 }
 
-fn same_tree(dir: &Path, left: &str, right: &str) -> Result<bool> {
-    let tree = |rev: &str| run_git(&["rev-parse", &format!("{rev}^{{tree}}")], Some(dir));
-    Ok(tree(left)? == tree(right)?)
+fn tree_of(bare: &Path, commit: &str) -> Result<String> {
+    let tree = run_git(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")], Some(bare))?;
+    Ok(tree.trim().to_string())
 }
 
-fn merge_no_ff(dir: &Path, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<()> {
-    run_git_env(&["merge", "--no-ff", "-m", message, head], Some(dir), ident).map(drop)
-}
-
-fn merge_snapshot(dir: &Path, base: &str, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<()> {
-    if merge_no_ff(dir, head, message, ident).is_ok() && same_tree(dir, "HEAD", head)? {
-        return Ok(());
+fn merge_tree(bare: &Path, base_sha: &str, head: &str) -> Result<String> {
+    let attributes = format!("--attr-source={base_sha}");
+    let args = [
+        attributes.as_str(),
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        base_sha,
+        head,
+    ];
+    let out = git_output::<&str, &str>(&args, Some(bare), &[])?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut fields = stdout.split('\0').filter(|field| !field.is_empty());
+    let tree = fields.next().unwrap_or_default();
+    if out.status.code() == Some(1) && !tree.is_empty() {
+        let files: Vec<String> = fields.map(|file| file.replace(char::is_control, "\u{fffd}")).collect();
+        return Err(anyhow!("conflicts in {}", files.join(", ")).context(MergeConflict));
     }
-    let _ = run_git(&["reset", "--hard", base], Some(dir))?;
-    crate::promotion::ensure_base_contained(dir, base, head)?;
-    let tree = format!("{head}^{{tree}}");
-    let args = ["commit-tree", &tree, "-p", base, "-p", head, "-m", message];
-    let sha = run_git_env(&args, Some(dir), ident)?;
-    let _ = run_git(&["reset", "--hard", sha.trim()], Some(dir))?;
-    anyhow::ensure!(same_tree(dir, "HEAD", head)?, "merge differs from tested tree");
-    Ok(())
+    ensure_git_success(&args, &out)?;
+    Ok(tree.to_string())
 }
 
-fn ensure_on_branch(bare: &Path, dir: &Path, branch: &str) -> Result<()> {
-    let want = format!("refs/heads/{branch}");
-    let head = run_git(&["symbolic-ref", "-q", "HEAD"], Some(dir)).unwrap_or_default();
-    anyhow::ensure!(head.trim() == want, "base branch `{branch}` does not exist");
-    let target = run_git(&["symbolic-ref", "-q", &want], Some(bare));
-    if let Ok(target) = target {
+fn clean_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len().saturating_add(1));
+    let mut pending_blank = false;
+    for line in message.split('\n') {
+        let line = line.trim_end_matches([' ', '\t', '\r']);
+        if line.is_empty() {
+            pending_blank = !out.is_empty();
+            continue;
+        }
+        if pending_blank {
+            out.push('\n');
+            pending_blank = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn commit_tree(bare: &Path, tree: &str, parents: &[&str], message: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let message = clean_message(message);
+    anyhow::ensure!(!message.is_empty(), "refusing to commit a merge with an empty message");
+    let mut args = vec!["commit-tree", tree];
+    for parent in parents {
+        args.extend(["-p", parent]);
+    }
+    if run_git(&["config", "--type=bool", "commit.gpgSign"], Some(bare)).is_ok_and(|sign| sign.trim() == "true") {
+        args.push("-S");
+    }
+    args.extend(["-m", &message]);
+    Ok(run_git_env(&args, Some(bare), ident)?.trim().to_string())
+}
+
+fn commit_no_ff(bare: &Path, base_sha: &str, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let ahead = run_git(&["rev-list", "--max-count=1", head, "--not", base_sha], Some(bare))?;
+    if ahead.trim().is_empty() {
+        return Ok(base_sha.to_string());
+    }
+    let tree = merge_tree(bare, base_sha, head)?;
+    commit_tree(bare, &tree, &[base_sha, head], message, ident)
+}
+
+fn commit_snapshot(bare: &Path, base_sha: &str, head: &str, message: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let tested = tree_of(bare, head)?;
+    if !merge_tree(bare, base_sha, head).is_ok_and(|tree| tree == tested) {
+        crate::promotion::ensure_base_contained(bare, base_sha, head)?;
+    }
+    commit_tree(bare, &tested, &[base_sha, head], message, ident)
+}
+
+fn commit_squash(bare: &Path, base_sha: &str, head: &str, subject: &str, ident: &[(&str, &str)]) -> Result<String> {
+    let tree = merge_tree(bare, base_sha, head)?;
+    if tree == tree_of(bare, base_sha)? {
+        bail!("no changes to squash");
+    }
+    let range = format!("{base_sha}..{head}");
+    let log = run_git(
+        &["log", "--reverse", "--format=%B%x00", "--end-of-options", &range, "--"],
+        Some(bare),
+    )?;
+    let commits: Vec<&str> = log.split('\0').collect();
+    commit_tree(bare, &tree, &[base_sha], &squash_message(subject, &commits), ident)
+}
+
+fn resolve_base(bare: &Path, branch: &str) -> Result<String> {
+    let full = format!("refs/heads/{branch}");
+    if let Ok(target) = run_git(&["symbolic-ref", "-q", "--", &full], Some(bare)) {
         bail!(
             "base branch `{branch}` is a symbolic ref to `{}`, refusing to merge",
             target.trim()
         );
     }
-    Ok(())
+    let sha = run_git(&["show-ref", "--verify", "--hash", "--", &full], Some(bare))
+        .with_context(|| format!("base branch `{branch}` does not exist"))?;
+    Ok(sha.trim().to_string())
 }
 
-fn fetch_checked(dir: &Path, head_branch: &str, expected_head: &str) -> Result<()> {
-    let refspec = format!("+refs/heads/{head_branch}*:refs/anvil-fetch/{head_branch}*");
-    let _ = run_git(&["fetch", "--no-tags", "origin", &refspec], Some(dir))?;
-    let local = format!("refs/anvil-fetch/{head_branch}");
-    let fetched = run_git(&["show-ref", "--verify", "--hash", &local], Some(dir)).map_err(|err| {
+fn ensure_head(bare: &Path, head_branch: &str, expected_head: &str) -> Result<()> {
+    let full = format!("refs/heads/{head_branch}");
+    let live = run_git(&["show-ref", "--verify", "--hash", "--", &full], Some(bare)).map_err(|err| {
         anyhow::Error::new(HeadChanged).context(format!("head branch `{head_branch}` is unavailable: {err:#}"))
     })?;
-    if fetched.trim() != expected_head {
+    if live.trim() != expected_head {
         return Err(anyhow::Error::new(HeadChanged).context(format!(
             "{head_branch} moved to {} after its checks were verified at {expected_head}, retry the merge",
-            fetched.trim()
+            live.trim()
         )));
     }
     Ok(())
 }
 
-fn verify_snapshot(dir: &Path, head: &str, base: &std::ffi::OsStr) -> Result<()> {
-    let current = run_git(&["rev-parse", "HEAD"], Some(dir))?;
+fn verify_snapshot(bare: &Path, current: &str, head: &str, approved: &std::ffi::OsStr) -> Result<()> {
     anyhow::ensure!(
-        base == std::ffi::OsStr::new(current.trim()),
-        "production base moved to {}: prepare the snapshot again and approve that base",
-        current.trim()
+        approved == std::ffi::OsStr::new(current),
+        "production base moved to {current}: prepare the snapshot again and approve that base"
     );
     let pending = run_git(
-        &[
-            "rev-list",
-            "--first-parent",
-            "refs/remotes/origin/staging",
-            "--not",
-            "HEAD",
-        ],
-        Some(dir),
+        &["rev-list", "--first-parent", "refs/heads/staging", "--not", current],
+        Some(bare),
     )?;
     anyhow::ensure!(
         pending.lines().any(|sha| sha == head),
@@ -2102,7 +2207,7 @@ impl std::fmt::Display for HeadChanged {
 
 impl std::error::Error for HeadChanged {}
 
-/// The base branch moved or was deleted between the merge clone and the push (the push lease failed).
+/// The base branch moved or was deleted while the merge was computed (the push lease failed).
 #[derive(Debug)]
 pub struct BaseMoved;
 
@@ -2114,7 +2219,7 @@ impl std::fmt::Display for BaseMoved {
 
 impl std::error::Error for BaseMoved {}
 
-/// Git left unresolved index entries. Only this failure warrants a rebase.
+/// Git could not merge the contents cleanly. Only this failure warrants a rebase.
 #[derive(Debug)]
 pub struct MergeConflict;
 
@@ -2126,22 +2231,8 @@ impl std::fmt::Display for MergeConflict {
 
 impl std::error::Error for MergeConflict {}
 
-fn squash_commit(dir: &Path, head: &str, subject: &str, ident: &[(&str, &str)]) -> Result<()> {
-    let range = format!("HEAD..{head}");
-    let log = run_git(&["log", "--reverse", "--format=%B%x00", &range], Some(dir))?;
-    let commits: Vec<&str> = log.split('\0').collect();
-    let _ = run_git_env(&["merge", "--squash", head], Some(dir), ident)?;
-    if run_git(&["diff", "--cached", "--quiet"], Some(dir)).is_ok() {
-        bail!("no changes to squash");
-    }
-    let msg = squash_message(subject, &commits);
-    let _ = run_git_env(&["commit", "--no-verify", "-m", &msg], Some(dir), ident)?;
-    Ok(())
-}
-
 fn push_internal(
     bare: &Path,
-    dir: &Path,
     sha: &str,
     branch: &str,
     base_sha: &str,
@@ -2154,10 +2245,10 @@ fn push_internal(
     let target = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={target}:{base_sha}");
     let refspec = format!("{sha}^{{commit}}:{target}");
-    let Err(err) = run_git_env(&["push", &lease, "origin", &refspec], Some(dir), &env) else {
+    let Err(err) = run_git_env(&["push", "--no-verify", &lease, "--", ".", &refspec], Some(bare), &env) else {
         return Ok(());
     };
-    let live = run_git(&["show-ref", "--verify", "--hash", &target], Some(bare)).ok();
+    let live = run_git(&["show-ref", "--verify", "--hash", "--", &target], Some(bare)).ok();
     if format!("{err:#}").contains("(stale info)") || live.as_deref().map(str::trim) != Some(base_sha) {
         return Err(anyhow::Error::new(BaseMoved).context(format!(
             "`{branch}` moved or was deleted during the merge, retry: {err:#}"
@@ -2205,10 +2296,11 @@ const LEAK_RULES: &[LeakRule] = &[
 /// Scan a tree or branch head for obvious secret leaks before mirroring to an external remote.
 pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<String>> {
     let bare = bare_path(forge_dir, repo)?;
+    validate_branch_name(branch)?;
     let rev = format!("refs/heads/{branch}");
     let mut hits = Vec::new();
     for rule in LEAK_RULES {
-        let out = Command::new("git")
+        let out = git_command()
             .env("LC_ALL", "C")
             .args([
                 "--git-dir",
@@ -2239,11 +2331,11 @@ pub fn check_leaks(forge_dir: &Path, repo: &str, branch: &str) -> Result<Vec<Str
     Ok(hits)
 }
 
+/// Push `branch` to `remote_url` (`https`, `http`, `ssh` or `file` URL, `[user@]host:path` or a local path), after an optional leak scan.
 pub fn mirror_push(forge_dir: &Path, repo: &str, remote_url: &str, branch: &str, leak_check: bool) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;
-    if !bare.exists() {
-        return Err(anyhow!("bare repo `{repo}` does not exist"));
-    }
+    validate_remote_url(remote_url)?;
+    validate_branch_name(branch)?;
     if leak_check {
         let hits = check_leaks(forge_dir, repo, branch)?;
         if !hits.is_empty() {
@@ -2254,9 +2346,10 @@ pub fn mirror_push(forge_dir: &Path, repo: &str, remote_url: &str, branch: &str,
         }
     }
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let _ = run_git(
-        &["--git-dir", &bare.to_string_lossy(), "push", remote_url, &refspec],
+    let _ = run_git_env(
+        &["--git-dir", &bare.to_string_lossy(), "push", "--", remote_url, &refspec],
         None,
+        &[("GIT_ALLOW_PROTOCOL", REMOTE_SCHEMES.join(":"))],
     )?;
     branch_head_sha(forge_dir, repo, branch)
 }
@@ -2264,6 +2357,14 @@ pub fn mirror_push(forge_dir: &Path, repo: &str, remote_url: &str, branch: &str,
 #[cfg(test)]
 std::thread_local! {
     static TEST_GIT_CALLS: std::cell::RefCell<Option<Vec<Vec<String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Start every `git` process from here: it ignores `refs/replace/*`, so reads always show the objects a push or merge sends.
+#[must_use]
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd
 }
 
 fn run_git_bytes(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Result<Vec<u8>> {
@@ -2275,13 +2376,31 @@ fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     dir: Option<&Path>,
     env: &[(K, V)],
 ) -> Result<Vec<u8>> {
+    let out = git_output(args, dir, env)?;
+    ensure_git_success(args, &out)?;
+    Ok(out.stdout)
+}
+
+fn ensure_git_success(args: &[&str], out: &std::process::Output) -> Result<()> {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(())
+}
+
+fn git_output<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+    args: &[&str],
+    dir: Option<&Path>,
+    env: &[(K, V)],
+) -> Result<std::process::Output> {
     #[cfg(test)]
     TEST_GIT_CALLS.with(|calls| {
         if let Some(log) = calls.borrow_mut().as_mut() {
             log.push(args.iter().map(|s| (*s).to_string()).collect());
         }
     });
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
@@ -2302,20 +2421,15 @@ fn run_git_bytes_env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd
-        .args(args)
+    cmd.args(args)
         .output()
-        .with_context(|| format!("spawning git {}", args.join(" ")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
-    }
-    Ok(out.stdout)
+        .with_context(|| format!("spawning git {}", args.join(" ")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{init_work, temp_base, TempBase};
 
     fn list_branch_names_via_git(bare_dir: &Path, object_format: ObjectFormat) -> Result<Vec<String>> {
         let inventory = read_git_ref_inventory(bare_dir, object_format)?;
@@ -2370,17 +2484,31 @@ mod tests {
         }
     }
 
+    fn assert_default_branch(bare: &Path, want: &str, why: &str) {
+        assert_eq!(read_default_branch(bare), want, "files {why}");
+        assert_eq!(read_default_branch_via_git(bare), want, "git {why}");
+    }
+
+    fn write_config(bare: &Path, text: &str) -> Result<()> {
+        Ok(std::fs::write(bare.join("config"), text)?)
+    }
+
     fn branch_heads(forge_dir: &Path, repo: &str) -> Result<BTreeMap<String, String>> {
         let bare = bare_path(forge_dir, repo)?;
-        if !bare.is_dir() {
-            bail!("bare repo `{repo}` does not exist");
-        }
         let cfg = read_repo_config(&bare)?;
         let object_format = cfg.object_format()?;
         if uses_non_files_ref_storage_with_config(&bare, &cfg) {
             read_branch_heads_via_git(&bare, object_format)
         } else {
             read_branch_heads_files(&bare, object_format)
+        }
+    }
+
+    fn host(key: &str) -> Option<String> {
+        match key {
+            "user.name" => Some("Host Name\n".into()),
+            "user.email" => Some("host@example.com\n".into()),
+            _ => None,
         }
     }
 
@@ -2392,20 +2520,12 @@ mod tests {
             COMMIT_EMAIL_ENV => Some("env@example.com".to_string()),
             _ => None,
         };
-        let global = |k: &str| match k {
-            "user.name" => Some("Host Name\n".to_string()),
-            "user.email" => Some("host@example.com\n".to_string()),
-            _ => None,
-        };
         let id = |name: &str, email: &str| CommitIdentity {
             name: name.into(),
             email: email.into(),
         };
-        assert_eq!(CommitIdentity::resolve(env, global), id("Env Name", "env@example.com"));
-        assert_eq!(
-            CommitIdentity::resolve(none, global),
-            id("Host Name", "host@example.com")
-        );
+        assert_eq!(CommitIdentity::resolve(env, host), id("Env Name", "env@example.com"));
+        assert_eq!(CommitIdentity::resolve(none, host), id("Host Name", "host@example.com"));
         assert_eq!(CommitIdentity::resolve(none, none), id("anvil", "anvil@local"));
         let partial = |k: &str| (k == COMMIT_EMAIL_ENV).then(|| "e@x".to_string());
         let blank = |k: &str| (k == "user.name").then(|| "  ".to_string());
@@ -2415,42 +2535,22 @@ mod tests {
     #[test]
     fn identity_fallback_warning_fires_when_either_field_falls_back() {
         let none = |_: &str| None;
-        let global = |k: &str| match k {
-            "user.name" => Some("Host Name\n".to_string()),
-            "user.email" => Some("host@example.com\n".to_string()),
-            _ => None,
-        };
-        let only_name = |k: &str| (k == "user.name").then(|| "Host Name".to_string());
-        let only_email = |k: &str| (k == "user.email").then(|| "host@example.com".to_string());
+        assert_eq!(CommitIdentity::resolve(none, host).fallback_warning(), None);
 
-        assert_eq!(CommitIdentity::resolve(none, global).fallback_warning(), None);
-
-        let full_fallback = CommitIdentity::resolve(none, none);
-        let warn = full_fallback.fallback_warning();
-        assert!(
-            warn.as_deref().is_some_and(|w| {
-                w.contains("anvil <anvil@local>") && w.contains(COMMIT_NAME_ENV) && w.contains("user.name")
-            }),
-            "unexpected warning: {warn:?}"
-        );
-
-        let email_fallback = CommitIdentity::resolve(none, only_name);
-        assert!(
-            email_fallback
-                .fallback_warning()
-                .as_deref()
-                .is_some_and(|w| w.contains("Host Name <anvil@local>")),
-            "expected warning on email fallback"
-        );
-
-        let name_fallback = CommitIdentity::resolve(none, only_email);
-        assert!(
-            name_fallback
-                .fallback_warning()
-                .as_deref()
-                .is_some_and(|w| w.contains("anvil <host@example.com>")),
-            "expected warning on name fallback"
-        );
+        let warn = CommitIdentity::resolve(none, none)
+            .fallback_warning()
+            .unwrap_or_default();
+        for part in ["anvil <anvil@local>", COMMIT_NAME_ENV, "user.name"] {
+            assert!(warn.contains(part), "unexpected warning: {warn}");
+        }
+        for (key, value, want) in [
+            ("user.name", "Host Name", "Host Name <anvil@local>"),
+            ("user.email", "host@example.com", "anvil <host@example.com>"),
+        ] {
+            let partial = CommitIdentity::resolve(none, |k| (k == key).then(|| value.to_string()));
+            let warn = partial.fallback_warning();
+            assert!(warn.is_some_and(|w| w.contains(want)), "expected `{want}`");
+        }
     }
 
     #[test]
@@ -2519,40 +2619,22 @@ mod tests {
     }
 
     struct LeakFixture {
-        base: PathBuf,
+        base: TempBase,
         forge: PathBuf,
         work: PathBuf,
         remote: PathBuf,
     }
 
-    impl Drop for LeakFixture {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.base));
-        }
-    }
-
     impl LeakFixture {
         fn new(tag: &str) -> Result<Self> {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let base = std::env::temp_dir().join(format!("anvil-leak-{tag}-{}-{n}", std::process::id()));
-            drop(std::fs::remove_dir_all(&base));
+            let base = temp_base(tag);
             let forge = base.join("forge");
             let work = base.join("work");
             let remote = base.join("remote.git");
             let bare_repo = init_bare_repo(&forge, "demo", "main")?;
             let _ = run_git(&["init", "--bare", "-b", "main", &remote.to_string_lossy()], None)?;
-            std::fs::create_dir_all(&work)?;
             let origin = bare_repo.to_string_lossy().into_owned();
-            for args in [
-                &["init", "-q", "-b", "main"][..],
-                &["config", "user.name", "Test"],
-                &["config", "user.email", "test@local"],
-                &["remote", "add", "origin", &origin],
-            ] {
-                let _ = run_git(args, Some(&work))?;
-            }
+            init_work(&work, "main", &origin)?;
             Ok(Self {
                 base,
                 forge,
@@ -2561,17 +2643,7 @@ mod tests {
             })
         }
 
-        fn two_commits(&self) -> Result<(String, String)> {
-            self.commit_file("a.txt", "one\n")?;
-            let old_sha = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
-            self.commit_file("a.txt", "two\n")?;
-            let new_sha = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
-            assert_ne!(old_sha, new_sha);
-
-            Ok((old_sha, new_sha))
-        }
-
-        fn commit_file(&self, rel: &str, content: &str) -> Result<()> {
+        fn commit_file(&self, rel: &str, content: &str) -> Result<String> {
             let path = self.work.join(rel);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -2579,8 +2651,8 @@ mod tests {
             std::fs::write(&path, content)?;
             let _ = run_git(&["add", "-A"], Some(&self.work))?;
             let _ = run_git(&["commit", "-qm", &format!("write {rel}")], Some(&self.work))?;
-            let _ = run_git(&["push", "-q", "origin", "main"], Some(&self.work))?;
-            Ok(())
+            let _ = run_git(&["push", "-q", "origin", "HEAD"], Some(&self.work))?;
+            Ok(run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string())
         }
 
         fn remote_url(&self) -> String {
@@ -2597,14 +2669,12 @@ mod tests {
             full.push("--git-dir");
             full.push(bare_s.as_str());
             full.extend_from_slice(args);
-            run_git(&full, None)
+            Ok(run_git(&full, None)?.trim().to_string())
         }
 
         fn seed_two_commits(&self) -> Result<(String, String)> {
-            self.commit_file("a.txt", "one\n")?;
-            let first = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
-            self.commit_file("a.txt", "two\n")?;
-            let second = run_git(&["rev-parse", "HEAD"], Some(&self.work))?.trim().to_string();
+            let first = self.commit_file("a.txt", "one\n")?;
+            let second = self.commit_file("a.txt", "two\n")?;
             assert_ne!(first, second);
             Ok((first, second))
         }
@@ -2617,15 +2687,8 @@ mod tests {
         }
 
         fn resolve_commit(&self, rev: &str) -> Result<String> {
-            Ok(self
-                .git_bare(&[
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    &format!("{rev}^{{commit}}"),
-                ])?
-                .trim()
-                .to_string())
+            let commit = format!("{rev}^{{commit}}");
+            self.git_bare(&["rev-parse", "--verify", "--end-of-options", &commit])
         }
     }
 
@@ -2775,6 +2838,93 @@ mod tests {
     }
 
     #[test]
+    fn remote_urls_are_limited_to_known_transports() {
+        let ok =
+            "https://user@example.com/demo.git http://127.0.0.1:7781/git/demo.git ssh://git@example.com:22/demo.git \
+                  ssh://git@[::1]/demo.git git@example.com:org/demo.git example.com:demo.git file:///srv/demo.git \
+                  /srv/demo.git ../demo.git ./a:b";
+        for url in ok.split_whitespace() {
+            assert!(validate_remote_url(url).is_ok(), "{url:?} should be accepted");
+        }
+        let bad =
+            "- --receive-pack=touch --exec=touch ext::touch EXT::touch fd::7 https::https://example.com/demo.git ::x \
+                   ext://touch git://example.com/demo.git HTTPS://example.com/demo.git https:///demo.git :x \
+                   ssh://-oProxyCommand=touch/x ssh://git@-oProxyCommand=touch/x git@-oProxyCommand=touch:x";
+        let spaced = [
+            "",
+            " /srv/demo.git",
+            "/srv/a b",
+            "https://example.com/a\nb",
+            "/srv/a\0b",
+        ];
+        for url in bad.split_whitespace().chain(spaced) {
+            assert!(validate_remote_url(url).is_err(), "{url:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn mirror_push_never_runs_a_command_from_the_remote() -> Result<()> {
+        let fx = LeakFixture::new("mirror-injection")?;
+        fx.commit_file("a.txt", "a\n")?;
+        let marker = fx.base.join("marker");
+        let ext = format!("ext::touch {}", marker.display());
+        let _ = fx.git_bare(&["config", "protocol.ext.allow", "always"])?;
+        let _ = fx.git_bare(&["config", "remote.sneaky.url", &ext])?;
+        let receive_pack = format!("--receive-pack=touch {}", marker.display());
+        for (url, want) in [
+            (receive_pack.as_str(), "invalid remote url"),
+            (&ext, "invalid remote url"),
+            ("sneaky", "transport 'ext' not allowed"),
+        ] {
+            let err = mirror_push(&fx.forge, "demo", url, "main", false).err();
+            assert!(err.is_some_and(|e| e.to_string().contains(want)), "{url}");
+            assert!(!marker.exists(), "{url} ran a command");
+        }
+        let file_url = format!("file://{}", fx.remote_url());
+        let sha = mirror_push(&fx.forge, "demo", &file_url, "main", true)?;
+        assert_eq!(sha, branch_head_sha(&fx.forge, "demo", "main")?);
+        Ok(())
+    }
+
+    #[test]
+    fn branch_arguments_refuse_options_and_revision_expressions() -> Result<()> {
+        let fx = LeakFixture::new("branch-args")?;
+        fx.commit_file("a.txt", "a\n")?;
+        let option = "--upload-pack=/srv/exec.sh";
+        let _ = run_git(
+            &["push", "-q", "origin", &format!("main:refs/heads/{option}")],
+            Some(&fx.work),
+        )?;
+        let (forge, remote) = (&fx.forge, fx.remote_url());
+        let sha = branch_head_sha(forge, "demo", "main")?;
+        let svc = crate::AnvilService::open_memory(forge.clone())?;
+        let open = |head: &str, base: &str| svc.create_pr("demo", None, head, base, "t", "", false, "test");
+        let who = CommitIdentity::resolve(|_| None, |_| None);
+        let merge = |head: &str, base: &str| merge_branch(forge, "demo", head, &sha, base, "t", &who, &[]);
+        for bad in [option, "main..refs/heads/main", "main^{tree}", "main~1", "a:b", "a\nb"] {
+            let results = [
+                branch_head_sha(forge, "demo", bad).map(drop),
+                init_bare_repo(forge, "other", bad).map(drop),
+                pr_diff(forge, "demo", bad, "main").map(drop),
+                pr_diff(forge, "demo", "main", bad).map(drop),
+                ai_coauthor_commits(forge, "demo", bad, &sha).map(drop),
+                merge(bad, "main").map(drop),
+                merge("main", bad).map(drop),
+                check_leaks(forge, "demo", bad).map(drop),
+                mirror_push(forge, "demo", &remote, bad, false).map(drop),
+                open(bad, "main").map(drop),
+                open("main", bad).map(drop),
+            ];
+            for (i, result) in results.into_iter().enumerate() {
+                let refused = result.is_err_and(|e| e.to_string().contains("invalid branch name"));
+                assert!(refused, "{bad:?} call {i}");
+            }
+        }
+        assert!(!svc.repo_exists("other"));
+        Ok(())
+    }
+
+    #[test]
     fn check_leaks_errors_on_missing_branch() -> Result<()> {
         let fx = LeakFixture::new("missing-branch")?;
         fx.commit_file("readme.txt", "hello\n")?;
@@ -2782,18 +2932,9 @@ mod tests {
         Ok(())
     }
 
-    fn unique_temp(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("anvil-git-refs-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        dir
-    }
-
     #[test]
     fn pure_rust_ref_reader_handles_packed_refs_and_loose_overrides() -> Result<()> {
-        let root = unique_temp("packed-loose");
+        let root = temp_base("packed-loose");
         let forge = root.join("forge");
         let repo_dir = forge.join("demo.git");
         std::fs::create_dir_all(repo_dir.join("refs/heads/drover"))?;
@@ -2844,13 +2985,12 @@ mod tests {
         std::fs::write(repo_dir.join("HEAD"), format!("{sha_loose_main}\n"))?;
         assert_eq!(read_default_branch(&repo_dir), "main");
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn pure_rust_ref_reader_resolves_symrefs_and_guards_cycles() -> Result<()> {
-        let root = unique_temp("symrefs");
+        let root = temp_base("symrefs");
         let forge = root.join("forge");
         let repo_dir = forge.join("demo.git");
         std::fs::create_dir_all(repo_dir.join("refs/heads"))?;
@@ -2889,32 +3029,25 @@ mod tests {
         assert!(branch_head_sha(&forge, "demo", "broken-override").is_err());
         assert!(branch_head_sha(&forge, "demo", "loop-a").is_err());
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn pure_rust_ref_reader_matches_real_git_pack_refs_and_loose_updates() -> Result<()> {
         let fx = LeakFixture::new("pack-refs-compat")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let first_main = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let first_main = fx.commit_file("a.txt", "one\n")?;
 
         let _ = run_git(&["checkout", "-qb", "drover/issue-62"], Some(&fx.work))?;
-        std::fs::write(fx.work.join("b.txt"), "feat\n")?;
-        let _ = run_git(&["add", "-A"], Some(&fx.work))?;
-        let _ = run_git(&["commit", "-qm", "feat"], Some(&fx.work))?;
-        let _ = run_git(&["push", "-q", "origin", "drover/issue-62"], Some(&fx.work))?;
-        let feat_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let feat_sha = fx.commit_file("b.txt", "feat\n")?;
 
-        let bare = fx.forge.join("demo.git");
+        let bare = fx.bare_dir();
         let _ = run_git(&["--git-dir", &bare.to_string_lossy(), "pack-refs", "--all"], None)?;
         assert!(bare.join("packed-refs").is_file());
         assert_eq!(branch_head_sha(&fx.forge, "demo", "main")?, first_main);
         assert_eq!(branch_head_sha(&fx.forge, "demo", "drover/issue-62")?, feat_sha);
 
         let _ = run_git(&["checkout", "-q", "main"], Some(&fx.work))?;
-        fx.commit_file("a.txt", "two\n")?;
-        let second_main = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let second_main = fx.commit_file("a.txt", "two\n")?;
         assert_ne!(first_main, second_main);
 
         let heads = branch_heads(&fx.forge, "demo")?;
@@ -2925,8 +3058,7 @@ mod tests {
         );
         assert_eq!(branch_head_sha(&fx.forge, "demo", "main")?, second_main);
 
-        let repos = list_bare_repos(&fx.forge)?;
-        let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
+        let demo = fx.demo_repo()?;
         assert_eq!(demo.default_branch, "main");
         assert_eq!(demo.branches, vec!["drover/issue-62", "main"]);
         Ok(())
@@ -2935,29 +3067,17 @@ mod tests {
     #[test]
     fn pure_rust_ref_reader_matches_lock_suffix_case_sensitively() -> Result<()> {
         let fx = LeakFixture::new("lock-case")?;
-        let (old_sha, new_sha) = fx.two_commits()?;
+        let (old_sha, new_sha) = fx.seed_two_commits()?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(
-            &["--git-dir", &bare_s, "update-ref", "refs/heads/build.LOCK", &old_sha],
-            None,
-        )?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
-        let _ = run_git(
-            &["--git-dir", &bare_s, "update-ref", "refs/heads/build.LOCK", &new_sha],
-            None,
-        )?;
-        let _ = run_git(
-            &["--git-dir", &bare_s, "update-ref", "refs/heads/mixed.Lock", &old_sha],
-            None,
-        )?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/build.LOCK", &old_sha])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/build.LOCK", &new_sha])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/mixed.Lock", &old_sha])?;
         std::fs::write(bare.join("refs/heads/other.lock"), format!("{old_sha}\n"))?;
         std::fs::write(bare.join("refs/heads/build.LOCK.lock"), format!("{old_sha}\n"))?;
 
-        let git_lock_sha = run_git(&["--git-dir", &bare_s, "rev-parse", "refs/heads/build.LOCK"], None)?
-            .trim()
-            .to_string();
+        let git_lock_sha = fx.git_bare(&["rev-parse", "refs/heads/build.LOCK"])?;
         assert_eq!(git_lock_sha, new_sha);
 
         let heads = branch_heads(&fx.forge, "demo")?;
@@ -2973,16 +3093,11 @@ mod tests {
     #[test]
     fn pure_rust_ref_reader_handles_non_utf8_packed_refs_records() -> Result<()> {
         let fx = LeakFixture::new("non-utf8-packed")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let main_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let main_sha = fx.commit_file("a.txt", "one\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(
-            &["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &main_sha],
-            None,
-        )?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/staging", &main_sha])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
 
         let packed_path = bare.join("packed-refs");
         let mut raw = std::fs::read(&packed_path)?;
@@ -3000,8 +3115,7 @@ mod tests {
         assert_eq!(branch_head_sha(&fx.forge, "demo", "main")?, main_sha);
         assert_eq!(branch_head_sha(&fx.forge, "demo", "staging")?, main_sha);
 
-        let repos = list_bare_repos(&fx.forge)?;
-        let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
+        let demo = fx.demo_repo()?;
         assert_eq!(demo.branches, vec!["main", "staging"]);
         Ok(())
     }
@@ -3009,34 +3123,27 @@ mod tests {
     #[test]
     fn pure_rust_ref_reader_resolves_chained_symbolic_head() -> Result<()> {
         let fx = LeakFixture::new("head-symref-chain")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let sha = fx.commit_file("a.txt", "one\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let symref = |src: &str, dst: &str| run_git(&["--git-dir", &bare_s, "symbolic-ref", src, dst], None);
+        let bare = fx.bare_dir();
+        let symref = |src: &str, dst: &str| fx.git_bare(&["symbolic-ref", src, dst]);
 
         let _ = symref("refs/heads/alias", "refs/heads/staging")?;
         let _ = symref("HEAD", "refs/heads/alias")?;
-        let git_head = run_git(&["--git-dir", &bare_s, "symbolic-ref", "--short", "HEAD"], None)?
-            .trim()
-            .to_string();
+        let git_head = fx.git_bare(&["symbolic-ref", "--short", "HEAD"])?;
         assert_eq!(git_head, "staging");
         assert_eq!(read_default_branch(&bare), git_head);
-        let repos = list_bare_repos(&fx.forge)?;
-        let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
+        let demo = fx.demo_repo()?;
         assert_eq!(demo.default_branch, "staging");
 
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &sha], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/staging", &sha])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
         assert_eq!(read_default_branch(&bare), "staging");
 
         let _ = symref("refs/heads/hop2", "refs/heads/staging")?;
         let _ = symref("refs/heads/hop1", "refs/heads/hop2")?;
         let _ = symref("HEAD", "refs/heads/hop1")?;
-        let git_multi = run_git(&["--git-dir", &bare_s, "symbolic-ref", "--short", "HEAD"], None)?
-            .trim()
-            .to_string();
+        let git_multi = fx.git_bare(&["symbolic-ref", "--short", "HEAD"])?;
         assert_eq!(read_default_branch(&bare), git_multi);
         assert_eq!(git_multi, "staging");
         Ok(())
@@ -3045,7 +3152,7 @@ mod tests {
     #[test]
     fn pure_rust_ref_reader_guards_cyclic_and_invalid_symbolic_head() -> Result<()> {
         let fx = LeakFixture::new("head-symref-cycles")?;
-        let bare = fx.forge.join("demo.git");
+        let bare = fx.bare_dir();
 
         std::fs::write(bare.join("refs/heads/loop-a"), "ref: refs/heads/loop-b\n")?;
         std::fs::write(bare.join("refs/heads/loop-b"), "ref: refs/heads/loop-a\n")?;
@@ -3091,17 +3198,13 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let fx = LeakFixture::new("unreadable-loose")?;
-        let (old_sha, new_sha) = fx.two_commits()?;
+        let (old_sha, new_sha) = fx.seed_two_commits()?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &old_sha], None)?;
-        let _ = run_git(
-            &["--git-dir", &bare_s, "update-ref", "refs/heads/dangling", &old_sha],
-            None,
-        )?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &new_sha], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/feat", &old_sha])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/dangling", &old_sha])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/feat", &new_sha])?;
         symlink(bare.join("does-not-exist"), bare.join("refs/heads/dangling"))?;
 
         let loose_feat = bare.join("refs/heads/feat");
@@ -3127,23 +3230,20 @@ mod tests {
 
     #[test]
     fn non_files_refstorage_detection_recognizes_reftable_markers_and_config() -> Result<()> {
-        let root = unique_temp("refstorage-detect");
+        let root = temp_base("refstorage-detect");
         let repo = root.join("demo.git");
         std::fs::create_dir_all(repo.join("refs/heads"))?;
         std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n")?;
-        std::fs::write(repo.join("config"), "[core]\n\trepositoryformatversion = 0\n")?;
+        write_config(&repo, "[core]\n\trepositoryformatversion = 0\n")?;
         assert!(!uses_non_files_ref_storage(&repo));
 
-        std::fs::write(
-            repo.join("config"),
+        write_config(
+            &repo,
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = reftable\n",
         )?;
         assert!(uses_non_files_ref_storage(&repo));
 
-        std::fs::write(
-            repo.join("config"),
-            "[extensions]\n\trefstorage = reftable\n\trefstorage = files\n",
-        )?;
+        write_config(&repo, "[extensions]\n\trefstorage = reftable\n\trefstorage = files\n")?;
         assert!(!uses_non_files_ref_storage(&repo));
 
         std::fs::write(repo.join("HEAD"), "ref: refs/heads/.invalid\n")?;
@@ -3153,37 +3253,25 @@ mod tests {
         std::fs::create_dir_all(repo.join("reftable"))?;
         assert!(uses_non_files_ref_storage(&repo));
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn reftable_repo_reads_default_branch_branches_and_head_shas() -> Result<()> {
         let fx = LeakFixture::new("reftable")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let main_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let main_sha = fx.commit_file("a.txt", "one\n")?;
         let _ = run_git(&["checkout", "-qb", "feat/reftable"], Some(&fx.work))?;
-        std::fs::write(fx.work.join("b.txt"), "two\n")?;
-        let _ = run_git(&["add", "-A"], Some(&fx.work))?;
-        let _ = run_git(&["commit", "-qm", "feat"], Some(&fx.work))?;
-        let _ = run_git(&["push", "-q", "origin", "feat/reftable"], Some(&fx.work))?;
-        let feat_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let feat_sha = fx.commit_file("b.txt", "two\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        if run_git(
-            &["--git-dir", &bare_s, "refs", "migrate", "--ref-format=reftable"],
-            None,
-        )
-        .is_err()
-        {
+        let bare = fx.bare_dir();
+        if fx.git_bare(&["refs", "migrate", "--ref-format=reftable"]).is_err() {
             return Ok(());
         }
         assert!(uses_non_files_ref_storage(&bare));
 
         assert_eq!(read_default_branch(&bare), "main");
 
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/tags/main", &main_sha], None)?;
+        let _ = fx.git_bare(&["update-ref", "refs/tags/main", &main_sha])?;
 
         assert_eq!(read_default_branch(&bare), "heads/main");
         assert_eq!(branch_head_sha(&fx.forge, "demo", "main")?, main_sha);
@@ -3194,8 +3282,7 @@ mod tests {
         assert_eq!(heads.get("main").map(String::as_str), Some(main_sha.as_str()));
         assert_eq!(heads.get("feat/reftable").map(String::as_str), Some(feat_sha.as_str()));
 
-        let repos = list_bare_repos(&fx.forge)?;
-        let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
+        let demo = fx.demo_repo()?;
         assert_eq!(demo.default_branch, "heads/main");
         assert_eq!(demo.default_ref, "refs/heads/main");
         assert_eq!(demo.branches, vec!["feat/reftable", "heads/main"]);
@@ -3205,28 +3292,16 @@ mod tests {
     #[test]
     fn packed_branch_resolves_when_empty_directory_exists_at_loose_path() -> Result<()> {
         let fx = LeakFixture::new("packed-dir-at-ref")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let sha = fx.commit_file("a.txt", "one\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/release", &sha], None)?;
-        let _ = run_git(
-            &["--git-dir", &bare_s, "symbolic-ref", "HEAD", "refs/heads/release"],
-            None,
-        )?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/release", &sha])?;
+        let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/release"])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
         std::fs::create_dir_all(bare.join("refs/heads/release"))?;
 
-        let git_sha = run_git(
-            &["--git-dir", &bare_s, "rev-parse", "--verify", "refs/heads/release"],
-            None,
-        )?
-        .trim()
-        .to_string();
-        let git_head = run_git(&["--git-dir", &bare_s, "symbolic-ref", "--short", "HEAD"], None)?
-            .trim()
-            .to_string();
+        let git_sha = fx.git_bare(&["rev-parse", "--verify", "refs/heads/release"])?;
+        let git_head = fx.git_bare(&["symbolic-ref", "--short", "HEAD"])?;
         assert_eq!(git_sha, sha);
         assert_eq!(git_head, "release");
 
@@ -3236,8 +3311,7 @@ mod tests {
         assert_eq!(heads.get("release").map(String::as_str), Some(sha.as_str()));
         let batch = resolve_branch_heads(&fx.forge, "demo", ["release"])?;
         assert_eq!(batch.get("release").map(String::as_str), Some(sha.as_str()));
-        let repos = list_bare_repos(&fx.forge)?;
-        let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
+        let demo = fx.demo_repo()?;
         assert_eq!(demo.default_branch, "release");
         assert!(demo.branches.iter().any(|b| b == "release"));
         Ok(())
@@ -3246,28 +3320,23 @@ mod tests {
     #[test]
     fn concurrent_pack_refs_between_loose_and_packed_read_never_returns_stale_sha() -> Result<()> {
         let fx = LeakFixture::new("concurrent-pack-hook")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let v1 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let v2 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "three\n")?;
-        let v3 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let (v1, v2) = fx.seed_two_commits()?;
+        let v3 = fx.commit_file("a.txt", "three\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &v1], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &v2], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/feat", &v1])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/feat", &v2])?;
 
         let scanned = read_branch_heads_files_with(&bare, ObjectFormat::Sha1, || {
-            drop(run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None));
+            drop(fx.git_bare(&["pack-refs", "--all"]));
         })?;
         assert_eq!(scanned.get("feat").map(String::as_str), Some(v2.as_str()));
         assert!(!bare.join("refs/heads/feat").exists());
 
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &v3], None)?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/feat", &v3])?;
         let resolved = resolve_branch_heads_files_with(&bare, ["feat", "main"], ObjectFormat::Sha1, || {
-            drop(run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None));
+            drop(fx.git_bare(&["pack-refs", "--all"]));
         });
         assert_eq!(resolved.get("feat").map(String::as_str), Some(v3.as_str()));
         assert_eq!(resolved.get("main").map(String::as_str), Some(v3.as_str()));
@@ -3277,44 +3346,13 @@ mod tests {
     #[test]
     fn reftable_branch_resolution_requires_exact_branch_refs() -> Result<()> {
         let fx = LeakFixture::new("reftable-exact-refs")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let parent_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let tip_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        assert_ne!(parent_sha, tip_sha);
+        let (_, tip_sha) = fx.seed_two_commits()?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(
-            &["--git-dir", &bare_s, "update-ref", "refs/heads/topic", &tip_sha],
-            None,
-        )?;
-        let _ = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "symbolic-ref",
-                "refs/heads/alias",
-                "refs/heads/topic",
-            ],
-            None,
-        )?;
-        let _ = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "symbolic-ref",
-                "refs/heads/dangling",
-                "refs/heads/missing",
-            ],
-            None,
-        )?;
-        if run_git(
-            &["--git-dir", &bare_s, "refs", "migrate", "--ref-format=reftable"],
-            None,
-        )
-        .is_err()
-        {
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/topic", &tip_sha])?;
+        let _ = fx.git_bare(&["symbolic-ref", "refs/heads/alias", "refs/heads/topic"])?;
+        let _ = fx.git_bare(&["symbolic-ref", "refs/heads/dangling", "refs/heads/missing"])?;
+        if fx.git_bare(&["refs", "migrate", "--ref-format=reftable"]).is_err() {
             return Ok(());
         }
         assert!(uses_non_files_ref_storage(&bare));
@@ -3340,17 +3378,12 @@ mod tests {
     #[test]
     fn sha1_repo_rejects_64_char_oids_in_loose_and_packed_refs() -> Result<()> {
         let fx = LeakFixture::new("sha1-reject-64")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let main_sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let main_sha = fx.commit_file("a.txt", "one\n")?;
         assert_eq!(main_sha.len(), 40);
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(
-            &["--git-dir", &bare_s, "update-ref", "refs/heads/feat", &main_sha],
-            None,
-        )?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/feat", &main_sha])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
 
         let bogus_64 = format!("{:064x}", 1_u8);
         std::fs::write(bare.join("refs/heads/invalid64"), format!("{bogus_64}\n"))?;
@@ -3376,13 +3409,12 @@ mod tests {
 
     #[test]
     fn sha256_repo_accepts_64_char_oids_and_rejects_40_char_oids() -> Result<()> {
-        let root = unique_temp("sha256-oids");
+        let root = temp_base("sha256-oids");
         let forge = root.join("forge");
         let bare = forge.join("demo.git");
         std::fs::create_dir_all(&forge)?;
         let bare_s = bare.to_string_lossy().into_owned();
         if run_git(&["init", "--bare", "-q", "--object-format=sha256", &bare_s], None).is_err() {
-            drop(std::fs::remove_dir_all(&root));
             return Ok(());
         }
         let tree = run_git(&["--git-dir", &bare_s, "hash-object", "-t", "tree", "/dev/null"], None)?;
@@ -3412,87 +3444,64 @@ mod tests {
         assert!(!heads.contains_key("bad40"));
         assert!(!heads.contains_key("packed40"));
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn repo_object_format_config_validation_rejects_invalid_extensions() -> Result<()> {
-        let root = unique_temp("objectformat-config");
+        let root = temp_base("objectformat-config");
         let forge = root.join("forge");
         let bare = forge.join("demo.git");
         std::fs::create_dir_all(bare.join("refs/heads"))?;
         let sha1 = format!("{:040x}", 1_u8);
         std::fs::write(bare.join("refs/heads/main"), format!("{sha1}\n"))?;
 
-        std::fs::write(
-            bare.join("config"),
+        write_config(
+            &bare,
             "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tobjectformat = sha256\n",
         )?;
         assert!(branch_head_sha(&forge, "demo", "main").is_err());
 
-        std::fs::write(
-            bare.join("config"),
+        write_config(
+            &bare,
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = bogus\n",
         )?;
         assert!(branch_head_sha(&forge, "demo", "main").is_err());
 
-        std::fs::write(
-            bare.join("config"),
+        write_config(
+            &bare,
             "[extensions]\n\tobjectformat = sha256\n\tobjectformat = sha1\n[core]\n\trepositoryformatversion = 1\n",
         )?;
         assert_eq!(branch_head_sha(&forge, "demo", "main")?, sha1);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn symref_preserves_unicode_whitespace_in_target_branch_name() -> Result<()> {
         let fx = LeakFixture::new("symref-nbsp")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let c1 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let c2 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        assert_ne!(c1, c2);
+        let (c1, c2) = fx.seed_two_commits()?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
+        let bare = fx.bare_dir();
         let nbsp_branch = "dev\u{00A0}";
         let nbsp_ref = format!("refs/heads/{nbsp_branch}");
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/dev", &c1], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", &nbsp_ref, &c2], None)?;
-        let _ = run_git(
-            &["--git-dir", &bare_s, "symbolic-ref", "refs/heads/topic", &nbsp_ref],
-            None,
-        )?;
-        let _ = run_git(&["--git-dir", &bare_s, "symbolic-ref", "HEAD", &nbsp_ref], None)?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/dev", &c1])?;
+        let _ = fx.git_bare(&["update-ref", &nbsp_ref, &c2])?;
+        let _ = fx.git_bare(&["symbolic-ref", "refs/heads/topic", &nbsp_ref])?;
+        let _ = fx.git_bare(&["symbolic-ref", "HEAD", &nbsp_ref])?;
 
-        let git_topic = run_git(
-            &[
-                "--git-dir",
-                &bare_s,
-                "show-ref",
-                "--verify",
-                "--hash",
-                "refs/heads/topic",
-            ],
-            None,
-        )?
-        .trim()
-        .to_string();
+        let git_topic = fx.git_bare(&["show-ref", "--verify", "--hash", "refs/heads/topic"])?;
         assert_eq!(git_topic, c2);
         assert_eq!(branch_head_sha(&fx.forge, "demo", "topic")?, c2);
         assert_eq!(branch_head_sha(&fx.forge, "demo", "dev")?, c1);
-        assert_eq!(read_default_branch(&bare), nbsp_branch);
-        assert_eq!(read_default_branch_via_git(&bare), nbsp_branch);
+        assert_default_branch(&bare, nbsp_branch, "");
 
         let batch = resolve_branch_heads(&fx.forge, "demo", ["topic", "dev", nbsp_branch])?;
         assert_eq!(batch.get("topic").map(String::as_str), Some(c2.as_str()));
         assert_eq!(batch.get("dev").map(String::as_str), Some(c1.as_str()));
         assert_eq!(batch.get(nbsp_branch).map(String::as_str), Some(c2.as_str()));
 
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
         assert_eq!(branch_head_sha(&fx.forge, "demo", "topic")?, c2);
         let packed_batch = resolve_branch_heads(&fx.forge, "demo", ["topic", "dev"])?;
         assert_eq!(packed_batch.get("topic").map(String::as_str), Some(c2.as_str()));
@@ -3508,16 +3517,12 @@ mod tests {
     #[test]
     fn batch_resolve_preserves_loose_heads_when_packed_refs_is_unreadable() -> Result<()> {
         let fx = LeakFixture::new("batch-unreadable-packed")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let c1 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let c2 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let (c1, c2) = fx.seed_two_commits()?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/feature", &c2], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/other", &c1], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "-d", "refs/heads/other"], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/feature", &c2])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/other", &c1])?;
+        let _ = fx.git_bare(&["update-ref", "-d", "refs/heads/other"])?;
         let packed_path = bare.join("packed-refs");
         drop(std::fs::remove_file(&packed_path));
         std::fs::create_dir(&packed_path)?;
@@ -3535,26 +3540,16 @@ mod tests {
     #[test]
     fn symlink_symbolic_refs_match_git_prefer_symlink_refs() -> Result<()> {
         let fx = LeakFixture::new("prefer-symlink-refs")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let c1 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let c2 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "three\n")?;
-        let c3 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let (c1, c2) = fx.seed_two_commits()?;
+        let c3 = fx.commit_file("a.txt", "three\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let git_bare = |args: &[&str]| {
-            let mut full = vec!["--git-dir", &bare_s];
-            full.extend_from_slice(args);
-            run_git(&full, None)
-        };
-        let _ = git_bare(&["update-ref", "refs/heads/main", &c1])?;
-        let _ = git_bare(&["update-ref", "refs/heads/staging", &c2])?;
-        let _ = git_bare(&["update-ref", "refs/heads/refs/heads/staging", &c3])?;
-        let _ = git_bare(&["config", "core.preferSymlinkRefs", "true"])?;
-        let _ = git_bare(&["symbolic-ref", "HEAD", "refs/heads/staging"])?;
-        let _ = git_bare(&["symbolic-ref", "refs/heads/topic", "refs/heads/staging"])?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/main", &c1])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/staging", &c2])?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/refs/heads/staging", &c3])?;
+        let _ = fx.git_bare(&["config", "core.preferSymlinkRefs", "true"])?;
+        let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/staging"])?;
+        let _ = fx.git_bare(&["symbolic-ref", "refs/heads/topic", "refs/heads/staging"])?;
         assert!(std::fs::symlink_metadata(bare.join("HEAD"))?.file_type().is_symlink());
         assert!(std::fs::symlink_metadata(bare.join("refs/heads/topic"))?
             .file_type()
@@ -3562,11 +3557,10 @@ mod tests {
 
         for pack in [false, true] {
             if pack {
-                let _ = git_bare(&["update-ref", "-d", "refs/heads/refs/heads/staging"])?;
-                let _ = git_bare(&["pack-refs", "--all"])?;
+                let _ = fx.git_bare(&["update-ref", "-d", "refs/heads/refs/heads/staging"])?;
+                let _ = fx.git_bare(&["pack-refs", "--all"])?;
             }
-            assert_eq!(read_default_branch_via_git(&bare), "staging");
-            assert_eq!(read_default_branch(&bare), "staging");
+            assert_default_branch(&bare, "staging", "");
             assert_eq!(branch_head_sha_via_git(&bare, "demo", "topic", ObjectFormat::Sha1)?, c2);
             assert_eq!(branch_head_sha(&fx.forge, "demo", "topic")?, c2);
             let batch = resolve_branch_heads(&fx.forge, "demo", ["topic"])?;
@@ -3585,14 +3579,10 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let fx = LeakFixture::new("non-ref-symlinks")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let c1 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let c2 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let (c1, c2) = fx.seed_two_commits()?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &c1], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/staging", &c1])?;
 
         symlink("staging", bare.join("refs/heads/rel-link"))?;
         std::fs::create_dir_all(bare.join("refs/heads/refs/heads"))?;
@@ -3618,21 +3608,19 @@ mod tests {
     #[test]
     fn symref_chain_depth_matches_git_max_depth() -> Result<()> {
         let fx = LeakFixture::new("symref-depth")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let sha = fx.commit_file("a.txt", "one\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/a0", &sha], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/a0", &sha])?;
         for i in 1..=6 {
             let src = format!("refs/heads/a{i}");
             let dst = format!("refs/heads/a{}", i - 1);
-            let _ = run_git(&["--git-dir", &bare_s, "symbolic-ref", &src, &dst], None)?;
+            let _ = fx.git_bare(&["symbolic-ref", &src, &dst])?;
         }
 
         for pack in [false, true] {
             if pack {
-                let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
+                let _ = fx.git_bare(&["pack-refs", "--all"])?;
             }
             assert_eq!(branch_head_sha_via_git(&bare, "demo", "a4", ObjectFormat::Sha1)?, sha);
             assert_eq!(branch_head_sha(&fx.forge, "demo", "a4")?, sha);
@@ -3654,33 +3642,15 @@ mod tests {
     #[test]
     fn symbolic_head_chain_depth_matches_git_max_depth() -> Result<()> {
         let fx = LeakFixture::new("head-symref-depth")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let sha = fx.commit_file("a.txt", "one\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/a0", &sha], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/a0", &sha])?;
         for i in 1..=4 {
-            let _ = run_git(
-                &[
-                    "--git-dir",
-                    &bare_s,
-                    "symbolic-ref",
-                    &format!("refs/heads/a{i}"),
-                    &format!("refs/heads/a{}", i - 1),
-                ],
-                None,
-            )?;
-            let _ = run_git(
-                &[
-                    "--git-dir",
-                    &bare_s,
-                    "symbolic-ref",
-                    &format!("refs/heads/u{i}"),
-                    &format!("refs/heads/u{}", i - 1),
-                ],
-                None,
-            )?;
+            for chain in ["a", "u"] {
+                let (src, dst) = (format!("refs/heads/{chain}{i}"), format!("refs/heads/{chain}{}", i - 1));
+                let _ = fx.git_bare(&["symbolic-ref", &src, &dst])?;
+            }
         }
 
         for (target, expected) in [
@@ -3689,9 +3659,8 @@ mod tests {
             ("refs/heads/u3", "u0"),
             ("refs/heads/u4", "main"),
         ] {
-            let _ = run_git(&["--git-dir", &bare_s, "symbolic-ref", "HEAD", target], None)?;
-            assert_eq!(read_default_branch_via_git(&bare), expected, "git HEAD->{target}");
-            assert_eq!(read_default_branch(&bare), expected, "files HEAD->{target}");
+            let _ = fx.git_bare(&["symbolic-ref", "HEAD", target])?;
+            assert_default_branch(&bare, expected, &format!("HEAD->{target}"));
         }
         Ok(())
     }
@@ -3699,16 +3668,11 @@ mod tests {
     #[test]
     fn symref_to_non_utf8_packed_target_resolves_across_all_paths() -> Result<()> {
         let fx = LeakFixture::new("symref-non-utf8-target")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let c1 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        fx.commit_file("a.txt", "two\n")?;
-        let c2 = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        assert_ne!(c1, c2);
+        let (c1, c2) = fx.seed_two_commits()?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &c1], None)?;
-        let _ = run_git(&["--git-dir", &bare_s, "pack-refs", "--all"], None)?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/staging", &c1])?;
+        let _ = fx.git_bare(&["pack-refs", "--all"])?;
 
         let mut packed = std::fs::read(bare.join("packed-refs"))?;
         packed.extend_from_slice(c2.as_bytes());
@@ -3718,12 +3682,7 @@ mod tests {
         std::fs::write(bare.join("refs/heads/topic"), b"ref: refs/heads/zbad\xff\n")?;
         std::fs::write(bare.join("refs/heads/hop"), b"ref: refs/heads/topic\n")?;
 
-        let git_topic = run_git(
-            &["--git-dir", &bare_s, "rev-parse", "--verify", "refs/heads/topic"],
-            None,
-        )?
-        .trim()
-        .to_string();
+        let git_topic = fx.git_bare(&["rev-parse", "--verify", "refs/heads/topic"])?;
         assert_eq!(git_topic, c2);
 
         assert_eq!(branch_head_sha(&fx.forge, "demo", "topic")?, c2);
@@ -3739,8 +3698,7 @@ mod tests {
         assert_eq!(heads.get("hop").map(String::as_str), Some(c2.as_str()));
         assert_eq!(heads.get("staging").map(String::as_str), Some(c1.as_str()));
 
-        let repos = list_bare_repos(&fx.forge)?;
-        let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
+        let demo = fx.demo_repo()?;
         assert!(demo.branches.iter().any(|b| b == "topic"));
         assert!(demo.branches.iter().any(|b| b == "hop"));
 
@@ -3754,12 +3712,7 @@ mod tests {
                 OsStr::from_bytes(b"refs/heads/zbad\xff"),
                 bare.join("refs/heads/symtopic"),
             )?;
-            let git_sym = run_git(
-                &["--git-dir", &bare_s, "rev-parse", "--verify", "refs/heads/symtopic"],
-                None,
-            )?
-            .trim()
-            .to_string();
+            let git_sym = fx.git_bare(&["rev-parse", "--verify", "refs/heads/symtopic"])?;
             assert_eq!(git_sym, c2);
             assert_eq!(branch_head_sha(&fx.forge, "demo", "symtopic")?, c2);
             let sym_batch = resolve_branch_heads(&fx.forge, "demo", ["symtopic"])?;
@@ -3810,15 +3763,13 @@ mod tests {
     #[test]
     fn git_refname_validation_rejects_invalid_branch_names_consistently() -> Result<()> {
         let fx = LeakFixture::new("refname-validation")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
+        let sha = fx.commit_file("a.txt", "one\n")?;
+        let bare = fx.bare_dir();
 
         let valid_branches = ["valid", "a./b", "@", "build.LOCK"];
         for branch in valid_branches {
             let full = format!("refs/heads/{branch}");
-            let _ = run_git(&["--git-dir", &bare_s, "update-ref", &full, &sha], None)?;
+            let _ = fx.git_bare(&["update-ref", &full, &sha])?;
         }
         let all_invalid = seed_invalid_branch_refs(&bare, &sha)?;
 
@@ -3854,32 +3805,29 @@ mod tests {
 
     fn assert_repo_format_version_extensions_and_rejections(forge: &Path, bare: &Path, sha: &str) -> Result<()> {
         for raw in ["0x1", "01", "+1"] {
-            std::fs::write(
-                bare.join("config"),
-                format!("[core]\n\trepositoryformatversion = {raw}\n[extensions]\n\tobjectformat = sha1\n"),
+            write_config(
+                bare,
+                &format!("[core]\n\trepositoryformatversion = {raw}\n[extensions]\n\tobjectformat = sha1\n"),
             )?;
             assert_eq!(branch_head_sha(forge, "demo", "staging")?, sha, "ext raw={raw}");
         }
-        std::fs::write(
-            bare.join("config"),
+        write_config(
+            bare,
             "[core]\n\trepositoryformatversion = 0x0\n[extensions]\n\tobjectformat = sha256\n",
         )?;
         assert!(branch_head_sha(forge, "demo", "staging").is_err());
 
         for bad in ["08", "0x", "0xg", "1x", "2", "0x2", "010", "1k", "", "\"0x0 \""] {
-            std::fs::write(
-                bare.join("config"),
-                format!("[core]\n\trepositoryformatversion = {bad}\n\tbare = true\n"),
+            write_config(
+                bare,
+                &format!("[core]\n\trepositoryformatversion = {bad}\n\tbare = true\n"),
             )?;
             assert!(
                 branch_head_sha(forge, "demo", "staging").is_err(),
                 "expected `{bad}` to be rejected"
             );
         }
-        std::fs::write(
-            bare.join("config"),
-            "[core]\n\trepositoryformatversion\n\tbare = true\n",
-        )?;
+        write_config(bare, "[core]\n\trepositoryformatversion\n\tbare = true\n")?;
         assert!(branch_head_sha(forge, "demo", "staging").is_err());
         Ok(())
     }
@@ -3887,16 +3835,11 @@ mod tests {
     #[test]
     fn repository_format_version_parses_git_integer_formats() -> Result<()> {
         let fx = LeakFixture::new("repo-format-version-int")?;
-        fx.commit_file("a.txt", "one\n")?;
-        let sha = run_git(&["rev-parse", "HEAD"], Some(&fx.work))?.trim().to_string();
+        let sha = fx.commit_file("a.txt", "one\n")?;
 
-        let bare = fx.forge.join("demo.git");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let _ = run_git(&["--git-dir", &bare_s, "update-ref", "refs/heads/staging", &sha], None)?;
-        let _ = run_git(
-            &["--git-dir", &bare_s, "symbolic-ref", "HEAD", "refs/heads/staging"],
-            None,
-        )?;
+        let bare = fx.bare_dir();
+        let _ = fx.git_bare(&["update-ref", "refs/heads/staging", &sha])?;
+        let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/staging"])?;
 
         for raw in [
             "0",
@@ -3914,18 +3857,15 @@ mod tests {
             "0\"x\"0",
             "0x0 # inline comment",
         ] {
-            std::fs::write(
-                bare.join("config"),
-                format!("[core]\n\trepositoryformatversion = {raw}\n\tbare = true\n"),
+            write_config(
+                &bare,
+                &format!("[core]\n\trepositoryformatversion = {raw}\n\tbare = true\n"),
             )?;
-            let git_head = run_git(&["--git-dir", &bare_s, "symbolic-ref", "--short", "HEAD"], None)?
-                .trim()
-                .to_string();
+            let git_head = fx.git_bare(&["symbolic-ref", "--short", "HEAD"])?;
             assert_eq!(git_head, "staging", "git raw={raw}");
             assert_eq!(read_default_branch(&bare), "staging", "raw={raw}");
             assert_eq!(branch_head_sha(&fx.forge, "demo", "staging")?, sha, "raw={raw}");
-            let repos = list_bare_repos(&fx.forge)?;
-            let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
+            let demo = fx.demo_repo()?;
             assert_eq!(demo.default_branch, "staging", "list_bare_repos raw={raw}");
             assert!(
                 demo.branches.iter().any(|b| b == "staging"),
@@ -4035,7 +3975,7 @@ mod tests {
 
     #[test]
     fn sha256_repo_with_utf8_bom_config_lists_and_resolves_branches() -> Result<()> {
-        let root = unique_temp("sha256-bom");
+        let root = temp_base("sha256-bom");
         let forge = root.join("forge");
         std::fs::create_dir_all(&forge)?;
         let bare = forge.join("bom.git");
@@ -4045,7 +3985,6 @@ mod tests {
             out
         })?;
         assert_sha256_repo_reads(&forge, &bare, "bom", &staging_sha, &topic_sha)?;
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -4100,7 +4039,7 @@ mod tests {
 
     #[test]
     fn sha256_repo_with_multiline_config_lists_and_resolves_branches() -> Result<()> {
-        let root = unique_temp("sha256-multiline");
+        let root = temp_base("sha256-multiline");
         let forge = root.join("forge");
         std::fs::create_dir_all(&forge)?;
         let bare = forge.join("multiline.git");
@@ -4111,7 +4050,6 @@ mod tests {
                 .into_bytes()
         })?;
         assert_sha256_repo_reads(&forge, &bare, "multiline", &staging_sha, &topic_sha)?;
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -4132,8 +4070,7 @@ mod tests {
         }
         for (target, short, sha) in cases {
             let _ = fx.git_bare(&["symbolic-ref", "HEAD", target])?;
-            assert_eq!(read_default_branch(&bare), short, "files HEAD->{target}");
-            assert_eq!(read_default_branch_via_git(&bare), short, "git HEAD->{target}");
+            assert_default_branch(&bare, short, &format!("HEAD->{target}"));
             let demo = fx.demo_repo()?;
             assert_eq!(demo.default_branch, short, "list_bare_repos HEAD->{target}");
             assert_eq!(demo.default_ref, target);
@@ -4142,8 +4079,7 @@ mod tests {
 
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/release"])?;
         let _ = fx.git_bare(&["pack-refs", "--all", "--prune"])?;
-        assert_eq!(read_default_branch(&bare), "heads/release");
-        assert_eq!(read_default_branch_via_git(&bare), "heads/release");
+        assert_default_branch(&bare, "heads/release", "");
 
         let edge_cases = [
             ("refs/tags/unborn", tag.as_str(), "refs/heads/unborn", "heads/unborn"),
@@ -4163,8 +4099,7 @@ mod tests {
         for (extra_ref, extra_sha, head_target, expected) in edge_cases {
             let _ = fx.git_bare(&["update-ref", extra_ref, extra_sha])?;
             let _ = fx.git_bare(&["symbolic-ref", "HEAD", head_target])?;
-            assert_eq!(read_default_branch(&bare), expected, "files {head_target}");
-            assert_eq!(read_default_branch_via_git(&bare), expected, "git {head_target}");
+            assert_default_branch(&bare, expected, head_target);
         }
         Ok(())
     }
@@ -4247,8 +4182,7 @@ mod tests {
             let _ = fx.git_bare(&["update-ref", &full_ref, &new_sha])?;
             let _ = fx.git_bare(&["symbolic-ref", "HEAD", &full_ref])?;
 
-            assert_eq!(read_default_branch(&bare), *expected, "files HEAD->{full_ref}");
-            assert_eq!(read_default_branch_via_git(&bare), *expected, "git HEAD->{full_ref}");
+            assert_default_branch(&bare, expected, &format!("HEAD->{full_ref}"));
 
             let demo = fx.demo_repo()?;
             assert_eq!(demo.default_branch, *expected);
@@ -4264,8 +4198,7 @@ mod tests {
         let full_old = format!("refs/heads/{old_sha}");
         let _ = fx.git_bare(&["update-ref", &format!("refs/heads/heads/{old_sha}"), &old_sha])?;
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", &full_old])?;
-        assert_eq!(read_default_branch(&bare), full_old);
-        assert_eq!(read_default_branch_via_git(&bare), full_old);
+        assert_default_branch(&bare, &full_old, "");
         let demo = fx.demo_repo()?;
         assert_eq!(demo.default_branch, full_old);
         assert!(demo.branches.contains(&full_old));
@@ -4275,39 +4208,25 @@ mod tests {
 
     #[test]
     fn sha256_repo_qualifies_64_hex_branch_but_keeps_40_hex_branch() -> Result<()> {
-        let root = unique_temp("sha256-branch-name");
+        let root = temp_base("sha256-branch-name");
         let forge = root.join("forge");
         std::fs::create_dir_all(&forge)?;
         let bare = forge.join("demo.git");
         let (old_sha, new_sha) = seed_sha256_repo_with_config(&bare, |orig| orig)?;
 
-        let bare_s = bare.to_string_lossy().into_owned();
         let forty_hex = "a".repeat(40);
         let full_64 = format!("refs/heads/{old_sha}");
         let full_40 = format!("refs/heads/{forty_hex}");
         for args in [
-            &[
-                "--git-dir",
-                bare_s.as_str(),
-                "update-ref",
-                full_64.as_str(),
-                new_sha.as_str(),
-            ][..],
-            &[
-                "--git-dir",
-                bare_s.as_str(),
-                "update-ref",
-                full_40.as_str(),
-                new_sha.as_str(),
-            ],
-            &["--git-dir", bare_s.as_str(), "symbolic-ref", "HEAD", full_64.as_str()],
+            ["update-ref", &full_64, &new_sha],
+            ["update-ref", &full_40, &new_sha],
+            ["symbolic-ref", "HEAD", &full_64],
         ] {
-            let _ = run_git(args, None)?;
+            let _ = run_git(&args, Some(&bare))?;
         }
 
         let expected_64 = format!("heads/{old_sha}");
-        assert_eq!(read_default_branch(&bare), expected_64);
-        assert_eq!(read_default_branch_via_git(&bare), expected_64);
+        assert_default_branch(&bare, &expected_64, "");
         let repos = list_bare_repos(&forge)?;
         let demo = repos.first().ok_or_else(|| anyhow!("expected demo"))?;
         assert_eq!(demo.default_branch, expected_64);
@@ -4315,7 +4234,6 @@ mod tests {
         assert!(demo.branches.contains(&forty_hex));
         assert_eq!(list_branch_names_via_git(&bare, ObjectFormat::Sha256)?, demo.branches);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -4333,8 +4251,7 @@ mod tests {
         for (full_ref, expected) in cases {
             let _ = fx.git_bare(&["update-ref", full_ref, &topic_sha])?;
             let _ = fx.git_bare(&["symbolic-ref", "HEAD", full_ref])?;
-            assert_eq!(read_default_branch(&bare), expected, "files {full_ref}");
-            assert_eq!(read_default_branch_via_git(&bare), expected, "git {full_ref}");
+            assert_default_branch(&bare, expected, full_ref);
             let demo = fx.demo_repo()?;
             assert_eq!(demo.default_branch, expected, "list_bare_repos {full_ref}");
             assert_eq!(fx.resolve_commit(expected)?, topic_sha);
@@ -4342,8 +4259,7 @@ mod tests {
 
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/remotes/origin/topic"])?;
         let _ = fx.git_bare(&["update-ref", "refs/heads/remotes/origin/topic", &other_sha])?;
-        assert_eq!(read_default_branch(&bare), "refs/remotes/origin/topic");
-        assert_eq!(read_default_branch_via_git(&bare), "refs/remotes/origin/topic");
+        assert_default_branch(&bare, "refs/remotes/origin/topic", "");
 
         let _ = fx.git_bare(&["update-ref", "-d", "refs/heads/remotes/origin/topic"])?;
         let _ = fx.git_bare(&["update-ref", "refs/heads/remotes", &other_sha])?;
@@ -4351,16 +4267,7 @@ mod tests {
             if packed {
                 let _ = fx.git_bare(&["pack-refs", "--all", "--prune"])?;
             }
-            assert_eq!(
-                read_default_branch(&bare),
-                "refs/remotes/origin/topic",
-                "files packed={packed}"
-            );
-            assert_eq!(
-                read_default_branch_via_git(&bare),
-                "refs/remotes/origin/topic",
-                "git packed={packed}"
-            );
+            assert_default_branch(&bare, "refs/remotes/origin/topic", &format!("packed={packed}"));
             assert_eq!(fx.demo_repo()?.default_branch, "refs/remotes/origin/topic");
         }
         Ok(())
@@ -4387,8 +4294,7 @@ mod tests {
             ("refs/custom/topic", "refs/custom/topic"),
         ] {
             let _ = fx.git_bare(&["symbolic-ref", "HEAD", target])?;
-            assert_eq!(read_default_branch(&bare), expected, "files {target}");
-            assert_eq!(read_default_branch_via_git(&bare), expected, "git {target}");
+            assert_default_branch(&bare, expected, target);
             assert_eq!(fx.demo_repo()?.default_branch, expected);
         }
 
@@ -4416,12 +4322,7 @@ mod tests {
                 if packed {
                     let _ = fx.git_bare(&["pack-refs", "--all", "--prune"])?;
                 }
-                assert_eq!(read_default_branch(&bare), refname, "files {refname} packed={packed}");
-                assert_eq!(
-                    read_default_branch_via_git(&bare),
-                    refname,
-                    "git {refname} packed={packed}"
-                );
+                assert_default_branch(&bare, refname, &format!("{refname} packed={packed}"));
                 assert_eq!(fx.demo_repo()?.default_branch, refname);
                 assert_eq!(fx.resolve_commit(refname)?, target_sha);
             }
@@ -4456,16 +4357,7 @@ mod tests {
                 ("refs/heads/refs/heads/release/src", "heads/refs/heads/release/src"),
             ] {
                 let _ = fx.git_bare(&["symbolic-ref", "HEAD", head_target])?;
-                assert_eq!(
-                    read_default_branch(&bare),
-                    expected,
-                    "files {head_target} packed={packed}"
-                );
-                assert_eq!(
-                    read_default_branch_via_git(&bare),
-                    expected,
-                    "git {head_target} packed={packed}"
-                );
+                assert_default_branch(&bare, expected, &format!("{head_target} packed={packed}"));
             }
             let demo = fx.demo_repo()?;
             assert!(demo.branches.iter().any(|b| b == "refs/heads/release"));
@@ -4481,12 +4373,10 @@ mod tests {
         let _ = fx.git_bare(&["update-ref", "refs/heads/clean", &target_sha])?;
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/clean"])?;
         std::fs::create_dir_all(bare.join("refs/tags/clean"))?;
-        assert_eq!(read_default_branch(&bare), "clean");
-        assert_eq!(read_default_branch_via_git(&bare), "clean");
+        assert_default_branch(&bare, "clean", "");
 
         let _ = fx.git_bare(&["update-ref", "refs/tags/clean/src", &other_sha])?;
-        assert_eq!(read_default_branch(&bare), "heads/clean");
-        assert_eq!(read_default_branch_via_git(&bare), "heads/clean");
+        assert_default_branch(&bare, "heads/clean", "");
         let demo = fx.demo_repo()?;
         assert!(demo.branches.iter().any(|b| b == "heads/clean"));
         assert!(!demo.branches.iter().any(|b| b == "clean"));
@@ -4507,14 +4397,12 @@ mod tests {
         let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/logs/HEAD"])?;
         std::fs::create_dir_all(bare.join("logs"))?;
         let reflog_path = bare.join("logs/HEAD");
+        let is_invalid = || matches!(read_loose_ref_file(&reflog_path, ObjectFormat::Sha1), LooseRef::Invalid);
 
         let zero_file = std::fs::File::create(&reflog_path)?;
         zero_file.set_len(oversized_len)?;
         drop(zero_file);
-        assert!(matches!(
-            read_loose_ref_file(&reflog_path, ObjectFormat::Sha1),
-            LooseRef::Invalid
-        ));
+        assert!(is_invalid());
         let demo = fx.demo_repo()?;
         assert_eq!(demo.default_branch, "logs/HEAD");
         assert!(demo.branches.iter().any(|b| b == "logs/HEAD"));
@@ -4523,10 +4411,7 @@ mod tests {
         big_sym.write_all(b"ref: refs/heads/main\n")?;
         big_sym.set_len(oversized_len)?;
         drop(big_sym);
-        assert!(matches!(
-            read_loose_ref_file(&reflog_path, ObjectFormat::Sha1),
-            LooseRef::Invalid
-        ));
+        assert!(is_invalid());
         assert_eq!(fx.demo_repo()?.default_branch, "logs/HEAD");
 
         let mut real_reflog = std::fs::File::create(&reflog_path)?;
@@ -4582,8 +4467,7 @@ mod tests {
                 ("refs/refs", "refs/refs"),
             ] {
                 let _ = fx.git_bare(&["symbolic-ref", "HEAD", head_target])?;
-                assert_eq!(read_default_branch(&bare), expected, "{mode} files {head_target}");
-                assert_eq!(read_default_branch_via_git(&bare), expected, "{mode} git {head_target}");
+                assert_default_branch(&bare, expected, &format!("{mode} {head_target}"));
                 let demo = fx.demo_repo()?;
                 assert_eq!(demo.default_branch, expected, "{mode} list {head_target}");
                 assert!(demo.branches.iter().any(|b| b == "heads/refs"), "{mode}");
@@ -4600,12 +4484,7 @@ mod tests {
 
             let _ = fx.git_bare(&["update-ref", "refs/heads/heads", &main_sha])?;
             let _ = fx.git_bare(&["symbolic-ref", "HEAD", "refs/heads/refs"])?;
-            assert_eq!(read_default_branch(&bare), "refs/heads/refs", "{mode} shadowed");
-            assert_eq!(
-                read_default_branch_via_git(&bare),
-                "refs/heads/refs",
-                "{mode} git shadowed"
-            );
+            assert_default_branch(&bare, "refs/heads/refs", &format!("{mode} shadowed"));
             let demo = fx.demo_repo()?;
             assert_eq!(demo.default_branch, "refs/heads/refs", "{mode} list shadowed");
             assert!(demo.branches.iter().any(|b| b == "refs/heads/refs"), "{mode}");
@@ -4684,8 +4563,41 @@ mod tests {
     }
 
     #[test]
+    fn merging_and_refusing_a_conflict_use_no_clone_and_no_worktree() -> Result<()> {
+        let root = temp_base("merge-in-bare");
+        let bare = root.join("demo.git");
+        let _ = run_git(&["init", "--bare", "-q", &bare.to_string_lossy()], None)?;
+        let (name, email) = ("t".into(), "t@local".into());
+        let who = CommitIdentity { name, email };
+        let commit = |branch: &str, parents: &[&str]| -> Result<String> {
+            std::fs::write(root.join("ไทย.txt"), branch)?;
+            let _ = run_git(&["--git-dir=.", "--work-tree=..", "add", "../ไทย.txt"], Some(&bare))?;
+            let tree = run_git(&["write-tree"], Some(&bare))?;
+            let sha = commit_tree(&bare, tree.trim(), parents, branch, &who.env())?;
+            let _ = run_git(&["update-ref", &format!("refs/heads/{branch}"), &sha], Some(&bare))?;
+            Ok(sha)
+        };
+        let start = commit("staging", &[])?;
+        let heads = [commit("clean", &[&start])?, commit("conflict", &[&start])?];
+        let merge = |branch, head| merge_branch(&root, "demo", branch, head, "staging", "Merge (#1)", &who, &[]);
+        let [clean, conflict] = &heads;
+        let ((merged, refused), calls) = record_git_calls(|| (merge("clean", clean), merge("conflict", conflict)));
+        assert_eq!(resolve_base(&bare, "staging")?, merged?);
+        let err = refused.err().unwrap_or_else(|| anyhow!("conflict was merged"));
+        assert!(
+            err.is::<MergeConflict>() && format!("{err:#}").ends_with("conflicts in ไทย.txt"),
+            "{err:#}"
+        );
+        let used = |command: &str| calls.iter().flatten().any(|arg| arg == command);
+        assert!(used("merge-tree"), "{calls:?}");
+        for banned in ["clone", "worktree", "checkout", "fetch", "reset", "read-tree"] {
+            assert!(!used(banned), "`git {banned}` used by a merge: {calls:?}");
+        }
+        Ok(())
+    }
+    #[test]
     fn test_git_subprocesses_do_not_inherit_host_identity() -> Result<()> {
-        let root = unique_temp("no-host-identity");
+        let root = temp_base("no-host-identity");
         let bare = root.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();
         let _ = run_git(&["init", "--bare", "-q", "-b", "staging", &bare_s], None)?;
@@ -4693,7 +4605,6 @@ mod tests {
             .trim()
             .to_string();
         let err = run_git(&["--git-dir", &bare_s, "commit-tree", &tree, "-m", "no-ident"], None);
-        drop(std::fs::remove_dir_all(&root));
         assert!(
             err.is_err(),
             "commit-tree without explicit identity must fail in tests instead of inheriting host config or GECOS"

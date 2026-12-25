@@ -58,7 +58,13 @@ publish() {
   published=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
     --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
   newest=$(printf '%s\n' "$published" "$TAG" | grep -E "$milestone" | sort -V | tail -n 1)
-  gh release edit "${newest:-$TAG}" -R "$REPO" --latest
+  if [ -z "$newest" ]; then
+    # Not simply $TAG: a re-run can publish an older commit after a newer one.
+    history=$(git rev-list --topo-order refs/remotes/origin/main)
+    newest=$(printf '%s\n' "$history" | sed 's/^\(.\{7\}\).*/build-\1/' | grep -Fx "$published
+$TAG" | head -n 1)
+  fi
+  if [ -n "$newest" ]; then gh release edit "$newest" -R "$REPO" --latest; fi
 }
 
 case "${1:-}" in

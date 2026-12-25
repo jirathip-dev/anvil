@@ -61,6 +61,10 @@ impl RpcResponse {
             }),
         }
     }
+
+    fn is_tool_success(&self) -> bool {
+        self.result.as_ref().and_then(|r| r.get("isError")) == Some(&Value::Bool(false))
+    }
 }
 
 pub(crate) fn router() -> Router<AppState> {
@@ -92,13 +96,15 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
 
     let svc = Arc::clone(&st.service);
     let actor = format!("mcp:{key_name}");
-    let is_mutation = req.method == "tools/call";
+    let may_write = is_write_call(&req);
     let res = tokio::task::spawn_blocking(move || handle_request(&svc, &actor, &req)).await;
-    if is_mutation {
-        st.notify();
-    }
     match res {
-        Ok(Some(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Some(resp)) => {
+            if may_write && resp.is_tool_success() {
+                st.notify();
+            }
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -261,7 +267,7 @@ fn call_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -> Resul
                 u("number")?,
                 o("title")?,
                 o("body")?,
-                opt_nonempty_str(args, "state")?,
+                o("state")?,
                 labels.as_deref(),
                 actor,
             ))
@@ -293,6 +299,7 @@ fn call_pr_ops_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -
             o("title")?,
             o("body")?,
             opt_bool(args, "draft")?,
+            o("state")?,
             actor,
         )),
         "anvil_pr_diff" => Ok(json!({ "diff": svc.pr_diff(s("repo")?, u("number")?)? })),
@@ -324,81 +331,114 @@ fn call_pr_ops_tool(svc: &AnvilService, actor: &str, name: &str, args: &Value) -
     }
 }
 
-const TOOLS: &[(&str, &str, &str)] = &[
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    Write,
+}
+
+fn is_write_call(req: &RpcRequest) -> bool {
+    let name = req.params.get("name").and_then(Value::as_str);
+    req.method == "tools/call"
+        && TOOLS
+            .iter()
+            .any(|&(tool, access, ..)| access == Access::Write && name == Some(tool))
+}
+
+const TOOLS: &[(&str, Access, &str, &str)] = &[
     (
         "anvil_repos_list",
+        Access::Read,
         "List all bare git repositories hosted by Anvil with open issue/PR counts.",
         "",
     ),
     (
         "anvil_repo_create",
+        Access::Write,
         "Initialize a new bare git repository in Anvil.",
         "name*:s default_branch:s",
     ),
-    ("anvil_issues_list", "List issues for a repository.", "repo*:s open:b"),
+    (
+        "anvil_issues_list",
+        Access::Read,
+        "List issues for a repository.",
+        "repo*:s open:b",
+    ),
     (
         "anvil_issue_get",
+        Access::Read,
         "Get an issue and all its comments.",
         "repo*:s number*:i",
     ),
     (
         "anvil_issue_create",
+        Access::Write,
         "Create a new issue.",
         "repo*:s title*:s body:s labels:S",
     ),
     (
         "anvil_issue_update",
+        Access::Write,
         "Update issue title, body, state (open/closed), or labels.",
         "repo*:s number*:i title:s body:s state:s labels:S",
     ),
     (
         "anvil_issue_comment",
+        Access::Write,
         "Post a comment on an issue or PR.",
         "repo*:s number*:i body*:s",
     ),
     (
         "anvil_prs_list",
+        Access::Read,
         "List pull requests for a repository.",
         "repo*:s open:b",
     ),
     (
         "anvil_pr_create",
+        Access::Write,
         "Open a pull request from a pushed branch.",
         "repo*:s issue:i head_branch*:s base_branch:s title*:s body:s draft:b",
     ),
     (
         "anvil_pr_update",
-        "Edit a pull request's title, body, and/or draft status (at least one is required).",
-        "repo*:s number*:i title:s body:s draft:b",
+        Access::Write,
+        "Edit a pull request's title, body, and/or draft status, or close or reopen it with state (open/closed); at least one is required. A merged PR cannot be changed.",
+        "repo*:s number*:i title:s body:s draft:b state:s",
     ),
     (
         "anvil_pr_diff",
+        Access::Read,
         "Get unified git diff for a pull request.",
         "repo*:s number*:i",
     ),
     (
         "anvil_pr_merge",
+        Access::Write,
         "Merge an open, non-draft pull request into its base branch (refuses draft PRs, and main/master unless allow_main=true).",
         "repo*:s number*:i allow_main:b",
     ),
     (
         "anvil_checks_list",
-        "List commit check runs for a SHA.",
+        Access::Read,
+        "List check runs for a commit, given its full or abbreviated SHA.",
         "repo*:s sha*:s",
     ),
     (
         "anvil_check_set",
-        "Record a commit check status (pending/pass/fail).",
+        Access::Write,
+        "Record a check (state pending, pass or fail only) on an existing commit; an abbreviated SHA is resolved to the full one.",
         "repo*:s sha*:s name*:s state*:s summary:s",
     ),
     (
         "anvil_mirror_push",
+        Access::Write,
         "Mirror a branch to an external git remote with pre-push secret leak scan.",
         "repo*:s remote_url*:s branch:s leak_check:b",
     ),
 ];
 
-fn tool_def(&(name, description, spec): &(&str, &str, &str)) -> Value {
+fn tool_def(&(name, _, description, spec): &(&str, Access, &str, &str)) -> Value {
     let mut props = serde_json::Map::new();
     let mut required = Vec::new();
     for field in spec.split_whitespace() {

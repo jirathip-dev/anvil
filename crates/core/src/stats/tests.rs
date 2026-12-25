@@ -1,19 +1,11 @@
 use super::*;
+use crate::test_support::{temp_base, TempBase};
 use anyhow::Result;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
 const DAY: i64 = 24 * 60 * 60;
 const T0: i64 = 1_767_225_600;
-
-fn temp_base(tag: &str) -> PathBuf {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!("anvil-stats-{tag}-{}-{n}", std::process::id()));
-    drop(std::fs::remove_dir_all(&base));
-    base
-}
 
 fn git_at(dir: &Path, time: i64, args: &[&str]) -> Result<()> {
     let date = format!("@{time} +0000");
@@ -44,15 +36,12 @@ fn commit_all(work: &Path, time: i64, msg: &str) -> Result<()> {
 const LIB_RS: &str = "pub fn f() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        \
                       assert_eq!(super::f(), 1);\n    }\n}\n";
 
-fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
+fn fixture(tag: &str) -> Result<(TempBase, PathBuf)> {
     let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     std::fs::create_dir_all(&forge)?;
-    std::fs::create_dir_all(&work)?;
     git_at(&forge, T0, &["init", "-q", "--bare", "-b", "main", "demo.git"])?;
-    git_at(&work, T0, &["init", "-q", "-b", "main"])?;
-    git_at(&work, T0, &["config", "user.name", "t"])?;
-    git_at(&work, T0, &["config", "user.email", "t@local"])?;
+    crate::test_support::init_work(&work, "main", &forge.join("demo.git").to_string_lossy())?;
     for (path, content) in [
         ("src/lib.rs", LIB_RS),
         ("tests/it.rs", "#[test]\nfn it() {}\n"),
@@ -104,7 +93,7 @@ fn lang<'a>(s: &'a RepoStats, name: &str) -> Option<&'a LanguageStat> {
 
 #[test]
 fn computes_loc_languages_and_largest_files() -> Result<()> {
-    let (base, forge) = fixture("loc")?;
+    let (_base, forge) = fixture("loc")?;
     let (git_ref, commit) = resolve(&forge, "demo", None)?;
     assert_eq!(git_ref, "main");
     let s = compute(&forge, "demo", &commit)?;
@@ -131,25 +120,23 @@ fn computes_loc_languages_and_largest_files() -> Result<()> {
         .largest_files
         .iter()
         .all(|f| f.language != "Markdown" && f.language != "TOML"));
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
 #[test]
 fn hotspots_use_the_commit_window_and_skip_sweeps() -> Result<()> {
-    let (base, forge) = fixture("hot")?;
+    let (_base, forge) = fixture("hot")?;
     let (_, commit) = resolve(&forge, "demo", Some("main"))?;
     let s = compute(&forge, "demo", &commit)?;
     let got: Vec<(&str, u64)> = s.hotspots_14d.iter().map(|h| (h.path.as_str(), h.commits)).collect();
     assert_eq!(got, vec![("src/lib.rs", 2), ("run", 1)]);
     assert_eq!(s.hotspots_14d.first().map(|h| h.last_commit_time), Some(T0 + 26 * DAY));
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
 #[test]
 fn parses_gatekeeper_ratchets_and_baselines() -> Result<()> {
-    let (base, forge) = fixture("gk")?;
+    let (_base, forge) = fixture("gk")?;
     let (_, commit) = resolve(&forge, "demo", None)?;
     let gk = compute(&forge, "demo", &commit)?.gatekeeper;
     let ratchets: Vec<(&str, &str, Option<f64>)> = gk
@@ -168,13 +155,12 @@ fn parses_gatekeeper_ratchets_and_baselines() -> Result<()> {
     assert_eq!(dup.values.get("note"), Some(&Value::from("x")));
     let b = gk.baselines.first().ok_or_else(|| anyhow::anyhow!("no baseline"))?;
     assert_eq!((b.name.as_str(), b.count), ("rust-complexity", 2));
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
 #[test]
 fn resolve_rejects_bad_and_unknown_refs() -> Result<()> {
-    let (base, forge) = fixture("ref")?;
+    let (_base, forge) = fixture("ref")?;
     assert!(matches!(
         resolve(&forge, "demo", Some("nope")),
         Err(BrowseError::NotFound(_))
@@ -187,7 +173,6 @@ fn resolve_rejects_bad_and_unknown_refs() -> Result<()> {
         resolve(&forge, "missing", None),
         Err(BrowseError::NotFound(_))
     ));
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
@@ -201,7 +186,7 @@ fn pct_rounds_to_one_decimal() {
 
 #[test]
 fn service_caches_per_commit_and_reads_checks_live() -> Result<()> {
-    let (base, forge) = fixture("cache")?;
+    let (_base, forge) = fixture("cache")?;
     let svc = crate::AnvilService::open_memory(forge)?;
     let first = svc.repo_stats("demo", None)?;
     assert!(!first.cached);
@@ -209,7 +194,7 @@ fn service_caches_per_commit_and_reads_checks_live() -> Result<()> {
     assert_eq!(first.checks.state, "none");
     let commit = first.stats.commit.clone();
     svc.set_check("demo", &commit, "gatekeeper", "pass", "ok", "test")?;
-    svc.set_check("demo", &commit, "lint", "running", "", "test")?;
+    svc.set_check("demo", &commit, "lint", "pending", "", "test")?;
     let second = svc.repo_stats("demo", Some(&commit))?;
     assert!(second.cached, "same commit by sha is a cache hit");
     assert_eq!(second.stats, first.stats);
@@ -224,7 +209,6 @@ fn service_caches_per_commit_and_reads_checks_live() -> Result<()> {
     );
     svc.set_check("demo", &commit, "lint", "fail", "", "test")?;
     assert_eq!(svc.repo_stats("demo", Some("main"))?.checks.state, "fail");
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 

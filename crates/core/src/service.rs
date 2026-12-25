@@ -2,11 +2,11 @@ use crate::browse::{BrowseError, BrowseResult};
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, Issue, IssueComment, LineAnchor, PullRequest,
-    RepoInfo, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, Issue, IssueComment, LineAnchor, PrState,
+    PullRequest, RepoInfo, WebhookSub,
 };
 use crate::stats::{self, ChecksSummary, RepoStats, StatsReport, STATS_VERSION};
-use crate::{browse, db, diff_lines, protect, webhook};
+use crate::{browse, db, diff_lines, import, protect, webhook};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -86,6 +86,33 @@ impl std::fmt::Display for DraftMergeError {
 
 impl std::error::Error for DraftMergeError {}
 
+/// Returned by [`AnvilService::create_pr`] or [`AnvilService::update_pr`] when another open PR already has the same head and base branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicatePrError {
+    existing: Box<PullRequest>,
+}
+
+impl DuplicatePrError {
+    pub(crate) fn new(existing: PullRequest) -> Self {
+        Self {
+            existing: Box::new(existing),
+        }
+    }
+}
+
+impl std::fmt::Display for DuplicatePrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pr = &self.existing;
+        write!(
+            f,
+            "PR {} #{} is already open from `{}` into `{}`",
+            pr.repo, pr.number, pr.head_branch, pr.base_branch
+        )
+    }
+}
+
+impl std::error::Error for DuplicatePrError {}
+
 /// Returned by [`AnvilService::update_pr`] or [`AnvilService::merge_pr`] when a PR's lock cannot be acquired within the contention timeout or is already held by an enclosing merge hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrLockBusyError {
@@ -101,6 +128,37 @@ impl std::fmt::Display for PrLockBusyError {
 }
 
 impl std::error::Error for PrLockBusyError {}
+
+/// New protection settings for a repo; `None` keeps the current value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProtectionChange<'a> {
+    pub protected_branches: Option<&'a [String]>,
+    pub require_checks: Option<&'a [String]>,
+    pub reject_co_authored_by: Option<bool>,
+}
+
+const ISSUE_STATES: [&str; 2] = ["open", "closed"];
+
+pub(crate) fn parse_issue_state(state: &str) -> Result<&'static str> {
+    ISSUE_STATES
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(state))
+        .ok_or_else(|| anyhow!("issue `state` must be `open` or `closed`, not `{state}`"))
+}
+
+const CHECK_STATES: [&str; 3] = ["pending", "pass", "fail"];
+
+fn parse_check_state(state: &str) -> Result<&'static str> {
+    CHECK_STATES
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(state))
+        .ok_or_else(|| anyhow!("check `state` must be `pending`, `pass` or `fail`, not `{state}`"))
+}
+
+pub(crate) fn ensure_issue_title(title: &str) -> Result<()> {
+    anyhow::ensure!(!title.trim().is_empty(), "issue `title` must not be blank");
+    Ok(())
+}
 
 const DEFAULT_PR_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -153,7 +211,7 @@ impl AnvilService {
     }
 
     fn with_repo_store<R>(&self, repo: &str, f: impl FnOnce(&mut AnvilStore) -> Result<R>) -> Result<R> {
-        git::validate_repo_name(repo)?;
+        let _ = git::bare_path(&self.forge_dir, repo)?;
         self.with_store(f)
     }
 
@@ -172,7 +230,7 @@ impl AnvilService {
         })
         .to_string();
         for (url, secret) in subs {
-            webhook::deliver_async(url, &secret, kind.to_string(), payload.clone());
+            webhook::deliver_async(&url, &secret, kind, payload.clone());
         }
     }
 
@@ -227,7 +285,34 @@ impl AnvilService {
         self.with_repo_store(repo, |s| s.get_issue(repo, number))
     }
 
+    /// Import issues, PRs and comments with their original numbers and timestamps, all or nothing. See the public API contracts.
+    pub fn import_history(
+        &self,
+        repo: &str,
+        mut req: crate::model::ImportRequest,
+        actor: &str,
+    ) -> Result<crate::model::ImportSummary> {
+        let live_heads = git::resolve_branch_heads(&self.forge_dir, repo, import::open_head_branches(&req))?;
+        import::settle_head_shas(&mut req, &live_heads);
+        let summary = self.with_repo_store(repo, |s| s.import_history(repo, &req))?;
+        self.emit(
+            repo,
+            "history.imported",
+            actor,
+            &json!({
+                "issues_imported": summary.issues_imported,
+                "issues_skipped": summary.issues_skipped,
+                "prs_imported": summary.prs_imported,
+                "prs_skipped": summary.prs_skipped,
+                "comments_imported": summary.comments_imported,
+            }),
+        );
+        Ok(summary)
+    }
+
+    /// File an issue. Refuses a blank `title`, and an unknown `repo` with [`git::RepoNotFound`].
     pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String], actor: &str) -> Result<Issue> {
+        ensure_issue_title(title)?;
         let issue = self.with_repo_store(repo, |s| s.create_issue(repo, title, body, labels))?;
         self.emit(
             repo,
@@ -238,6 +323,7 @@ impl AnvilService {
         Ok(issue)
     }
 
+    /// Edit an issue (`None` keeps the current value). `state` must be `open` or `closed` in any case, and `title` must not be blank.
     #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn update_issue(
         &self,
@@ -249,6 +335,8 @@ impl AnvilService {
         labels: Option<&[String]>,
         actor: &str,
     ) -> Result<Issue> {
+        title.map(ensure_issue_title).transpose()?;
+        let state = state.map(parse_issue_state).transpose()?;
         let issue = self.with_repo_store(repo, |s| s.update_issue(repo, number, title, body, state, labels))?;
         self.emit(
             repo,
@@ -319,7 +407,7 @@ impl AnvilService {
         body: &str,
         anchor: Option<&LineAnchor>,
     ) -> Result<IssueComment> {
-        git::validate_repo_name(repo)?;
+        let _ = git::bare_path(&self.forge_dir, repo)?;
         anyhow::ensure!(!body.trim().is_empty(), "comment body is empty");
         if let Some(a) = anchor {
             let diff = self.pr_diff(repo, number)?;
@@ -431,8 +519,8 @@ impl AnvilService {
         draft: bool,
         actor: &str,
     ) -> Result<PullRequest> {
-        git::validate_repo_name(repo)?;
         let head_sha = git::branch_head_sha(&self.forge_dir, repo, head_branch)?;
+        git::validate_branch_name(base_branch)?;
         let issue = match issue {
             Some(number) => Some(self.get_issue(repo, number)?.number),
             None => extract_issue_refs(body, repo)
@@ -461,7 +549,8 @@ impl AnvilService {
         self.pr_locks.lock(&pr.repo, pr.number, self.pr_lock_timeout)
     }
 
-    /// Edit an open PR's `title`, `body`, and/or `draft` status; at least one must be given.
+    /// Edit an open PR's `title`, `body`, and/or `draft` status, or close or reopen it with `state`; at least one must be given.
+    #[allow(clippy::too_many_arguments, reason = "service wrapper mirrors store columns cleanly")]
     pub fn update_pr(
         &self,
         repo: &str,
@@ -469,40 +558,92 @@ impl AnvilService {
         title: Option<&str>,
         body: Option<&str>,
         draft: Option<bool>,
+        state: Option<&str>,
         actor: &str,
     ) -> Result<PullRequest> {
-        Self::validate_pr_update(title, body, draft)?;
+        let target = Self::validate_pr_update(title, body, draft, state)?;
+        let has_edits = title.is_some() || body.is_some() || draft.is_some();
         let existing = self.with_repo_store(repo, |s| s.get_pr(repo, number))?;
-        anyhow::ensure!(
-            existing.state.eq_ignore_ascii_case("open"),
-            "PR {repo} #{number} is {}; only open PRs can be edited",
-            existing.state
-        );
-        let pr = {
+        ensure_pr_editable(&existing, has_edits, target)?;
+        let (moved_to, mut pr) = {
             let _lock = self.lock_pr(&existing)?;
-            self.with_store(|s| s.update_pr(repo, number, title, body, draft))?
+            self.with_store(|s| {
+                let current = s.get_pr(repo, number)?;
+                ensure_pr_editable(&current, has_edits, target)?;
+                let moved_to = target.filter(|t| !current.state.eq_ignore_ascii_case(t.as_str()));
+                if !has_edits && moved_to.is_none() {
+                    return Ok((None, current));
+                }
+                Ok((moved_to, s.update_pr(repo, number, title, body, draft, target)?))
+            })?
         };
-        self.emit(
-            repo,
-            "pr.edited",
-            actor,
-            &json!({
-                "number": pr.number,
-                "title": title.is_some(),
-                "body": body.is_some(),
-                "draft": pr.draft,
-            }),
-        );
+        if let Some(state) = moved_to {
+            self.emit_pr_state(&pr, state, None, actor);
+        }
+        if has_edits {
+            self.emit(
+                repo,
+                "pr.edited",
+                actor,
+                &json!({
+                    "number": pr.number,
+                    "title": title.is_some(),
+                    "body": body.is_some(),
+                    "draft": pr.draft,
+                }),
+            );
+        }
+        if moved_to == Some(PrState::Open) {
+            self.refresh_open_pr_head(&mut pr, actor)?;
+        }
         Ok(pr)
     }
 
-    /// Refuse an edit that changes nothing: at least one of `title`, `body`, or `draft` is required.
-    pub fn validate_pr_update(title: Option<&str>, body: Option<&str>, draft: Option<bool>) -> Result<()> {
+    /// Refuse an edit that changes nothing or names an unknown `state`; returns the parsed `state`.
+    pub fn validate_pr_update(
+        title: Option<&str>,
+        body: Option<&str>,
+        draft: Option<bool>,
+        state: Option<&str>,
+    ) -> Result<Option<PrState>> {
         anyhow::ensure!(
-            title.is_some() || body.is_some() || draft.is_some(),
-            "nothing to update: give a title, body, and/or draft"
+            title.is_some() || body.is_some() || draft.is_some() || state.is_some(),
+            "nothing to update: give a title, body, draft, and/or state"
         );
-        Ok(())
+        state.map(str::parse).transpose()
+    }
+
+    fn emit_pr_state(&self, pr: &PullRequest, state: PrState, duplicate_of: Option<u64>, actor: &str) {
+        let kind = match state {
+            PrState::Open => "pr.reopened",
+            PrState::Closed => "pr.closed",
+        };
+        let mut data = json!({ "number": pr.number, "head": pr.head_branch, "base": pr.base_branch });
+        if let (Some(number), Some(fields)) = (duplicate_of, data.as_object_mut()) {
+            fields.insert("duplicate_of".into(), number.into());
+        }
+        self.emit(&pr.repo, kind, actor, &data);
+    }
+
+    fn close_duplicate_prs(&self, merged: &PullRequest, actor: &str) {
+        let duplicates = self
+            .with_store(|s| s.open_prs_between(&merged.repo, &merged.head_branch, &merged.base_branch))
+            .unwrap_or_default();
+        for pr in duplicates {
+            let closed = self
+                .lock_pr(&pr)
+                .and_then(|_lock| self.with_store(|s| s.close_open_pr(&pr.repo, pr.number)));
+            match closed {
+                Ok(true) => self.emit_pr_state(&pr, PrState::Closed, Some(merged.number), actor),
+                Ok(false) => {}
+                Err(err) => self.emit(
+                    &pr.repo,
+                    "pr.close_failed",
+                    actor,
+                    &json!({ "number": pr.number, "duplicate_of": merged.number, "error": format!("{err:#}") }),
+                ),
+            }
+        }
     }
 
     pub fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
@@ -584,6 +725,7 @@ impl AnvilService {
             actor,
             &json!({ "number": number, "merge_sha": merge_sha, "base": updated.base_branch }),
         );
+        self.close_duplicate_prs(&updated, actor);
         Ok(updated)
     }
 
@@ -602,7 +744,7 @@ impl AnvilService {
         if required.is_empty() {
             return Ok(());
         }
-        let runs = self.list_checks(&pr.repo, &pr.head_sha)?;
+        let runs = self.with_repo_store(&pr.repo, |s| s.list_checks(&pr.repo, &pr.head_sha))?;
         let failing: Vec<String> = required
             .iter()
             .filter_map(|name| match runs.iter().find(|r| &r.name == name) {
@@ -642,7 +784,7 @@ impl AnvilService {
 
     /// Protection settings for `repo`, falling back to the defaults when none are stored. Fails for an unknown repo.
     pub fn get_protection(&self, repo: &str) -> Result<BranchProtection> {
-        let _ = self.existing_bare(repo)?;
+        let _ = git::bare_path(&self.forge_dir, repo)?;
         Ok(self.with_store(|s| stored_protection(s, repo))?.0)
     }
 
@@ -654,7 +796,7 @@ impl AnvilService {
     /// Whether `repo` names an existing bare repo in the forge dir.
     #[must_use]
     pub fn repo_exists(&self, repo: &str) -> bool {
-        self.existing_bare(repo).is_ok()
+        git::bare_path(&self.forge_dir, repo).is_ok()
     }
 
     /// Validate protected branch patterns and required check names without touching anything.
@@ -672,16 +814,46 @@ impl AnvilService {
         reject_co_authored_by: Option<bool>,
         actor: &str,
     ) -> Result<BranchProtection> {
-        let updated = self.update_protection(repo, |p, _| {
-            if let Some(branches) = protected_branches {
+        let change = ProtectionChange {
+            protected_branches,
+            require_checks,
+            reject_co_authored_by,
+        };
+        self.change_protection(repo, &change, actor, |_, _, _| Ok(()))
+    }
+
+    /// Like [`Self::set_protection`] for a caller that is not trusted: a change that weakens protection fails with [`protect::WeakeningRefused`] unless `owner_token` is the repo's owner token.
+    pub fn set_protection_with_token(
+        &self,
+        repo: &str,
+        change: &ProtectionChange<'_>,
+        owner_token: Option<&str>,
+        actor: &str,
+    ) -> Result<BranchProtection> {
+        self.change_protection(repo, change, actor, |prev, next, owner| {
+            Ok(protect::authorize_change(prev, next, owner, owner_token)?)
+        })
+    }
+
+    fn change_protection(
+        &self,
+        repo: &str,
+        change: &ProtectionChange<'_>,
+        actor: &str,
+        authorize: impl FnOnce(&BranchProtection, &BranchProtection, Option<&str>) -> Result<()>,
+    ) -> Result<BranchProtection> {
+        let updated = self.update_protection(repo, |p, owner| {
+            let prev = p.clone();
+            if let Some(branches) = change.protected_branches {
                 p.protected_branches = branches.to_vec();
             }
-            if let Some(checks) = require_checks {
+            if let Some(checks) = change.require_checks {
                 p.require_checks = checks.to_vec();
             }
-            if let Some(reject) = reject_co_authored_by {
+            if let Some(reject) = change.reject_co_authored_by {
                 p.reject_co_authored_by = reject;
             }
+            authorize(&prev, p, owner.as_deref())
         })?;
         self.emit(
             repo,
@@ -700,7 +872,10 @@ impl AnvilService {
     pub fn rotate_owner_token(&self, repo: &str, actor: &str) -> Result<String> {
         let token = db::mint_token("anvo_")?;
         let hash = db::sha256_hex(&token);
-        let _ = self.update_protection(repo, |_, owner| *owner = Some(hash))?;
+        let _ = self.update_protection(repo, |_, owner| {
+            *owner = Some(hash);
+            Ok(())
+        })?;
         self.emit(repo, "repo.owner_token_rotated", actor, &json!({}));
         Ok(token)
     }
@@ -708,53 +883,46 @@ impl AnvilService {
     fn update_protection(
         &self,
         repo: &str,
-        change: impl FnOnce(&mut BranchProtection, &mut Option<String>),
+        change: impl FnOnce(&mut BranchProtection, &mut Option<String>) -> Result<()>,
     ) -> Result<BranchProtection> {
-        let bare = self.existing_bare(repo)?;
-        self.with_store(|s| {
-            let (prev, prev_owner) = stored_protection(s, repo)?;
-            let (mut next, mut owner) = (prev.clone(), prev_owner.clone());
-            change(&mut next, &mut owner);
-            Self::validate_protection(&next.protected_branches, &next.require_checks)?;
-            protect::install_hook(
-                &bare,
-                &next.protected_branches,
-                owner.as_deref(),
-                next.reject_co_authored_by,
-            )?;
-            if let Err(err) = s.put_protection(
-                repo,
-                &next.protected_branches,
-                &next.require_checks,
-                owner.as_deref(),
-                next.reject_co_authored_by,
-            ) {
-                if let Err(restore) = protect::install_hook(
-                    &bare,
-                    &prev.protected_branches,
-                    prev_owner.as_deref(),
-                    prev.reject_co_authored_by,
-                ) {
-                    return Err(err.context(format!("restoring the previous hook also failed: {restore:#}")));
-                }
-                return Err(err);
-            }
-            Ok(stored_protection(s, repo)?.0)
-        })
-    }
-
-    fn existing_bare(&self, repo: &str) -> Result<PathBuf> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
-        anyhow::ensure!(bare.is_dir(), "repo `{repo}` not found");
-        Ok(bare)
+        self.with_store(|s| {
+            let mut hook_replaced = false;
+            let saved = s.with_write_tx(|| {
+                let (mut next, mut owner) = stored_protection(s, repo)?;
+                change(&mut next, &mut owner)?;
+                Self::validate_protection(&next.protected_branches, &next.require_checks)?;
+                protect::install_hook(
+                    &bare,
+                    &next.protected_branches,
+                    owner.as_deref(),
+                    next.reject_co_authored_by,
+                )?;
+                hook_replaced = true;
+                s.put_protection(
+                    repo,
+                    &next.protected_branches,
+                    &next.require_checks,
+                    owner.as_deref(),
+                    next.reject_co_authored_by,
+                )?;
+                Ok(stored_protection(s, repo)?.0)
+            });
+            saved.map_err(|err| {
+                if !hook_replaced {
+                    return err;
+                }
+                match install_stored_hook(s, &bare, repo) {
+                    Ok(()) => err,
+                    Err(restore) => err.context(format!("restoring the previous hook also failed: {restore:#}")),
+                }
+            })
+        })
     }
 
     fn install_protection_hook(&self, repo: &str) -> Result<()> {
         let bare = git::bare_path(&self.forge_dir, repo)?;
-        self.with_store(|s| {
-            let (p, owner) = stored_protection(s, repo)?;
-            protect::install_hook(&bare, &p.protected_branches, owner.as_deref(), p.reject_co_authored_by)
-        })
+        self.with_store(|s| install_stored_hook(s, &bare, repo))
     }
 
     /// Install or refresh the protection hook on every bare repo in the forge dir (backfill/reconcile).
@@ -772,10 +940,19 @@ impl AnvilService {
             .collect())
     }
 
+    /// Check runs of the commit `sha` names; a full id whose commit git has pruned still finds its stored runs.
     pub fn list_checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
-        self.with_repo_store(repo, |s| s.list_checks(repo, sha))
+        let commit = match browse::Repo::open(&self.forge_dir, repo)?.resolve_commit_id(sha) {
+            Err(missing @ BrowseError::NotFound(_)) if matches!(sha.len(), 40 | 64) => {
+                let runs = self.with_store(|s| s.list_checks(repo, &sha.to_ascii_lowercase()))?;
+                return if runs.is_empty() { Err(missing.into()) } else { Ok(runs) };
+            }
+            resolved => resolved?,
+        };
+        self.with_store(|s| s.list_checks(repo, &commit))
     }
 
+    /// Record a check run on the commit `sha` names, stored under its full id; refuses an unknown repo, commit or `state` and then stores nothing.
     pub fn set_check(
         &self,
         repo: &str,
@@ -785,12 +962,15 @@ impl AnvilService {
         summary: &str,
         actor: &str,
     ) -> Result<CheckRun> {
-        let run = self.with_repo_store(repo, |s| s.set_check(repo, sha, name, state, summary))?;
+        let git_repo = browse::Repo::open(&self.forge_dir, repo)?;
+        let state = parse_check_state(state)?;
+        let commit = git_repo.resolve_commit_id(sha)?;
+        let run = self.with_store(|s| s.set_check(repo, &commit, name, state, summary))?;
         self.emit(
             repo,
             "check.updated",
             actor,
-            &json!({ "sha": sha, "name": name, "state": run.state }),
+            &json!({ "sha": run.sha, "name": name, "state": run.state }),
         );
         Ok(run)
     }
@@ -810,7 +990,7 @@ impl AnvilService {
             (st, AnvilStore::now_ts())
         };
         let runs = self
-            .list_checks(repo, &commit)
+            .with_repo_store(repo, |s| s.list_checks(repo, &commit))
             .map_err(|e| BrowseError::Git(e.to_string()))?;
         Ok(StatsReport {
             git_ref,
@@ -852,6 +1032,7 @@ impl AnvilService {
     }
 
     pub fn add_webhook(&self, url: &str, repo: Option<&str>, events: &[String], secret: &str) -> Result<WebhookSub> {
+        webhook::validate_webhook_url(url)?;
         self.with_store(|s| s.add_webhook(url, repo, events, secret))
     }
 
@@ -880,6 +1061,11 @@ impl AnvilService {
     }
 }
 
+fn install_stored_hook(store: &AnvilStore, bare: &Path, repo: &str) -> Result<()> {
+    let (p, owner) = stored_protection(store, repo)?;
+    protect::install_hook(bare, &p.protected_branches, owner.as_deref(), p.reject_co_authored_by)
+}
+
 fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection, Option<String>)> {
     Ok(store.get_protection(repo)?.unwrap_or_else(|| {
         let defaults = BranchProtection {
@@ -894,6 +1080,19 @@ fn stored_protection(store: &AnvilStore, repo: &str) -> Result<(BranchProtection
     }))
 }
 
+fn ensure_pr_editable(pr: &PullRequest, has_edits: bool, target: Option<PrState>) -> Result<()> {
+    let closed = pr.state.eq_ignore_ascii_case("closed");
+    let allowed = pr.state.eq_ignore_ascii_case("open")
+        || (closed && (target == Some(PrState::Open) || (target == Some(PrState::Closed) && !has_edits)));
+    let rule = if closed || target.is_none() {
+        "only open PRs can be edited"
+    } else {
+        "it cannot be closed or reopened"
+    };
+    anyhow::ensure!(allowed, "PR {} #{} is {}; {rule}", pr.repo, pr.number, pr.state);
+    Ok(())
+}
+
 fn validate_pr_mergeable(pr: &PullRequest, allow_main: bool) -> Result<()> {
     if !pr.state.eq_ignore_ascii_case("open") {
         bail!("PR {} #{} is not open (state={})", pr.repo, pr.number, pr.state);
@@ -901,7 +1100,7 @@ fn validate_pr_mergeable(pr: &PullRequest, allow_main: bool) -> Result<()> {
     if pr.draft {
         return Err(anyhow::Error::new(DraftMergeError));
     }
-    if !allow_main && matches!(pr.base_branch.as_str(), "main" | "master") {
+    if !allow_main && protect::is_production_branch(&pr.base_branch) {
         bail!(
             "refusing to merge PR #{} directly into `{}` without allow_main",
             pr.number,

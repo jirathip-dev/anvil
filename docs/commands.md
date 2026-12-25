@@ -48,16 +48,22 @@ anvil issues close <repo> <number>
 anvil pr ls <repo> [--all]
 anvil pr create --repo <repo> --head <branch> --base <branch> --title T [--body B] [--issue N] [--draft]
 anvil pr edit <repo> <number> [--title T] [--body B | --body-file PATH] [--draft | --ready]
+anvil pr close <repo> <number>                 # close without merging
+anvil pr reopen <repo> <number>                # reopen a closed PR
 anvil pr diff <repo> <number>                  # unified diff base...head
 anvil pr merge <repo> <number> [--allow-main]
 ```
 
 - `create` takes the repo as a positional argument or as `--repo`. With no `--issue`, the PR links the first
   issue its body names with a closing keyword (`Fixes #N`, `Closes #N`, `Resolves #N` and their forms) that
-  exists in the repo. Pass `--draft` to open the PR as a draft.
+  exists in the repo. Pass `--draft` to open the PR as a draft. A second PR for the same `--head` and `--base` is refused
+  while the first is open.
 - `edit` updates the title, body, and/or draft state (`--draft` / `--ready`) on an open PR; give at least one.
   `--body-file -` reads the body from stdin.
-- `merge` merges in a scratch clone and pushes the result to the base branch:
+- `close` closes an open PR without merging it, and `reopen` opens it again unless another PR with the same head and base
+  is open. A merged PR can be neither closed nor reopened.
+- `merge` merges inside the bare repo, with no clone or checkout (Git 2.41 or newer), and pushes the result to the base
+  branch through its hooks:
   - a feature head (anything but `staging`, `main` or `master`) is squashed into one commit titled
     `<title> (#<issue>)`, or `(#<pr>)` with no linked issue; its body lists the squashed commits, with AI
     `Co-Authored-By:` trailers (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini) removed;
@@ -67,6 +73,8 @@ anvil pr merge <repo> <number> [--allow-main]
     tested tree, even when earlier promotions were squashed onto `main` and a normal merge would conflict;
   - commits are written as `ANVIL_COMMIT_NAME` / `ANVIL_COMMIT_EMAIL`, else the host's global git `user.name` /
     `user.email`, else `anvil <anvil@local>` (with a warning logged at `anvil serve` startup when the fallback is used).
+
+  Other open PRs with the same head and base are closed after the merge.
 
   It refuses:
   - a draft PR (mark it ready with `anvil pr edit <repo> <number> --ready` first);
@@ -87,11 +95,33 @@ filesystem pushes and Git Smart HTTP alike. On a protected branch it:
 - refuses creating the branch by direct push, except while the repo has no branches yet (so a fresh repo can be
   seeded) or with the owner token.
 
+Branch names and patterns match in any letter case, because `main` and `MAIN` are the same file on a case-insensitive
+filesystem such as the macOS default. On every branch, protected or not, the hook refuses a push whose name differs only
+by case from an existing branch, even with the owner token. To rename `Foo` to `foo`, delete `Foo` in one push and
+create `foo` in the next. The same goes for any other spelling the forge's filesystem opens as an existing branch, such
+as `É` for `é`, and for names that differ only by zero-width characters, which HFS+ ignores. A name git
+does not allow, such as one containing `..`, is refused before the hook writes to disk. After upgrading anvil,
+`anvil repos protect --all` gives existing repos the current hook.
+
+A repo that already has two such branches, say `main` and `Main`, refuses pushes and merges to both. Remove the extra one
+on the forge host. Pack the refs first, or on macOS the delete can take `main` with it:
+
+```sh
+git --git-dir ~/forge/<repo>.git pack-refs --all
+git --git-dir ~/forge/<repo>.git update-ref -d refs/heads/Main
+```
+
 When `--reject-co-authored-by` is enabled on a repo, the hook also rejects any branch push introducing a commit with an
 AI `Co-Authored-By:` trailer (Claude, Codex, Copilot, Antigravity, Anthropic, OpenAI, Gemini), and `anvil pr merge`
 refuses PRs whose commits carry one.
 
-Feature branches match no pattern and, with `reject_co_authored_by` off, the hook exits at once. A `pre-receive` hook
+On every repo, protected branches or not, the hook lets a push create or update only branches (`refs/heads/*`) and tags
+(`refs/tags/*`). Other refs, such as `refs/notes/*` or `refs/pull/*`, can only be deleted, so import a repo with
+`git push --all` and `git push --tags`, not `git push --mirror`. This keeps out `refs/replace/*`, which would make git
+show a different commit than the one that gets merged; anvil also ignores any that a repo already holds. List them with
+`git for-each-ref refs/replace` and remove one with `git push origin :refs/replace/<sha>`.
+
+Other pushes to feature branches pass, unless `reject_co_authored_by` is on and finds a trailer. A `pre-receive` hook
 that was there before anvil's is kept as `pre-receive.chained` and runs after anvil's checks pass. `anvil serve`
 reinstalls the hook on every repo at start.
 
@@ -102,6 +132,9 @@ git push -o anvil-owner-token=<token> origin staging:main     # local and Smart 
 ANVIL_OWNER_TOKEN=<token> git push origin staging:main        # local filesystem remotes
 ```
 
+`anvil repos protect` writes the settings directly and never asks for the token. Weakening protection over the REST API
+[needs it](api.md#repositories-and-protection).
+
 Required checks (`--require-check`) are read from the checks recorded for the PR's head commit
 (`POST /api/v1/repos/{repo}/checks/{sha}` or the `anvil_check_set` MCP tool); nothing is re-run.
 
@@ -111,7 +144,9 @@ Required checks (`--require-check`) are read from the checks recorded for the PR
 anvil mirror <repo> <remote-url> [--branch main] [--no-leak-check]
 ```
 
-Pushes `refs/heads/<branch>` to the remote. First it scans the branch for strings that look like GitHub, OpenAI,
+Pushes `refs/heads/<branch>` to the remote: an `https`, `http`, `ssh` or `file` URL, `[user@]host:path` or a local
+path. Anything else, such as an option, `ext::<command>` or a value with whitespace, is refused; write a space in a
+local path as `%20` in a `file://` URL. First it scans the branch for strings that look like GitHub, OpenAI,
 Anthropic, Slack or AWS access keys and PEM private keys, and refuses to push when any match. `--no-leak-check` skips
 the scan; use it only when you know why it matched.
 
@@ -133,7 +168,7 @@ A webhook with no `--event` (or with `*`) gets every event; with no `--repo`, ev
 ## Serving
 
 ```sh
-anvil serve [--bind 127.0.0.1:7781] [--ui-dir DIR]
+anvil serve [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--import-limit-mb MIB] [--ui-dir DIR]
 anvil mcp                     # MCP over stdio
 ```
 
@@ -141,11 +176,32 @@ anvil mcp                     # MCP over stdio
 `ANVIL_UI_DIR`) it also serves a single-page app from that directory, falling back to its `index.html`; API, git
 and MCP routes win.
 
+Browsers get the UI's files and large JSON answers [gzipped](api.md#http-api). `serve` runs the system's `gzip` once for each
+content and keeps the result in memory (up to 32 MiB each for files and JSON), so replacing a UI file needs no restart.
+Without a `gzip` on the `PATH`, everything is sent uncompressed.
+
+`serve` answers only to its bound address and to `127.0.0.1`, `localhost` and `[::1]` with the bound port
+([why](../SECURITY.md#network-localhost-or-a-private-network-only)). To open it under another name or IP, such as a
+tailnet name, a `tailscale serve` proxy or a UI dev server, pass `--allowed-host` once for each. `HOST:PORT` allows that
+port only; `HOST` allows the bound port, 80 and 443:
+
+```sh
+anvil serve --allowed-host forge.example.ts.net:3443 --allowed-host localhost:5173
+```
+
+`--import-limit-mb` sets the largest [history import](api.md#history-import) body in MiB (default 128). Imports are held
+in memory, so raise it only for as long as you need it.
+
+An import is one write transaction, so nothing else can write until it is done. Meanwhile requests to the server wait, and
+a separate `anvil` process fails with `database is locked` after 5 seconds. An import of 20 MB took about 1 second and one
+of 100 MB about 10 seconds on a Mac mini. Run a large import when nobody else uses the forge, or split it into several
+smaller ones.
+
 ## The background service
 
 ```sh
-anvil timer install [--bind 127.0.0.1:7781] [--force]
-anvil timer status [--bind 127.0.0.1:7781] [--json]
+anvil timer install [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--import-limit-mb MIB] [--force]
+anvil timer status [--bind 127.0.0.1:7781] [--allowed-host HOST[:PORT]]... [--import-limit-mb MIB] [--json]
 ```
 
 `install` writes and loads the user job `dev.anvil.serve` (launchd on macOS, systemd on Linux) running this

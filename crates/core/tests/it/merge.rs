@@ -1,55 +1,21 @@
-use super::support::git;
+use super::fixture::{init_work_repo, push_env, push_with, Fixture};
+use super::support::{commit, git, temp_base};
 use anvil_core::git::{self, CommitIdentity};
 use anvil_core::AnvilService;
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct Fixture {
-    base: PathBuf,
-    forge: PathBuf,
-    work: PathBuf,
-    svc: AnvilService,
-}
-
-impl Fixture {
-    fn open_pr(&self, head: &str, base: &str, title: &str) -> Result<anvil_core::model::PullRequest> {
-        self.svc.create_pr("demo", None, head, base, title, "", false, "test")
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.base));
-    }
-}
-
 const AI_TRAILERS: &str = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\
                            Co-authored-by: Codex <codex@openai.com>";
 
-fn init_work_repo(svc: &AnvilService, forge: &Path, work: &Path) -> Result<()> {
-    svc.create_repo("demo", "staging", "test")?;
-    std::fs::create_dir_all(work)?;
-    let origin = forge.join("demo.git").to_string_lossy().into_owned();
-    for args in [
-        &["init", "-q", "-b", "staging"][..],
-        &["config", "user.name", "Agent"],
-        &["config", "user.email", "agent@local"],
-        &["remote", "add", "origin", &origin],
-    ] {
-        git(work, args)?;
-    }
-    commit(work, "a.txt", "base")?;
-    git(work, &["push", "-q", "origin", "staging"])?;
-    Ok(())
-}
-
 fn fixture(tag: &str) -> Result<Fixture> {
-    let base = std::env::temp_dir().join(format!("anvil-merge-{tag}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&base));
+    let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?;
     init_work_repo(&svc, &forge, &work)?;
+    commit(&work, "a.txt", "base")?;
+    git(&work, &["push", "-q", "origin", "staging"])?;
     push_internal(&work, "staging:main")?;
     git(&work, &["checkout", "-q", "-b", "feat/1"])?;
     commit(&work, "b.txt", &format!("add b\n\nwhy b\n\n{AI_TRAILERS}"))?;
@@ -59,21 +25,8 @@ fn fixture(tag: &str) -> Result<Fixture> {
     Ok(Fixture { base, forge, work, svc })
 }
 
-fn commit(work: &Path, file: &str, message: &str) -> Result<()> {
-    std::fs::write(work.join(file), message)?;
-    git(work, &["add", "-A"])?;
-    git(work, &["commit", "-qm", message])?;
-    Ok(())
-}
-
 fn push_internal(work: &Path, refspec: &str) -> Result<()> {
-    let out = Command::new("git")
-        .current_dir(work)
-        .env("ANVIL_INTERNAL_MERGE", "1")
-        .args(["push", "-q", "origin", refspec])
-        .output()?;
-    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    Ok(())
+    push_with(work, &["-q", "origin", refspec], &[("ANVIL_INTERNAL_MERGE", "1")])
 }
 
 fn show(fx: &Fixture, format: &str, rev: &str) -> Result<String> {
@@ -138,6 +91,10 @@ fn squash_title_falls_back_to_pr_number() -> Result<()> {
 #[test]
 fn merge_branch_commits_as_the_given_identity() -> Result<()> {
     let fx = fixture("ident")?;
+    git(
+        &fx.forge.join("demo.git"),
+        &["update-ref", "refs/tags/HEAD", "refs/heads/staging"],
+    )?;
     let head = head_sha(&fx)?;
     let who = CommitIdentity {
         name: "Host Owner".into(),
@@ -178,18 +135,6 @@ fn write_script(path: &Path, body: &str) -> Result<()> {
 }
 
 #[test]
-fn merge_branch_ignores_a_same_named_tag_after_branch_deletion() -> Result<()> {
-    let fx = fixture("tag-fallback")?;
-    let bare = fx.forge.join("demo.git");
-    let before = staging_sha(&fx)?;
-    git(&bare, &["tag", "feat/1", &head_sha(&fx)?])?;
-    git(&bare, &["update-ref", "-d", "refs/heads/feat/1"])?;
-    merge_feat_err(&fx, &[])?;
-    assert_eq!(staging_sha(&fx)?, before);
-    Ok(())
-}
-
-#[test]
 fn merge_branch_rejects_a_deleted_base_branch_with_a_same_named_tag() -> Result<()> {
     let fx = fixture("base-tag-fallback")?;
     let bare = fx.forge.join("demo.git");
@@ -198,18 +143,6 @@ fn merge_branch_rejects_a_deleted_base_branch_with_a_same_named_tag() -> Result<
     let err = format!("{:#}", merge_feat_err(&fx, &[])?);
     assert!(err.contains("base branch `staging` does not exist"), "{err}");
     assert!(staging_sha(&fx).is_err());
-    Ok(())
-}
-
-#[test]
-fn merge_branch_pushes_the_merge_sha_despite_a_tag_named_head() -> Result<()> {
-    let fx = fixture("head-tag")?;
-    git(
-        &fx.forge.join("demo.git"),
-        &["update-ref", "refs/tags/HEAD", "refs/heads/staging"],
-    )?;
-    let sha = merge_feat(&fx, &[])?;
-    assert_eq!(staging_sha(&fx)?, sha);
     Ok(())
 }
 
@@ -234,18 +167,14 @@ fn merge_into_a_symbolic_base_leaves_production_and_the_pr_untouched() -> Result
     let before = main()?;
     let pr = fx.open_pr("feat/1", "staging", "Feature")?;
     git(&bare, &["symbolic-ref", "refs/heads/staging", "refs/heads/main"])?;
-    let err = fx.svc.merge_pr("demo", pr.number, false, "test").err();
-    let err = err.map_or_default(|e| format!("{e:#}"));
+    let err = format!("{:#}", fx.merge_err("demo", pr.number, false)?);
     assert!(err.contains("symbolic ref"), "{err}");
     assert_eq!(main()?, before);
     let open = fx.svc.get_pr("demo", pr.number)?;
     assert_eq!(open.state, "open");
     assert!(open.merge_sha.is_none());
-    let out = Command::new("git")
-        .current_dir(&fx.work)
-        .env("ANVIL_INTERNAL_MERGE", "1")
-        .args(["push", "origin", "feat/1:refs/heads/staging"])
-        .output()?;
+    let refspec = ["origin", "feat/1:refs/heads/staging"];
+    let out = push_env(&fx.work, &refspec, &[("ANVIL_INTERNAL_MERGE", "1")])?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success() && stderr.contains("symbolic branch 'staging'"),
@@ -257,70 +186,163 @@ fn merge_into_a_symbolic_base_leaves_production_and_the_pr_untouched() -> Result
 
 #[cfg(unix)]
 #[test]
-fn merge_branch_reports_the_real_push_failure() -> Result<()> {
-    let fx = fixture("hook-deny")?;
-    let hook = fx.forge.join("demo.git/hooks/pre-receive.chained");
-    write_script(&hook, "echo 'site policy says no' >&2\nexit 1\n")?;
-    let err = merge_feat_err(&fx, &[])?;
-    assert!(!err.is::<git::BaseMoved>(), "{err:#}");
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("site policy says no") && !msg.contains("moved or was deleted"),
-        "{msg}"
-    );
+fn merge_branch_tells_a_hook_rejection_from_a_base_moved_at_receive_time() -> Result<()> {
+    let move_base = "unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n\
+                     git update-ref refs/heads/staging refs/heads/feat/1 || exit 1\n";
+    for (script, moved) in [("echo 'site policy says no' >&2\nexit 1\n", false), (move_base, true)] {
+        let fx = fixture("receive-hook")?;
+        let before = staging_sha(&fx)?;
+        write_script(&fx.forge.join("demo.git/hooks/pre-receive.chained"), script)?;
+        let err = merge_feat_err(&fx, &[])?;
+        let msg = format!("{err:#}");
+        assert_eq!(err.is::<git::BaseMoved>(), moved, "{msg}");
+        assert_eq!(msg.contains("moved or was deleted"), moved, "{msg}");
+        assert_eq!(msg.contains("site policy says no"), !moved, "{msg}");
+        assert_eq!(staging_sha(&fx)?, if moved { head_sha(&fx)? } else { before });
+    }
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn merge_branch_does_not_recreate_a_base_deleted_during_the_merge() -> Result<()> {
-    let fx = fixture("base-race")?;
-    let wrapper = fx.base.join("delete-then-receive");
+fn merge_branch_keeps_a_base_deleted_or_moved_before_the_push() -> Result<()> {
+    for change in ["-d refs/heads/staging", "refs/heads/staging refs/heads/feat/1"] {
+        let fx = fixture("base-race")?;
+        let wrapper = fx.base.join("change-then-receive");
+        let script = format!("git --git-dir=\"$1\" update-ref {change} || exit 1\nexec git-receive-pack \"$@\"\n");
+        write_script(&wrapper, &script)?;
+        let env = [
+            ("GIT_CONFIG_COUNT", std::ffi::OsStr::new("1")),
+            ("GIT_CONFIG_KEY_0", std::ffi::OsStr::new("remote...receivepack")),
+            ("GIT_CONFIG_VALUE_0", wrapper.as_os_str()),
+        ];
+        let err = merge_feat_err(&fx, &env)?;
+        assert!(err.is::<git::BaseMoved>(), "{err:#}");
+        assert!(format!("{err:#}").contains("moved or was deleted"), "{err:#}");
+        let expected = if change.starts_with("-d") {
+            None
+        } else {
+            Some(head_sha(&fx)?)
+        };
+        assert_eq!(staging_sha(&fx).ok(), expected);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn diverge_with_renames_modes_and_union(fx: &Fixture) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let work = &fx.work;
+    let write = |file: &str, text: &str| std::fs::write(work.join(file), text);
+    let (old, moved) = ("line\n".repeat(20), "other\n".repeat(20));
+    git(work, &["checkout", "-q", "staging"])?;
+    write(".gitattributes", "NOTES.md merge=union\n")?;
+    write("NOTES.md", "notes\n")?;
+    write("old.txt", &old)?;
+    write("moved.txt", &moved)?;
+    commit(work, "run.sh", "seed")?;
+    git(work, &["checkout", "-q", "-b", "feat/2"])?;
+    git(work, &["mv", "old.txt", "new.txt"])?;
+    write("moved.txt", &format!("head\n{moved}"))?;
+    write("NOTES.md", "notes\nfrom feature\n")?;
+    std::fs::set_permissions(work.join("run.sh"), std::fs::Permissions::from_mode(0o755))?;
+    std::os::unix::fs::symlink("new.txt", work.join("link"))?;
+    commit(work, "feature.txt", "feature\n\nwhy")?;
+    git(work, &["checkout", "-q", "staging"])?;
+    git(work, &["mv", "moved.txt", "renamed.txt"])?;
+    write("old.txt", &format!("head\n{old}"))?;
+    write("NOTES.md", "notes\nfrom staging\n")?;
+    commit(work, "staging.txt", "staging")?;
+    git(work, &["push", "-q", "origin", "feat/2"])?;
+    push_internal(work, "staging")?;
+    push_internal(work, "+feat/2:main")
+}
+
+#[cfg(unix)]
+#[test]
+fn merges_match_a_worktree_merge_for_renames_modes_and_attributes() -> Result<()> {
+    for (branch, merge) in [("feat/2", "--squash"), ("main", "--no-ff")] {
+        let fx = fixture(&format!("parity{merge}"))?;
+        diverge_with_renames_modes_and_union(&fx)?;
+        let (base, head) = (staging_sha(&fx)?, git(&fx.work, &["rev-parse", "feat/2"])?);
+        let (message, who) = ("Title  (#1)\t\n\n\n\nbody \n", CommitIdentity::from_host());
+        let sha = git::merge_branch(&fx.forge, "demo", branch, &head, "staging", message, &who, &[])?;
+
+        git(&fx.work, &["merge", "-q", merge, "-m", "reference", "feat/2"])?;
+        assert_eq!(show(&fx, "%T", &sha)?, git(&fx.work, &["write-tree"])?);
+        let files = git(&fx.work, &["ls-tree", "-r", &sha])?;
+        for (mode, file) in [
+            ("100755", "\trun.sh"),
+            ("120000", "\tlink"),
+            ("100644", "\trenamed.txt"),
+        ] {
+            let found = files.lines().any(|l| l.starts_with(mode) && l.ends_with(file));
+            assert!(found, "{mode} {file} missing in {files}");
+        }
+        let (parents, body) = if merge == "--squash" {
+            (base, "Title  (#1)\n\nbody\n\n* feature\n\n  why")
+        } else {
+            (format!("{base} {head}"), "Title  (#1)\n\nbody")
+        };
+        assert_eq!(show(&fx, "%P%n%B", &sha)?, format!("{parents}\n{body}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn merge_branch_signs_when_configured_and_skips_client_push_hooks() -> Result<()> {
+    let fx = fixture("signed")?;
+    let (bare, signer) = (fx.forge.join("demo.git"), fx.base.join("signer"));
     write_script(
-        &wrapper,
-        "git --git-dir=\"$1\" update-ref -d refs/heads/staging || exit 1\nexec git-receive-pack \"$@\"\n",
+        &signer,
+        "cat > /dev/null\nprintf '\\n[GNUPG:] SIG_CREATED \\n' >&2\necho test-signature\n",
     )?;
-    let env = [
-        ("GIT_CONFIG_COUNT", std::ffi::OsStr::new("1")),
-        ("GIT_CONFIG_KEY_0", std::ffi::OsStr::new("remote.origin.receivepack")),
-        ("GIT_CONFIG_VALUE_0", wrapper.as_os_str()),
-    ];
-    let err = merge_feat_err(&fx, &env)?;
-    assert!(err.is::<git::BaseMoved>(), "{err:#}");
-    assert!(format!("{err:#}").contains("moved or was deleted"), "{err:#}");
-    assert!(staging_sha(&fx).is_err());
+    for (key, value) in [("commit.gpgSign", "true"), ("gpg.program", &*signer.to_string_lossy())] {
+        git(&bare, &["config", key, value])?;
+    }
+    write_script(&bare.join("hooks/pre-push"), "exit 1\n")?;
+    let sha = merge_feat(&fx, &[])?;
+    assert!(git(&bare, &["cat-file", "commit", &sha])?.contains("gpgsig test-signature"));
     Ok(())
 }
 
 #[test]
-fn merge_branch_rejects_a_head_replaced_by_a_ref_shaped_tag() -> Result<()> {
-    let fx = fixture("head-tag-race")?;
+fn merge_branch_rejects_a_head_replaced_by_a_tag() -> Result<()> {
+    for tag in ["refs/tags/feat/1", "refs/tags/refs/heads/feat/1"] {
+        let fx = fixture("head-tag-race")?;
+        let bare = fx.forge.join("demo.git");
+        let before = staging_sha(&fx)?;
+        git(&bare, &["update-ref", tag, "refs/heads/feat/1"])?;
+        git(&bare, &["update-ref", "-d", "refs/heads/feat/1"])?;
+        let err = merge_feat_err(&fx, &[])?;
+        assert!(err.is::<git::HeadChanged>(), "{err:#}");
+        assert!(format!("{err:#}").contains("feat/1"), "{err:#}");
+        assert_eq!(staging_sha(&fx)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replace_ref_on_the_head_does_not_change_what_lands() -> Result<()> {
+    let fx = fixture("replace-ref")?;
     let bare = fx.forge.join("demo.git");
-    let before = staging_sha(&fx)?;
-    git(
-        &bare,
-        &["update-ref", "refs/tags/refs/heads/feat/1", "refs/heads/feat/1"],
-    )?;
-    git(&bare, &["update-ref", "-d", "refs/heads/feat/1"])?;
-    let err = merge_feat_err(&fx, &[])?;
-    assert!(err.is::<git::HeadChanged>(), "{err:#}");
-    assert!(format!("{err:#}").contains("feat/1"), "{err:#}");
-    assert_eq!(staging_sha(&fx)?, before);
-    Ok(())
-}
+    let work = fx.work.to_string_lossy();
+    let replace_with_evil = |head: &str| -> Result<()> {
+        git(&fx.work, &["checkout", "-q", "-B", "evil", &format!("{head}~1")])?;
+        commit(&fx.work, "evil.sh", "evil")?;
+        git(&bare, &["fetch", "-q", &work, &format!("evil:refs/replace/{head}")])?;
+        assert!(git(&bare, &["ls-tree", "--name-only", head])?.contains("evil.sh"));
+        Ok(())
+    };
+    let pr = fx.open_pr("feat/1", "staging", "Feature")?;
+    replace_with_evil(&pr.head_sha)?;
+    fx.svc.merge_pr("demo", pr.number, false, "test")?;
+    assert_eq!(show(&fx, "%T", "origin/staging")?, show(&fx, "%T", &pr.head_sha)?);
 
-#[cfg(unix)]
-#[test]
-fn merge_branch_reports_a_base_moved_at_receive_time() -> Result<()> {
-    let fx = fixture("receive-race")?;
-    write_script(
-        &fx.forge.join("demo.git/hooks/pre-receive.chained"),
-        "unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n\
-         git update-ref refs/heads/staging refs/heads/feat/1 || exit 1\n",
-    )?;
-    let err = merge_feat_err(&fx, &[])?;
-    assert!(err.is::<git::BaseMoved>(), "{err:#}");
-    assert_eq!(staging_sha(&fx)?, head_sha(&fx)?);
+    let staged = stage(&fx, "a.txt", "v1")?;
+    replace_with_evil(&staged)?;
+    promote(&fx, &staged)?;
     Ok(())
 }
 
@@ -422,6 +444,8 @@ impl Drop for PauseHook {
 #[cfg(unix)]
 fn init_feature_repo(svc: &AnvilService, forge: &Path, work: &Path) -> Result<()> {
     init_work_repo(svc, forge, work)?;
+    commit(work, "a.txt", "base")?;
+    git(work, &["push", "-q", "origin", "staging"])?;
     git(work, &["checkout", "-q", "-b", "feat/1"])?;
     commit(work, "b.txt", "add b")?;
     git(work, &["push", "-q", "-u", "origin", "feat/1"])?;
@@ -472,8 +496,7 @@ fn race_draft_edit(
 
 #[cfg(unix)]
 fn file_backed_fixture(tag: &str) -> Result<(Fixture, PathBuf)> {
-    let base = std::env::temp_dir().join(format!("anvil-merge-{tag}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&base));
+    let base = temp_base(tag);
     let (forge, work, db) = (base.join("forge"), base.join("work"), base.join("anvil.db"));
     let svc = AnvilService::open(forge.clone(), &db)?;
     init_feature_repo(&svc, &forge, &work)?;
@@ -496,11 +519,12 @@ fn edit_target(fx: &Fixture, db: &Path, handle: EditHandle) -> Result<(PathBuf, 
     match handle {
         EditHandle::SameDb => Ok((fx.forge.clone(), db.to_path_buf())),
         EditHandle::SeparateForgeSymlink => {
-            let empty_forge = fx.base.join("empty-forge");
-            std::fs::create_dir_all(&empty_forge)?;
+            let other_forge = fx.base.join("other-forge");
+            std::fs::create_dir_all(&other_forge)?;
+            git(&other_forge, &["init", "-q", "--bare", "demo.git"])?;
             let db_link = fx.base.join("anvil-link.db");
             std::os::unix::fs::symlink(db, &db_link)?;
-            Ok((empty_forge, db_link))
+            Ok((other_forge, db_link))
         }
         EditHandle::SqliteUri => Ok((
             fx.forge.clone(),
@@ -518,7 +542,7 @@ fn run_merge_and_draft_race(tag: &str, hook_exit: u8, handle: EditHandle) -> Res
     let merge = spawn_merge(&fx.forge, &db, pr.number);
     let (edit_forge, edit_db) = edit_target(&fx, &db, handle)?;
     let (merge_res, edit_res) = race_draft_edit(&mut hook, merge, move || {
-        AnvilService::open(edit_forge, &edit_db)?.update_pr("demo", pr.number, None, None, Some(true), "editor")
+        AnvilService::open(edit_forge, &edit_db)?.update_pr("demo", pr.number, None, None, Some(true), None, "editor")
     })?;
     Ok((fx, pr.number, merge_res, edit_res))
 }
@@ -547,25 +571,16 @@ fn assert_merge_won_over_draft_edit(
 
 #[cfg(unix)]
 #[test]
-fn draft_edit_waits_for_in_flight_merge_and_fails_once_merged() -> Result<()> {
-    let (fx, pr_number, merge_res, edit_res) =
-        run_merge_and_draft_race("draft-race-merge-wins", 0, EditHandle::SameDb)?;
-    assert_merge_won_over_draft_edit(&fx.svc, pr_number, merge_res, edit_res)
-}
-
-#[cfg(unix)]
-#[test]
-fn draft_edit_with_different_forge_dir_and_symlinked_db_waits_for_merge() -> Result<()> {
-    let (fx, pr_number, merge_res, edit_res) =
-        run_merge_and_draft_race("draft-race-diff-forge", 0, EditHandle::SeparateForgeSymlink)?;
-    assert_merge_won_over_draft_edit(&fx.svc, pr_number, merge_res, edit_res)
-}
-
-#[cfg(unix)]
-#[test]
-fn draft_edit_via_sqlite_uri_waits_for_merge() -> Result<()> {
-    let (fx, pr_number, merge_res, edit_res) = run_merge_and_draft_race("draft-race-uri", 0, EditHandle::SqliteUri)?;
-    assert_merge_won_over_draft_edit(&fx.svc, pr_number, merge_res, edit_res)
+fn draft_edit_waits_for_in_flight_merge_through_every_database_handle() -> Result<()> {
+    for (tag, handle) in [
+        ("draft-race-merge-wins", EditHandle::SameDb),
+        ("draft-race-diff-forge", EditHandle::SeparateForgeSymlink),
+        ("draft-race-uri", EditHandle::SqliteUri),
+    ] {
+        let (fx, pr_number, merge_res, edit_res) = run_merge_and_draft_race(tag, 0, handle)?;
+        assert_merge_won_over_draft_edit(&fx.svc, pr_number, merge_res, edit_res)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -601,7 +616,7 @@ fn in_memory_service_serializes_merge_and_draft_edit() -> Result<()> {
     let (merge_res, edit_res) = race_draft_edit(&mut hook, merge, move || {
         edit_fx
             .svc
-            .update_pr("demo", pr.number, None, None, Some(true), "editor")
+            .update_pr("demo", pr.number, None, None, Some(true), None, "editor")
     })?;
     assert_merge_won_over_draft_edit(&fx.svc, pr.number, merge_res, edit_res)
 }
@@ -609,8 +624,7 @@ fn in_memory_service_serializes_merge_and_draft_edit() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn shared_memory_uri_serializes_merge_and_draft_edit() -> Result<()> {
-    let base = std::env::temp_dir().join(format!("anvil-merge-shared-mem-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&base));
+    let base = temp_base("shared-mem");
     let uri = PathBuf::from(format!(
         "file:anvil_shared_mem_{}?mode=memory&cache=shared",
         std::process::id()
@@ -619,11 +633,9 @@ fn shared_memory_uri_serializes_merge_and_draft_edit() -> Result<()> {
     let mut hook = PauseHook::install(&forge.join("demo.git"), &base, 0)?;
     let merge = spawn_merge(&forge, &uri, pr);
     let (merge_res, edit_res) = race_draft_edit(&mut hook, merge, move || {
-        AnvilService::open(forge, &uri)?.update_pr("demo", pr, None, None, Some(true), "editor")
+        AnvilService::open(forge, &uri)?.update_pr("demo", pr, None, None, Some(true), None, "editor")
     })?;
-    let outcome = assert_merge_won_over_draft_edit(&svc, pr, merge_res, edit_res);
-    drop(std::fs::remove_dir_all(&base));
-    outcome
+    assert_merge_won_over_draft_edit(&svc, pr, merge_res, edit_res)
 }
 
 #[cfg(unix)]
@@ -639,14 +651,8 @@ fn merge_of_one_pr_does_not_block_editing_another_pr_in_same_repo() -> Result<()
     let merge_thread = spawn_merge(&fx.forge, &db, pr1.number);
     hook.wait_paused(Duration::from_secs(30))?;
 
-    let edited = AnvilService::open(fx.forge.clone(), &db)?.update_pr(
-        "demo",
-        pr2.number,
-        Some("PR 2 updated"),
-        None,
-        Some(true),
-        "editor",
-    )?;
+    let editor = AnvilService::open(fx.forge.clone(), &db)?;
+    let edited = editor.update_pr("demo", pr2.number, Some("PR 2 updated"), None, Some(true), None, "test")?;
     assert_eq!(edited.title, "PR 2 updated");
     assert!(edited.draft);
 
@@ -678,7 +684,7 @@ fn contended_pr_edit_times_out_for_file_backed_lock() -> Result<()> {
     hook.wait_paused(Duration::from_secs(30))?;
 
     let bounded = AnvilService::open(fx.forge.clone(), &db)?.with_pr_lock_timeout(Duration::from_millis(80));
-    assert_lock_busy(bounded.update_pr("demo", pr.number, Some("late"), None, None, "editor"))?;
+    assert_lock_busy(bounded.update_pr("demo", pr.number, Some("late"), None, None, None, "editor"))?;
 
     finish_merge(&mut hook, merge_thread)
 }
@@ -689,8 +695,7 @@ fn timed_memory_fixture(
     timeout: std::time::Duration,
     title: &str,
 ) -> Result<(std::sync::Arc<Fixture>, u64)> {
-    let base = std::env::temp_dir().join(format!("anvil-merge-{tag}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&base));
+    let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?.with_pr_lock_timeout(timeout);
     init_feature_repo(&svc, &forge, &work)?;
@@ -712,8 +717,8 @@ fn contended_pr_edit_times_out_for_in_memory_lock() -> Result<()> {
     let merge_thread = std::thread::spawn(move || merge_fx.svc.merge_pr("demo", pr_num, false, "merger"));
     hook.wait_paused(Duration::from_secs(30))?;
 
-    let edit = fx.svc.update_pr("demo", pr_num, Some("late"), None, None, "editor");
-    assert_lock_busy(edit)?;
+    let svc = &fx.svc;
+    assert_lock_busy(svc.update_pr("demo", pr_num, Some("late"), None, None, None, "editor"))?;
 
     finish_merge(&mut hook, merge_thread)
 }
@@ -725,56 +730,46 @@ fn failed_pr_merge_and_edit_do_not_create_lock_files() -> Result<()> {
     let mut lock_dir = std::fs::canonicalize(&db)?.into_os_string();
     lock_dir.push(".pr-locks");
     let lock_dir = PathBuf::from(lock_dir);
+    let svc = &fx.svc;
 
     for (repo, number) in [("absent", 123_u64), ("demo", 999_u64)] {
-        let merge_err = fx
-            .svc
-            .merge_pr(repo, number, false, "test")
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("expected merge of {repo} #{number} to fail"))?;
+        let merge_err = fx.merge_err(repo, number, false)?;
         assert!(merge_err.to_string().contains("not found"), "{merge_err:#}");
 
-        let edit_err = fx
-            .svc
-            .update_pr(repo, number, Some("x"), None, Some(true), "test")
+        let edit = svc.update_pr(repo, number, Some("x"), None, Some(true), None, "test");
+        let edit_err = edit
             .err()
-            .ok_or_else(|| anyhow::anyhow!("expected edit of {repo} #{number} to fail"))?;
+            .with_context(|| format!("edit of {repo} #{number} must fail"))?;
         assert!(edit_err.to_string().contains("not found"), "{edit_err:#}");
         assert!(
             !lock_dir.exists(),
-            "missing PR {repo} #{number} must not create {}",
-            lock_dir.display()
+            "missing PR {repo} #{number} must not create lock dir"
         );
     }
 
-    let draft_pr = fx
-        .svc
-        .create_pr("demo", None, "feat/1", "staging", "Draft", "", true, "test")?;
-    let draft_err = fx
-        .svc
-        .merge_pr("demo", draft_pr.number, false, "test")
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected draft PR merge to fail"))?;
+    let draft_pr = svc.create_pr("demo", None, "feat/1", "staging", "Draft", "", true, "test")?;
+    let draft_err = fx.merge_err("demo", draft_pr.number, false)?;
     assert!(draft_err.is::<anvil_core::DraftMergeError>(), "{draft_err:#}");
     assert!(!lock_dir.exists(), "rejected draft merge must not create lock dir");
 
-    let main_pr = fx.open_pr("feat/1", "main", "Main PR")?;
-    let main_err = fx
-        .svc
-        .merge_pr("demo", main_pr.number, false, "test")
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected main PR merge without allow_main to fail"))?;
-    assert!(main_err.to_string().contains("allow_main"), "{main_err:#}");
-    assert!(!lock_dir.exists(), "rejected main merge must not create lock dir");
+    let mut main_prs = Vec::new();
+    for base in ["main", "Main", "MASTER"] {
+        let pr = fx.open_pr("feat/1", base, "Main PR")?.number;
+        let err = fx.merge_err("demo", pr, false)?;
+        assert!(err.to_string().contains("allow_main"), "{base}: {err:#}");
+        assert!(!lock_dir.exists(), "rejected {base} merge must not create lock dir");
+        main_prs.push(pr);
+    }
 
-    fx.svc
-        .update_pr("demo", draft_pr.number, None, None, Some(false), "test")?;
-    let merged = fx.svc.merge_pr("demo", draft_pr.number, false, "test")?;
+    svc.update_pr("demo", draft_pr.number, None, None, Some(false), None, "test")?;
+    let merged = svc.merge_pr("demo", draft_pr.number, false, "test")?;
     assert_eq!(merged.state, "merged");
     assert!(lock_dir.join("demo").join(format!("{}.lock", draft_pr.number)).exists());
     assert!(!lock_dir.join("absent").exists());
     assert!(!lock_dir.join("demo/999.lock").exists());
-    assert!(!lock_dir.join("demo").join(format!("{}.lock", main_pr.number)).exists());
+    for pr in main_prs {
+        assert!(!lock_dir.join(format!("demo/{pr}.lock")).exists());
+    }
     Ok(())
 }
 
@@ -810,22 +805,16 @@ fn assert_unrelated_dbs_unblocked_and_same_db_busy(
     let timeout = std::time::Duration::from_millis(80);
     let edited_b = AnvilService::open(db_b.forge.clone(), &db_b.uri)?
         .with_pr_lock_timeout(timeout)
-        .update_pr("demo", db_b.pr, Some("Edited DB B"), None, Some(true), "editor")?;
+        .update_pr("demo", db_b.pr, Some("Edited DB B"), None, Some(true), None, "editor")?;
     assert_eq!((edited_b.title.as_str(), edited_b.draft), ("Edited DB B", true));
     assert_eq!(db_b.svc.get_pr("demo", db_b.pr)?.title, "Edited DB B");
 
-    let edited_c = db_c.svc.with_pr_lock_timeout(timeout).update_pr(
-        "demo",
-        db_c.pr,
-        Some("Edited DB C"),
-        None,
-        Some(true),
-        "editor",
-    )?;
+    let svc_c = db_c.svc.with_pr_lock_timeout(timeout);
+    let edited_c = svc_c.update_pr("demo", db_c.pr, Some("Edited DB C"), None, Some(true), None, "editor")?;
     assert_eq!((edited_c.title.as_str(), edited_c.draft), ("Edited DB C", true));
 
     let same_db = AnvilService::open(db_a.forge.clone(), uri_a_alt)?.with_pr_lock_timeout(timeout);
-    assert_lock_busy(same_db.update_pr("demo", db_a.pr, Some("Blocked DB A"), None, None, "editor"))
+    assert_lock_busy(same_db.update_pr("demo", db_a.pr, Some("Blocked DB A"), None, None, None, "editor"))
 }
 
 #[cfg(unix)]
@@ -834,8 +823,7 @@ fn independent_in_memory_databases_do_not_share_pr_locks() -> Result<()> {
     use std::time::Duration;
 
     let pid = std::process::id();
-    let base = std::env::temp_dir().join(format!("anvil-merge-mem-iso-{pid}"));
-    drop(std::fs::remove_dir_all(&base));
+    let base = temp_base("merge-mem-iso");
 
     let uri_a = PathBuf::from(format!("file:anvil_iso_a_{pid}?mode=memory&cache=shared"));
     let uri_a_alt = PathBuf::from(format!("file:anvil_iso_a_{pid}?cache=shared&mode=memory"));
@@ -854,7 +842,6 @@ fn independent_in_memory_databases_do_not_share_pr_locks() -> Result<()> {
 
     finish_merge(&mut hook, merge_thread)?;
     assert_eq!(db_a.svc.get_pr("demo", db_a.pr)?.state, "merged");
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
@@ -917,6 +904,14 @@ fn land_tree_on_main(fx: &Fixture, tree_of: &str, message: &str) -> Result<()> {
     push_internal(&fx.work, &format!("{sha}:refs/heads/main"))
 }
 
+fn release(fx: &Fixture, versions: &[&str]) -> Result<()> {
+    for version in versions {
+        let staged = stage(fx, "a.txt", version)?;
+        land_tree_on_main(fx, &staged, &format!("release {version}"))?;
+    }
+    Ok(())
+}
+
 fn normal_merge(fx: &Fixture, head: &str) -> Result<String> {
     git(&fx.work, &["merge-tree", "--write-tree", "origin/main", head])
 }
@@ -971,10 +966,7 @@ fn promote_err(fx: &Fixture, head: &str) -> Result<String> {
 fn squashed_promotions_do_not_block_the_next_snapshots() -> Result<()> {
     for (content, conflicts) in [("v3", true), ("base", false)] {
         let fx = fixture(&format!("squashed-{conflicts}"))?;
-        for version in ["v1", "v2"] {
-            let staged = stage(&fx, "a.txt", version)?;
-            land_tree_on_main(&fx, &staged, &format!("release {version}"))?;
-        }
+        release(&fx, &["v1", "v2"])?;
         let head = stage(&fx, "a.txt", content)?;
         let normal = normal_merge(&fx, &head).ok();
         assert_eq!(normal.is_none(), conflicts);
@@ -992,8 +984,7 @@ fn squashed_promotions_do_not_block_the_next_snapshots() -> Result<()> {
 #[test]
 fn main_only_change_is_refused_by_name_until_staging_merges_it() -> Result<()> {
     let fx = fixture("main-only")?;
-    let staged = stage(&fx, "a.txt", "v1")?;
-    land_tree_on_main(&fx, &staged, "release v1")?;
+    release(&fx, &["v1"])?;
     advance(&fx, "main", "hotfix.txt", "urgent hotfix")?;
     let head = stage(&fx, "a.txt", "v2")?;
     let err = promote_err(&fx, &head)?;
@@ -1044,18 +1035,14 @@ fn assert_undo_after_sync_is_kept(fx: &Fixture) -> Result<()> {
 #[test]
 fn rollback_after_main_was_merged_into_staging_is_refused() -> Result<()> {
     let fx = fixture("rollback-after-sync")?;
-    for version in ["v1", "v2"] {
-        let staged = stage(&fx, "a.txt", version)?;
-        land_tree_on_main(&fx, &staged, &format!("release {version}"))?;
-    }
+    release(&fx, &["v1", "v2"])?;
     assert_undo_after_sync_is_kept(&fx)
 }
 
 #[test]
 fn hotfix_reverted_after_main_was_merged_into_staging_stays_reverted() -> Result<()> {
     let fx = fixture("hotfix-reverted-after-sync")?;
-    let staged = stage(&fx, "a.txt", "v1")?;
-    land_tree_on_main(&fx, &staged, "release v1")?;
+    release(&fx, &["v1"])?;
     advance(&fx, "main", "hotfix.txt", "urgent hotfix")?;
     assert_undo_after_sync_is_kept(&fx)
 }
@@ -1079,8 +1066,7 @@ fn assert_undone_work_is_refused(fx: &Fixture, revert: &[&str]) -> Result<()> {
 #[test]
 fn feature_reverted_on_main_after_a_squashed_release_stays_reverted() -> Result<()> {
     let fx = fixture("feature-reverted")?;
-    let staged = stage(&fx, "a.txt", "v1")?;
-    land_tree_on_main(&fx, &staged, "release v1")?;
+    release(&fx, &["v1"])?;
     stage(&fx, "other.txt", "other")?;
     let feature = stage(&fx, "feature.txt", "risky feature")?;
     checkout(&fx, "main", "main")?;
@@ -1090,7 +1076,7 @@ fn feature_reverted_on_main_after_a_squashed_release_stays_reverted() -> Result<
 
 fn branch_hotfix(fx: &Fixture) -> Result<()> {
     checkout(fx, "hotfix", "main")?;
-    commit(&fx.work, "hotfix.txt", "urgent hotfix")
+    commit(&fx.work, "hotfix.txt", "urgent hotfix").map(drop)
 }
 
 fn merge_hotfix_into_both(fx: &Fixture) -> Result<()> {
@@ -1107,8 +1093,7 @@ fn hotfix_merged_into_both_branches_then_reverted_on_main_is_refused() -> Result
     for synced in [false, true] {
         let fx = fixture(&format!("hotfix-both-{synced}"))?;
         if synced {
-            let staged = stage(&fx, "a.txt", "v1")?;
-            land_tree_on_main(&fx, &staged, "release v1")?;
+            release(&fx, &["v1"])?;
             sync_main_into_staging(&fx)?;
         }
         branch_hotfix(&fx)?;
@@ -1176,10 +1161,7 @@ fn hotfix_reverted_on_main_is_refused_after_a_later_release() -> Result<()> {
 #[test]
 fn rollback_on_main_is_refused_when_staging_undid_and_restored_the_release() -> Result<()> {
     let fx = fixture("rollback-restored")?;
-    for version in ["v1", "v2"] {
-        let staged = stage(&fx, "a.txt", version)?;
-        land_tree_on_main(&fx, &staged, &format!("release {version}"))?;
-    }
+    release(&fx, &["v1", "v2"])?;
     for version in ["v1", "v2"] {
         stage(&fx, "a.txt", version)?;
     }
@@ -1218,4 +1200,16 @@ fn hotfix_reverted_on_main_is_refused_when_its_file_has_other_changes() -> Resul
     )?;
     let named: Vec<String> = named.lines().map(str::to_owned).collect();
     assert_only_named(&fx, &stage(&fx, "later.txt", "later")?, &named)
+}
+
+#[test]
+fn promotion_guard_covers_case_variants_of_main() -> Result<()> {
+    let fx = fixture("guard-case")?;
+    let before = show(&fx, "%H", "origin/main")?;
+    std::fs::write(fx.forge.join("demo.git/promotion.json"), policy().to_string())?;
+    let pr = fx.open_pr("feat/1", "Main", "Case PR")?;
+    let err = fx.merge_err("demo", pr.number, true)?;
+    assert!(err.to_string().contains("accepts no merges"), "{err:#}");
+    assert_eq!(show(&fx, "%H", "origin/main")?, before);
+    Ok(())
 }

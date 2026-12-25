@@ -1,21 +1,8 @@
 use crate::db::AnvilStore;
 use crate::model::LineAnchor;
+use crate::test_support::{commit, git, init_work, temp_base, TempBase};
 use crate::AnvilService;
-use anyhow::{ensure, Result};
-use std::path::PathBuf;
-use std::process::Command;
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("anvil-comments-{tag}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    dir
-}
-
-fn git(dir: &std::path::Path, args: &[&str]) -> Result<()> {
-    let st = Command::new("git").current_dir(dir).args(args).status()?;
-    ensure!(st.success(), "git {args:?} failed");
-    Ok(())
-}
+use anyhow::Result;
 
 #[test]
 fn line_anchor_validates_fields() -> Result<()> {
@@ -49,19 +36,14 @@ fn line_anchor_validates_fields() -> Result<()> {
     Ok(())
 }
 
-fn demo_pr(tag: &str) -> Result<(PathBuf, AnvilService, u64)> {
-    let base = temp_dir(tag);
+fn demo_pr(tag: &str) -> Result<(TempBase, AnvilService, u64)> {
+    let base = temp_base(tag);
     let (forge, work) = (base.join("forge"), base.join("work"));
     let svc = AnvilService::open_memory(forge.clone())?;
     svc.create_repo("demo", "main", "test")?;
-    std::fs::create_dir_all(&work)?;
     let origin = forge.join("demo.git").to_string_lossy().into_owned();
-    git(&work, &["init", "-q", "-b", "main"])?;
-    git(&work, &["config", "user.name", "t"])?;
-    git(&work, &["config", "user.email", "t@local"])?;
-    std::fs::write(work.join("a.rs"), "a\n")?;
-    git(&work, &["add", "."])?;
-    git(&work, &["commit", "-q", "-m", "init"])?;
+    init_work(&work, "main", &origin)?;
+    commit(&work, "a.rs", "a\n")?;
     git(&work, &["checkout", "-q", "-b", "feat"])?;
     std::fs::write(work.join("a.rs"), "a\nb\n")?;
     git(&work, &["commit", "-q", "-am", "b"])?;
@@ -73,7 +55,7 @@ fn demo_pr(tag: &str) -> Result<(PathBuf, AnvilService, u64)> {
 
 #[test]
 fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
-    let (base, svc, number) = demo_pr("pr")?;
+    let (_base, svc, number) = demo_pr("pr")?;
     let general = svc.add_pr_comment("demo", number, "alice", "looks good", None)?;
     assert_eq!(
         (general.file_path.as_deref(), general.line, general.side.as_deref()),
@@ -108,13 +90,12 @@ fn pr_comments_store_anchors_next_to_general_comments() -> Result<()> {
         .map(|e| e.kind)
         .collect();
     assert!(kinds.iter().any(|k| k == "pr.commented"), "{kinds:?}");
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
 #[test]
 fn pr_comment_anchors_must_be_in_the_diff() -> Result<()> {
-    let (base, svc, number) = demo_pr("anchor")?;
+    let (_base, svc, number) = demo_pr("anchor")?;
     for (path, line, side) in [
         ("does/not/exist.rs", 1, "new"),
         ("a.rs", 99_999, "new"),
@@ -134,7 +115,6 @@ fn pr_comment_anchors_must_be_in_the_diff() -> Result<()> {
         1,
         "rejected anchors store nothing"
     );
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
@@ -160,14 +140,13 @@ fn pr_comment_anchors_survive_git_config_that_changes_diff_output() -> Result<()
         let anchor = AnvilService::line_anchor(Some("a.rs"), Some(line), Some(side))?;
         svc.add_pr_comment("demo", number, "x", "inline", anchor.as_ref())?;
     }
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
 #[test]
 fn old_database_gains_anchor_columns_and_keeps_its_comments() -> Result<()> {
-    let base = temp_dir("migrate");
-    std::fs::create_dir_all(&base)?;
+    let base = temp_base("migrate");
+    std::fs::create_dir_all(&*base)?;
     let db = base.join("anvil.db");
     {
         let conn = rusqlite::Connection::open(&db)?;
@@ -202,14 +181,13 @@ fn old_database_gains_anchor_columns_and_keeps_its_comments() -> Result<()> {
     let all = store.list_comments("demo", 1)?;
     assert_eq!(all.get(1).and_then(|c| c.line), Some(7));
     assert_eq!(all.get(1).and_then(|c| c.side.clone()), Some("old".into()));
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }
 
 #[test]
 fn old_database_opened_by_many_processes_at_once_migrates_once() -> Result<()> {
-    let base = temp_dir("migrate-race");
-    std::fs::create_dir_all(&base)?;
+    let base = temp_base("migrate-race");
+    std::fs::create_dir_all(&*base)?;
     let db = base.join("anvil.db");
     {
         let conn = rusqlite::Connection::open(&db)?;
@@ -245,6 +223,5 @@ fn old_database_opened_by_many_processes_at_once_migrates_once() -> Result<()> {
         |r| r.get(0),
     )?;
     assert_eq!(n, 3);
-    drop(std::fs::remove_dir_all(&base));
     Ok(())
 }

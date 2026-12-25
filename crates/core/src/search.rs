@@ -314,23 +314,12 @@ fn read_field(reader: &mut impl BufRead, delim: u8, max: usize) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{commit, git, init_work, temp_base, TempBase};
     use anyhow::Result;
     use std::path::PathBuf;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    fn git(dir: &Path, args: &[&str]) -> Result<()> {
-        let st = Command::new("git").current_dir(dir).args(args).status()?;
-        anyhow::ensure!(st.success(), "git {args:?} failed");
-        Ok(())
-    }
-
-    fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("anvil-search-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
+    fn fixture(tag: &str) -> Result<(TempBase, PathBuf)> {
+        let base = temp_base(tag);
         let forge = base.join("forge");
         std::fs::create_dir_all(&forge)?;
         git(&forge, &["init", "-q", "--bare", "-b", "main", "empty.git"])?;
@@ -355,22 +344,18 @@ mod tests {
             let work = base.join(format!("work-{name}"));
             std::fs::create_dir_all(work.join("src"))?;
             git(&forge, &["init", "-q", "--bare", "-b", "main", &format!("{name}.git")])?;
-            git(&work, &["init", "-q", "-b", "main"])?;
-            git(&work, &["config", "user.name", "t"])?;
-            git(&work, &["config", "user.email", "t@local"])?;
+            let origin = forge.join(format!("{name}.git")).to_string_lossy().into_owned();
+            init_work(&work, "main", &origin)?;
             for (path, body) in files {
                 std::fs::write(work.join(path), body)?;
             }
             git(&work, &["add", "."])?;
             git(&work, &["commit", "-q", "-m", "init"])?;
-            let origin = forge.join(format!("{name}.git"));
-            git(&work, &["push", "-q", &origin.to_string_lossy(), "main"])?;
+            git(&work, &["push", "-q", "origin", "main"])?;
             if name == "alpha" {
                 git(&work, &["checkout", "-q", "-b", "feat"])?;
-                std::fs::write(work.join("feat_only.rs"), "needle on feat\n")?;
-                git(&work, &["add", "."])?;
-                git(&work, &["commit", "-q", "-m", "feat"])?;
-                git(&work, &["push", "-q", &origin.to_string_lossy(), "feat"])?;
+                commit(&work, "feat_only.rs", "needle on feat\n")?;
+                git(&work, &["push", "-q", &origin, "feat"])?;
             }
         }
         Ok((base, forge))
@@ -378,7 +363,7 @@ mod tests {
 
     #[test]
     fn repo_search_finds_files_and_lines_case_insensitively() -> Result<()> {
-        let (base, forge) = fixture("repo")?;
+        let (_base, forge) = fixture("repo")?;
         let r = search_repo(&forge, "alpha", "NEEDLE", None, None)?;
         assert_eq!(r.git_ref, "main");
         assert_eq!(r.commit.len(), 40);
@@ -406,13 +391,12 @@ mod tests {
         let feat = search_repo(&forge, "alpha", "feat_only", Some("feat"), None)?;
         assert_eq!(feat.git_ref, "feat");
         assert_eq!(feat.files.len(), 1);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn query_is_literal_and_never_an_option() -> Result<()> {
-        let (base, forge) = fixture("literal")?;
+        let (_base, forge) = fixture("literal")?;
         let r = search_repo(&forge, "beta", "-e --help", None, None)?;
         assert_eq!(r.matches.len(), 1);
         assert_eq!(r.matches.first().map(|m| m.line), Some(1));
@@ -423,26 +407,24 @@ mod tests {
         );
         let none = search_repo(&forge, "beta", "$(touch /tmp/pwned)", None, None)?;
         assert_eq!(none.matches, Vec::<LineMatch>::new());
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn limit_truncates_and_reports_it() -> Result<()> {
-        let (base, forge) = fixture("limit")?;
+        let (_base, forge) = fixture("limit")?;
         let r = search_repo(&forge, "alpha", "needle", None, Some(2))?;
         assert_eq!(r.matches.len(), 2);
         assert!(r.truncated);
         let exact = search_repo(&forge, "alpha", "needle", None, Some(3))?;
         assert_eq!(exact.matches.len(), 3);
         assert!(!exact.truncated, "exactly `limit` hits is not truncated");
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn bad_input_is_rejected_with_typed_errors() -> Result<()> {
-        let (base, forge) = fixture("errors")?;
+        let (_base, forge) = fixture("errors")?;
         for q in ["", "   ", "a\nb", "a\0b"] {
             assert!(matches!(
                 search_repo(&forge, "alpha", q, None, None),
@@ -469,13 +451,12 @@ mod tests {
             search_repo(&forge, "../alpha", "x", None, None),
             Err(BrowseError::Invalid(_))
         ));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn global_search_spans_repos_and_skips_empty_ones() -> Result<()> {
-        let (base, forge) = fixture("global")?;
+        let (_base, forge) = fixture("global")?;
         let g = search_all(&forge, "needle", None)?;
         assert_eq!(g.repos_searched, 2);
         let files: Vec<(&str, &str)> = g.files.iter().map(|f| (f.repo.as_str(), f.path.as_str())).collect();
@@ -491,13 +472,12 @@ mod tests {
         assert_eq!(capped.matches.len(), 1);
         assert_eq!(capped.files.len(), 1);
         assert!(capped.truncated);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn global_truncated_is_set_only_when_a_later_repo_has_more() -> Result<()> {
-        let (base, forge) = fixture("global-truncated")?;
+        let (_base, forge) = fixture("global-truncated")?;
         let full = search_all(&forge, "needle", Some(3))?;
         assert_eq!(full.matches.len(), 3);
         assert!(full.matches.iter().all(|m| m.repo == "alpha"));
@@ -511,7 +491,6 @@ mod tests {
         let widget = search_all(&forge, "widget", Some(1))?;
         assert_eq!((widget.files.len(), widget.matches.len()), (1, 1));
         assert!(!widget.truncated);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -524,12 +503,7 @@ mod tests {
             &base.join("work-beta"),
             &["push", "-q", &corrupt.to_string_lossy(), "main"],
         )?;
-        let out = Command::new("git")
-            .arg("--git-dir")
-            .arg(&corrupt)
-            .args(["rev-parse", "main^{tree}"])
-            .output()?;
-        let tree = String::from_utf8(out.stdout)?.trim().to_string();
+        let tree = rev_parse(&corrupt, "main^{tree}")?;
         let (dir, file) = tree.split_at(2);
         std::fs::remove_file(corrupt.join("objects").join(dir).join(file))?;
 
@@ -543,7 +517,6 @@ mod tests {
             vec!["alpha", "alpha", "alpha", "beta"],
             "other repos still return results"
         );
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -566,34 +539,23 @@ mod tests {
     }
 
     fn rev_parse(bare: &Path, rev: &str) -> Result<String> {
-        let out = Command::new("git")
-            .args(["--git-dir", &bare.to_string_lossy(), "rev-parse", rev])
-            .output()?;
-        anyhow::ensure!(out.status.success(), "git rev-parse {rev} failed");
-        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+        git(bare, &["rev-parse", "--verify", rev])
     }
 
     fn seed_ambiguous_tag_repo(root: &Path) -> Result<(PathBuf, PathBuf)> {
         let forge = root.join("forge");
         let work = root.join("work");
         std::fs::create_dir_all(&forge)?;
-        std::fs::create_dir_all(&work)?;
 
         let bare = forge.join("tagged.git");
         git(&forge, &["init", "-q", "--bare", "-b", "release", "tagged.git"])?;
-        git(&work, &["init", "-q", "-b", "release"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
+        init_work(&work, "release", &bare.to_string_lossy())?;
 
-        std::fs::write(work.join("tag_only.txt"), "divergent_marker from tag\n")?;
-        git(&work, &["add", "."])?;
-        git(&work, &["commit", "-q", "-m", "tag commit"])?;
+        commit(&work, "tag_only.txt", "divergent_marker from tag\n")?;
         git(&work, &["tag", "release"])?;
 
         std::fs::remove_file(work.join("tag_only.txt"))?;
-        std::fs::write(work.join("branch_only.txt"), "divergent_marker from branch\n")?;
-        git(&work, &["add", "-A"])?;
-        git(&work, &["commit", "-q", "-m", "branch commit"])?;
+        commit(&work, "branch_only.txt", "divergent_marker from branch\n")?;
         git(&work, &["push", "-q", &bare.to_string_lossy(), "refs/heads/release"])?;
         git(&work, &["push", "-q", &bare.to_string_lossy(), "refs/tags/release"])?;
         Ok((forge, bare))
@@ -601,9 +563,7 @@ mod tests {
 
     #[test]
     fn global_search_resolves_default_branch_when_tag_shares_name() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-ambig-tag-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("ambig-tag");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
 
         let tag_sha = rev_parse(&bare, "refs/tags/release")?;
@@ -638,15 +598,12 @@ mod tests {
         assert_eq!(round_trip.commit, single.commit);
         assert_eq!(round_trip.matches, single.matches);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn global_search_preserves_tag_head_namespace_over_divergent_branch() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-head-tag-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("head-tag");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         git(&bare, &["symbolic-ref", "HEAD", "refs/tags/release"])?;
 
@@ -676,15 +633,12 @@ mod tests {
         assert_eq!(round_trip.commit, single.commit);
         assert_eq!(round_trip.matches, single.matches);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn global_search_preserves_custom_head_ref_namespace() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-head-custom-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("head-custom");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         let tag_sha = rev_parse(&bare, "refs/tags/release")?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
@@ -710,15 +664,12 @@ mod tests {
         let round_trip = search_repo(&forge, "tagged", "divergent_marker", Some(&disambig.git_ref), None)?;
         assert_eq!(round_trip.commit, tag_sha);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn unborn_default_ref_never_falls_back_to_nested_refs_heads_branch() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-unborn-nested-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("unborn-nested");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
 
@@ -741,15 +692,12 @@ mod tests {
             Err(BrowseError::NotFound(_))
         ));
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn sha_shaped_default_branch_round_trips_in_search_repo() -> Result<()> {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("anvil-search-sha-branch-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = temp_base("sha-branch");
         let (forge, bare) = seed_ambiguous_tag_repo(&root)?;
         let tag_sha = rev_parse(&bare, "refs/tags/release")?;
         let branch_sha = rev_parse(&bare, "refs/heads/release")?;
@@ -777,7 +725,6 @@ mod tests {
         assert_eq!(round_trip.commit, branch_sha);
         assert_eq!(round_trip.matches, default_search.matches);
 
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

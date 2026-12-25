@@ -1,4 +1,4 @@
-use crate::git::bare_path;
+use crate::git::{bare_path, git_command, validate_repo_name, RepoNotFound};
 use serde::Serialize;
 use std::fmt;
 use std::io::Read;
@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest file `raw` returns.
+pub const MAX_RAW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_STAT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 16 * 1024;
@@ -13,6 +15,8 @@ const MAX_STDERR_BYTES: u64 = 16 * 1024;
 pub const DEFAULT_LOG_LIMIT: usize = 50;
 pub const MAX_LOG_LIMIT: usize = 500;
 
+const BRANCH_FORMAT: &str =
+    "--format=%(refname:lstrip=2)%00%(objectname)%00%(contents:subject)%00%(authorname)%00%(committerdate:unix)";
 const BINARY_SNIFF_BYTES: usize = 8000;
 const README_NAMES: &[&str] = &["readme.md", "readme.markdown", "readme", "readme.txt"];
 
@@ -20,13 +24,14 @@ const README_NAMES: &[&str] = &["readme.md", "readme.markdown", "readme", "readm
 pub enum BrowseError {
     Invalid(String),
     NotFound(String),
+    TooLarge(String),
     Git(String),
 }
 
 impl fmt::Display for BrowseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(m) | Self::NotFound(m) | Self::Git(m) => f.write_str(m),
+            Self::Invalid(m) | Self::NotFound(m) | Self::TooLarge(m) | Self::Git(m) => f.write_str(m),
         }
     }
 }
@@ -203,10 +208,14 @@ pub(crate) struct Repo {
 
 impl Repo {
     pub(crate) fn open(forge_dir: &Path, name: &str) -> BrowseResult<Self> {
-        let git_dir = bare_path(forge_dir, name).map_err(|e| BrowseError::Invalid(e.to_string()))?;
-        if !git_dir.is_dir() {
-            return Err(BrowseError::NotFound(format!("repo `{name}` not found")));
-        }
+        validate_repo_name(name).map_err(|e| BrowseError::Invalid(e.to_string()))?;
+        let git_dir = bare_path(forge_dir, name).map_err(|e| {
+            if e.is::<RepoNotFound>() {
+                BrowseError::NotFound(e.to_string())
+            } else {
+                BrowseError::Git(format!("{e:#}"))
+            }
+        })?;
         Ok(Self {
             name: name.to_string(),
             git_dir,
@@ -214,7 +223,7 @@ impl Repo {
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         cmd.arg("--git-dir")
             .arg(&self.git_dir)
             .args(args)
@@ -342,6 +351,21 @@ impl Repo {
         self.resolve_verified_commit(r, &format!("{r}^{{commit}}"))
     }
 
+    pub(crate) fn resolve_commit_id(&self, sha: &str) -> BrowseResult<String> {
+        validate_sha(sha)?;
+        let id = sha.to_ascii_lowercase();
+        self.try_bytes(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{id}^{{commit}}"),
+        ])?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|full| full.starts_with(&id))
+        .ok_or_else(|| BrowseError::NotFound(format!("`{sha}` does not name exactly one commit in `{}`", self.name)))
+    }
+
     pub(crate) fn resolve_full_ref_commit(&self, full_ref: &str) -> BrowseResult<String> {
         let Some(oid) = self.exact_ref_oid(full_ref)? else {
             return Err(BrowseError::NotFound(format!(
@@ -450,15 +474,35 @@ fn count_lines(text: &str) -> u64 {
     u64::try_from(text.lines().count()).unwrap_or(u64::MAX)
 }
 
+fn branch_records(repo: &Repo, default_commit: Option<&str>) -> BrowseResult<String> {
+    if let Some(base) = default_commit {
+        let format = format!("{BRANCH_FORMAT}%00%(ahead-behind:{base})");
+        if let Some(out) = repo.try_bytes(&["for-each-ref", &format, "refs/heads"])? {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    repo.text(&["for-each-ref", BRANCH_FORMAT, "refs/heads"])
+}
+
+fn parse_ahead_behind(counts: &str) -> Option<(u64, u64)> {
+    let (ahead, behind) = counts.split_once(' ')?;
+    Some((ahead.parse().ok()?, behind.parse().ok()?))
+}
+
+fn count_ahead_behind(repo: &Repo, base: &str, head: &str) -> BrowseResult<(u64, u64)> {
+    let range = format!("{base}...{head}");
+    let counts = repo.text(&["rev-list", "--left-right", "--count", "--end-of-options", &range, "--"])?;
+    let mut it = counts.split_whitespace();
+    let behind = parse_u64(it.next().unwrap_or_default());
+    let ahead = parse_u64(it.next().unwrap_or_default());
+    Ok((ahead, behind))
+}
+
 pub fn list_branches(forge_dir: &Path, repo: &str) -> BrowseResult<Vec<Branch>> {
     let repo = Repo::open(forge_dir, repo)?;
     let default_full_ref = repo.default_ref();
     let default_commit = repo.resolve_full_ref_commit(&default_full_ref).ok();
-    let out = repo.text(&[
-        "for-each-ref",
-        "--format=%(refname:lstrip=2)%00%(objectname)%00%(contents:subject)%00%(authorname)%00%(committerdate:unix)",
-        "refs/heads",
-    ])?;
+    let out = branch_records(&repo, default_commit.as_deref())?;
     let mut branches = Vec::new();
     for line in out.lines().filter(|l| !l.is_empty()) {
         let mut f = line.split('\0');
@@ -468,18 +512,12 @@ pub fn list_branches(forge_dir: &Path, repo: &str) -> BrowseResult<Vec<Branch>> 
         let author = f.next().unwrap_or_default().to_string();
         let timestamp = parse_i64(f.next().unwrap_or_default());
         let is_default = default_full_ref.strip_prefix("refs/heads/") == Some(name.as_str());
-        let (behind, ahead) = if is_default {
-            (0, 0)
-        } else if let Some(ref base_sha) = default_commit {
-            let range = format!("{base_sha}...{sha}");
-            let counts = repo.text(&["rev-list", "--left-right", "--count", &range, "--"])?;
-            let mut it = counts.split_whitespace();
-            (
-                parse_u64(it.next().unwrap_or_default()),
-                parse_u64(it.next().unwrap_or_default()),
-            )
-        } else {
-            (0, 0)
+        let (ahead, behind) = match default_commit.as_deref().filter(|_| !is_default) {
+            Some(base) => match f.next().and_then(parse_ahead_behind) {
+                Some(counts) => counts,
+                None => count_ahead_behind(&repo, base, &sha)?,
+            },
+            None => (0, 0),
         };
         branches.push(Branch {
             name,
@@ -572,10 +610,16 @@ fn find_readme(repo: &Repo, entries: &[TreeEntry]) -> BrowseResult<Option<Readme
     Ok(None)
 }
 
-/// Read a file. `rest` is `<ref>/<path>`.
-pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
-    let repo = Repo::open(forge_dir, repo)?;
-    let (git_ref, path) = split_ref_path(&repo, rest)?;
+struct FileAt {
+    git_ref: String,
+    commit: String,
+    path: String,
+    sha: String,
+    size: u64,
+}
+
+fn find_file(repo: &Repo, rest: &str) -> BrowseResult<FileAt> {
+    let (git_ref, path) = split_ref_path(repo, rest)?;
     if path.is_empty() {
         return Err(BrowseError::Invalid("missing file path".into()));
     }
@@ -591,6 +635,25 @@ pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
         .trim()
         .to_string();
     let size = parse_u64(&repo.text(&["cat-file", "-s", &sha])?);
+    Ok(FileAt {
+        git_ref,
+        commit,
+        path,
+        sha,
+        size,
+    })
+}
+
+/// Read a file. `rest` is `<ref>/<path>`.
+pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
+    let repo = Repo::open(forge_dir, repo)?;
+    let FileAt {
+        git_ref,
+        commit,
+        path,
+        sha,
+        size,
+    } = find_file(&repo, rest)?;
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
     let too_large = size > MAX_BLOB_BYTES;
     let (binary, content, lines) = if too_large {
@@ -617,6 +680,19 @@ pub fn blob(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<Blob> {
         lines,
         content,
     })
+}
+
+/// Read a file's path and exact bytes, up to `MAX_RAW_BYTES`. `rest` is `<ref>/<path>`.
+pub fn raw(forge_dir: &Path, repo: &str, rest: &str) -> BrowseResult<(String, Vec<u8>)> {
+    let repo = Repo::open(forge_dir, repo)?;
+    let FileAt { path, sha, size, .. } = find_file(&repo, rest)?;
+    if size > MAX_RAW_BYTES {
+        return Err(BrowseError::TooLarge(format!(
+            "`{path}` is {size} bytes, over the {MAX_RAW_BYTES} byte limit"
+        )));
+    }
+    let bytes = repo.bytes(&["cat-file", "blob", &sha])?;
+    Ok((path, bytes))
 }
 
 const LOG_FORMAT: &str = "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s%x00%b%x1e";
@@ -814,11 +890,7 @@ pub fn compare(forge_dir: &Path, repo: &str, spec: &str, limit: usize) -> Browse
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let range = format!("{base_sha}...{head_sha}");
-    let counts = repo.text(&["rev-list", "--left-right", "--count", "--end-of-options", &range, "--"])?;
-    let mut it = counts.split_whitespace();
-    let behind_by = parse_u64(it.next().unwrap_or_default());
-    let ahead_by = parse_u64(it.next().unwrap_or_default());
+    let (ahead_by, behind_by) = count_ahead_behind(&repo, &base_sha, &head_sha)?;
 
     let n = format!("--max-count={}", limit.clamp(1, MAX_LOG_LIMIT));
     let excl = format!("^{base_sha}");
@@ -854,17 +926,8 @@ pub fn compare(forge_dir: &Path, repo: &str, spec: &str, limit: usize) -> Browse
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{init_work, temp_base, TempBase};
     use anyhow::{anyhow, Result};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_base(tag: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("anvil-browse-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
-        base
-    }
 
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let st = Command::new("git")
@@ -877,7 +940,7 @@ mod tests {
         Ok(())
     }
 
-    type Diverged = (PathBuf, PathBuf, PathBuf, Repo, String, String);
+    type Diverged = (TempBase, PathBuf, PathBuf, Repo, String, String);
 
     fn diverged(tag: &str) -> Result<Diverged> {
         let (base, forge) = fixture(tag)?;
@@ -888,16 +951,14 @@ mod tests {
         Ok((base, forge, git_dir, repo, main_sha, feat_sha))
     }
 
-    fn fixture(tag: &str) -> Result<(PathBuf, PathBuf)> {
+    fn fixture(tag: &str) -> Result<(TempBase, PathBuf)> {
         let base = temp_base(tag);
         let forge = base.join("forge");
         let work = base.join("work");
         std::fs::create_dir_all(&forge)?;
         std::fs::create_dir_all(work.join("src"))?;
         git(&forge, &["init", "--bare", "-b", "main", "demo.git"])?;
-        git(&work, &["init", "-b", "main"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
+        init_work(&work, "main", &forge.join("demo.git").to_string_lossy())?;
         std::fs::write(work.join("README.md"), "# Demo\n\nhello\n")?;
         std::fs::write(work.join("src/lib.rs"), "fn a() {}\nfn b() {}\n")?;
         std::fs::write(
@@ -907,10 +968,6 @@ mod tests {
         std::fs::write(work.join("bin.dat"), [0u8, 1, 2, 3, 0, 255])?;
         git(&work, &["add", "."])?;
         git(&work, &["commit", "-m", "init", "-m", "first body"])?;
-        git(
-            &work,
-            &["remote", "add", "origin", &forge.join("demo.git").to_string_lossy()],
-        )?;
         git(&work, &["checkout", "-b", "feat/x"])?;
         std::fs::write(work.join("src/lib.rs"), "fn a() {}\nfn b2() {}\nfn c() {}\n")?;
         std::fs::create_dir_all(work.join("docs"))?;
@@ -968,7 +1025,7 @@ mod tests {
 
     #[test]
     fn branches_report_default_and_ahead_behind() -> Result<()> {
-        let (base, forge) = fixture("branches")?;
+        let (_base, forge) = fixture("branches")?;
         let branches = list_branches(&forge, "demo")?;
         assert_eq!(branches.len(), 2);
         let main = branches.first().ok_or_else(|| anyhow!("no branches"))?;
@@ -980,13 +1037,12 @@ mod tests {
             .ok_or_else(|| anyhow!("no feat/x"))?;
         assert_eq!((feat.ahead, feat.behind), (1, 1));
         assert_eq!(feat.timestamp, 1_767_225_600);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn tree_lists_dirs_first_with_readme_and_slashed_refs() -> Result<()> {
-        let (base, forge) = fixture("tree")?;
+        let (_base, forge) = fixture("tree")?;
         let root = tree(&forge, "demo", "main")?;
         assert_eq!(root.path, "");
         let names: Vec<&str> = root.entries.iter().map(|e| e.name.as_str()).collect();
@@ -998,13 +1054,12 @@ mod tests {
         assert_eq!((sub.git_ref.as_str(), sub.path.as_str()), ("feat/x", "src"));
         assert_eq!(sub.entries.first().map(|e| e.path.as_str()), Some("src/lib.rs"));
         assert!(sub.readme.is_none());
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn blob_reads_text_and_flags_binary() -> Result<()> {
-        let (base, forge) = fixture("blob")?;
+        let (_base, forge) = fixture("blob")?;
         let b = blob(&forge, "demo", "feat/x/src/lib.rs")?;
         assert!(!b.binary);
         assert_eq!((b.lines, b.name.as_str()), (Some(3), "lib.rs"));
@@ -1012,13 +1067,12 @@ mod tests {
         let bin = blob(&forge, "demo", "main/bin.dat")?;
         assert!(bin.binary && bin.content.is_none());
         assert_eq!(bin.size, 6);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn branch_and_tag_sharing_a_name_still_browse() -> Result<()> {
-        let (base, forge) = fixture("same-name")?;
+        let (_base, forge) = fixture("same-name")?;
         git(&forge.join("demo.git"), &["tag", "feat/x", "main"])?;
         let branches = list_branches(&forge, "demo")?;
         let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
@@ -1038,7 +1092,6 @@ mod tests {
             (qualified.git_ref.as_str(), qualified.path.as_str()),
             ("heads/feat/x", "src")
         );
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -1050,7 +1103,7 @@ mod tests {
 
     #[test]
     fn tree_and_blob_errors_are_typed() -> Result<()> {
-        let (base, forge) = fixture("errors")?;
+        let (_base, forge) = fixture("errors")?;
         assert!(matches!(
             tree(&forge, "demo", "main/nope"),
             Err(BrowseError::NotFound(_))
@@ -1068,13 +1121,12 @@ mod tests {
         ));
         assert!(matches!(tree(&forge, "../demo", "main"), Err(BrowseError::Invalid(_))));
         assert!(matches!(tree(&forge, "missing", "main"), Err(BrowseError::NotFound(_))));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn commit_log_pages_and_root_commit_diff() -> Result<()> {
-        let (base, forge) = fixture("log")?;
+        let (_base, forge) = fixture("log")?;
         let page = commits(&forge, "demo", "main", 1, 0)?;
         assert_eq!(page.commits.len(), 1);
         assert!(page.has_more);
@@ -1091,13 +1143,12 @@ mod tests {
         assert!(root.files.iter().all(|f| f.status == "added"));
         assert!(root.files.iter().any(|f| f.path == "bin.dat" && f.binary));
         assert!(root.diff.contains("+# Demo"));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn commit_detail_has_renames_and_numstat() -> Result<()> {
-        let (base, forge) = fixture("commit")?;
+        let (_base, forge) = fixture("commit")?;
         let log = commits(&forge, "demo", "feat/x", 10, 0)?;
         let tip = log.commits.first().ok_or_else(|| anyhow!("no tip"))?;
         let detail = commit(&forge, "demo", &tip.short_sha)?;
@@ -1121,13 +1172,12 @@ mod tests {
             commit(&forge, "demo", "deadbeef"),
             Err(BrowseError::NotFound(_))
         ));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn compare_three_dot_and_two_dot() -> Result<()> {
-        let (base, forge) = fixture("compare")?;
+        let (_base, forge) = fixture("compare")?;
         let cmp = compare(&forge, "demo", "main...feat/x", DEFAULT_LOG_LIMIT)?;
         assert!(cmp.three_dot);
         assert_eq!((cmp.ahead_by, cmp.behind_by, cmp.commits.len()), (1, 1, 1));
@@ -1146,13 +1196,12 @@ mod tests {
             compare(&forge, "demo", "main...-x", 10),
             Err(BrowseError::Invalid(_))
         ));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn capped_diff_stops_reading_at_the_cap() -> Result<()> {
-        let (base, forge) = fixture("capped")?;
+        let (_base, forge) = fixture("capped")?;
         let repo = Repo::open(&forge, "demo")?;
         let main = repo.resolve_commit("main")?;
         let feat = repo.resolve_commit("feat/x")?;
@@ -1173,17 +1222,15 @@ mod tests {
         args.extend_from_slice(&revs);
         let (head, cut) = repo.bytes_capped(&args, 10, b'\n')?;
         assert!(cut && head.len() <= 10);
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn capped_read_reports_git_failure() -> Result<()> {
-        let (base, forge) = fixture("capped-err")?;
+        let (_base, forge) = fixture("capped-err")?;
         let repo = Repo::open(&forge, "demo")?;
         let res = repo.bytes_capped(&["diff", "--end-of-options", "no-such-ref", "--"], 1024, b'\n');
         assert!(matches!(res, Err(BrowseError::Git(m)) if m.contains("no-such-ref")));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -1195,13 +1242,12 @@ mod tests {
         git(&forge, &["init", "--bare", "-b", "main", "empty.git"])?;
         assert_eq!(list_branches(&forge, "empty")?, []);
         assert!(matches!(tree(&forge, "empty", "main"), Err(BrowseError::NotFound(_))));
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn missing_default_ref_does_not_resolve_nested_branch_in_browse() -> Result<()> {
-        let (base, forge) = fixture("missing-default-nested")?;
+        let (_base, forge) = fixture("missing-default-nested")?;
         let git_dir = forge.join("demo.git");
         let repo = Repo::open(&forge, "demo")?;
         let main_sha = repo.resolve_commit("main")?;
@@ -1221,13 +1267,12 @@ mod tests {
         let branches = list_branches(&forge, "demo")?;
         assert!(branches.iter().all(|b| !b.default && b.ahead == 0 && b.behind == 0));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn ambiguous_default_ref_round_trips_through_browse_and_peels_annotated_tags() -> Result<()> {
-        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("ambig-default-browse")?;
+        let (_base, forge, git_dir, repo, main_sha, feat_sha) = diverged("ambig-default-browse")?;
 
         git(&git_dir, &["update-ref", "refs/heads/release", &feat_sha])?;
         git(
@@ -1282,13 +1327,12 @@ mod tests {
         let branches_when_tag_head = list_branches(&forge, "demo")?;
         assert!(branches_when_tag_head.iter().all(|br| !br.default));
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn remote_and_custom_refs_do_not_hijack_branch_directory_browse_urls() -> Result<()> {
-        let (base, forge, git_dir, _, main_sha, feat_sha) = diverged("remote-ref-hijack")?;
+        let (_base, forge, git_dir, _, main_sha, feat_sha) = diverged("remote-ref-hijack")?;
 
         let short_sha = main_sha.get(..7).ok_or_else(|| anyhow!("short sha"))?;
         git(&git_dir, &["update-ref", "refs/remotes/main/src", &feat_sha])?;
@@ -1334,13 +1378,12 @@ mod tests {
             ("remotes/main/src", feat_sha.as_str(), "src")
         );
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn sha_shaped_default_branch_round_trips_through_browse() -> Result<()> {
-        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("sha-default-browse")?;
+        let (_base, forge, git_dir, repo, main_sha, feat_sha) = diverged("sha-default-browse")?;
 
         let sha_branch = format!("refs/heads/{main_sha}");
         git(&git_dir, &["update-ref", &sha_branch, &feat_sha])?;
@@ -1394,13 +1437,12 @@ mod tests {
             );
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn qualified_ref_aliases_do_not_hijack_branch_paths() -> Result<()> {
-        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("branch-path-precedence")?;
+        let (_base, forge, git_dir, repo, main_sha, feat_sha) = diverged("branch-path-precedence")?;
 
         for (refname, sha) in [
             ("refs/heads/heads", main_sha.as_str()),
@@ -1437,7 +1479,6 @@ mod tests {
             ("refs/heads/src", feat_sha.as_str(), "src")
         );
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -1476,7 +1517,7 @@ mod tests {
 
     #[test]
     fn remote_default_ref_round_trips_through_browse() -> Result<()> {
-        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("remote-default-browse")?;
+        let (_base, forge, git_dir, repo, main_sha, feat_sha) = diverged("remote-default-browse")?;
 
         for (full_ref, expected) in [
             ("refs/remotes/origin/topic", "remotes/origin/topic"),
@@ -1495,13 +1536,12 @@ mod tests {
             &feat_sha,
         )?;
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn sha_browse_urls_preserve_precedence_over_custom_ref_aliases() -> Result<()> {
-        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("sha-custom-ref-precedence")?;
+        let (_base, forge, git_dir, repo, main_sha, feat_sha) = diverged("sha-custom-ref-precedence")?;
         let short_sha = main_sha.get(..7).ok_or_else(|| anyhow!("short sha"))?;
 
         let full_custom = format!("refs/{main_sha}/src");
@@ -1524,13 +1564,12 @@ mod tests {
             assert_default_ref_round_trips(&forge, &repo, full_ref, full_ref, &feat_sha)?;
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn advertised_full_default_ref_round_trips_when_refs_branch_exists() -> Result<()> {
-        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("refs-branch-shadow")?;
+        let (_base, forge, git_dir, repo, main_sha, feat_sha) = diverged("refs-branch-shadow")?;
 
         for (refname, sha) in [
             ("refs/heads/main", feat_sha.as_str()),
@@ -1560,13 +1599,12 @@ mod tests {
             );
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn git_valid_uppercase_lock_and_nbsp_branches_list_and_browse() -> Result<()> {
-        let (base, forge) = fixture("lock-and-nbsp-browse")?;
+        let (_base, forge) = fixture("lock-and-nbsp-browse")?;
         let git_dir = forge.join("demo.git");
         let repo = Repo::open(&forge, "demo")?;
         let feat_sha = repo.resolve_commit("feat/x")?;
@@ -1611,13 +1649,12 @@ mod tests {
             assert!(search.matches.iter().any(|m| m.path == "src/lib.rs"));
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
     #[test]
     fn descendant_collisions_promote_advertised_default_refs_and_preserve_browse_urls() -> Result<()> {
-        let (base, forge, git_dir, repo, main_sha, feat_sha) = diverged("descendant-ref-collisions")?;
+        let (_base, forge, git_dir, repo, main_sha, feat_sha) = diverged("descendant-ref-collisions")?;
 
         for (refname, sha) in [
             ("refs/heads/release", feat_sha.as_str()),
@@ -1674,7 +1711,6 @@ mod tests {
             ("release/src", main_sha.as_str(), "")
         );
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 
@@ -1736,20 +1772,13 @@ mod tests {
 
     #[test]
     fn branch_named_refs_browses_paths_overlapping_canonical_refs() -> Result<()> {
-        let base = std::env::temp_dir().join(format!(
-            "anvil-browse-refs-branch-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let base = temp_base("refs-branch");
         let forge = base.join("forge");
         let work = base.join("work");
-        std::fs::create_dir_all(&work)?;
         crate::git::init_bare_repo(&forge, "demo", "main")?;
         let git_dir = forge.join("demo.git");
 
-        git(&work, &["init", "-b", "main"])?;
-        git(&work, &["config", "user.name", "t"])?;
-        git(&work, &["config", "user.email", "t@local"])?;
+        init_work(&work, "main", &git_dir.to_string_lossy())?;
         std::fs::write(work.join("file"), "from-main\n")?;
         git(&work, &["add", "."])?;
         git(&work, &["commit", "-m", "main commit"])?;
@@ -1758,7 +1787,6 @@ mod tests {
         std::fs::write(work.join("heads/main/file"), "from-refs-branch\n")?;
         git(&work, &["add", "."])?;
         git(&work, &["commit", "-m", "refs commit"])?;
-        git(&work, &["remote", "add", "origin", &git_dir.to_string_lossy()])?;
         git(&work, &["push", "origin", "main", "refs"])?;
         git(&git_dir, &["symbolic-ref", "HEAD", "refs/heads/refs"])?;
 
@@ -1776,7 +1804,6 @@ mod tests {
             assert_refs_branch_browsing(&forge, &git_dir, &repo, &main_sha, &refs_sha, mode)?;
         }
 
-        drop(std::fs::remove_dir_all(&base));
         Ok(())
     }
 }

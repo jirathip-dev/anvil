@@ -1,9 +1,12 @@
+use anvil_core::browse::BrowseError;
 use anvil_core::model::{
-    BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, PullRequest, RepoInfo, WebhookSub,
+    BranchProtection, CheckRun, ForgeEvent, ImportIssue, ImportPr, ImportRequest, ImportSummary, Issue, IssueComment,
+    PullRequest, RepoInfo, WebhookSub,
 };
-use anvil_core::{AnvilService, DraftMergeError, PrLockBusyError};
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use anvil_core::protect::{WeakeningRefused, OWNER_TOKEN_HEADER};
+use anvil_core::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError, ProtectionChange};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -58,7 +61,20 @@ impl IntoResponse for ApiError {
 
 type ApiJson<T> = Result<Json<T>, ApiError>;
 
-pub(crate) fn router() -> Router<AppState> {
+const FEATURES: [&str; 10] = [
+    "repos",
+    "issues",
+    "prs",
+    "checks",
+    "events",
+    "stream",
+    "browse",
+    "protection",
+    "stats",
+    "raw",
+];
+
+pub(crate) fn router(import_limit: usize) -> Router<AppState> {
     let repo_routes = Router::new()
         .route("/protection", get(protection_get).patch(protection_update))
         .route("/issues", get(issues_list).post(issue_create))
@@ -71,7 +87,11 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/prs/{number}/merge", post(pr_merge))
         .route("/prs/{number}/merge-reviewed", post(pr_merge_reviewed))
         .route("/checks/{sha}", get(checks_list).post(check_set))
-        .route("/mirror", post(mirror_push));
+        .route("/mirror", post(mirror_push))
+        .route(
+            "/import",
+            post(history_import).layer(DefaultBodyLimit::max(import_limit)),
+        );
 
     Router::new().nest(
         "/api/v1",
@@ -86,18 +106,26 @@ pub(crate) fn router() -> Router<AppState> {
     )
 }
 
+fn missing(err: &anyhow::Error) -> Option<ApiError> {
+    let not_found = err.is::<anvil_core::git::RepoNotFound>()
+        || matches!(err.downcast_ref::<BrowseError>(), Some(BrowseError::NotFound(_)));
+    not_found.then(|| ApiError::not_found(err))
+}
+
 fn ok_json<T>(res: anyhow::Result<T>) -> ApiJson<T> {
-    res.map(Json).map_err(ApiError::bad_request)
+    res.map(Json)
+        .map_err(|err| missing(&err).unwrap_or_else(|| ApiError::bad_request(err)))
 }
 
 fn ok_internal<T>(res: anyhow::Result<T>) -> ApiJson<T> {
-    res.map(Json).map_err(ApiError::internal)
+    res.map(Json)
+        .map_err(|err| missing(&err).unwrap_or_else(|| ApiError::internal(err)))
 }
 
 fn notify_json<T>(st: &AppState, res: anyhow::Result<T>) -> ApiJson<T> {
-    let out = res.map_err(ApiError::bad_request)?;
+    let out = ok_json(res)?;
     st.notify();
-    Ok(Json(out))
+    Ok(out)
 }
 
 async fn blocking<T, F>(st: &AppState, f: F) -> Result<T, ApiError>
@@ -112,12 +140,16 @@ where
 }
 
 fn pr_error(err: &anyhow::Error) -> ApiError {
-    let retryable = err.is::<DraftMergeError>()
+    if let Some(not_found) = missing(err) {
+        return not_found;
+    }
+    let conflict = err.is::<DraftMergeError>()
+        || err.is::<DuplicatePrError>()
         || err.is::<PrLockBusyError>()
         || err.is::<anvil_core::git::HeadChanged>()
         || err.is::<anvil_core::git::BaseMoved>();
     let msg = format!("{err:#}");
-    if retryable {
+    if conflict {
         ApiError::conflict(msg)
     } else {
         ApiError::bad_request(msg)
@@ -163,7 +195,7 @@ fn actor_or_http(actor: Option<String>) -> String {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "anvil" }))
+    Json(json!({ "ok": true, "service": "anvil", "features": FEATURES }))
 }
 
 async fn repos_list(State(st): State<AppState>) -> ApiJson<Vec<RepoInfo>> {
@@ -201,6 +233,7 @@ struct ProtectionBody {
 async fn protection_update(
     State(st): State<AppState>,
     Path(repo): Path<String>,
+    headers: HeaderMap,
     Json(b): Json<ProtectionBody>,
 ) -> ApiJson<BranchProtection> {
     require_repo(&st, &repo)?;
@@ -210,15 +243,23 @@ async fn protection_update(
     )
     .map_err(ApiError::bad_request)?;
     let actor = actor_or_http(b.actor);
+    let owner_token = headers
+        .get(OWNER_TOKEN_HEADER)
+        .map(|value| value.to_str().unwrap_or_default().to_owned());
     let out = blocking(&st, move |svc| {
-        svc.set_protection(
-            &repo,
-            b.protected_branches.as_deref(),
-            b.require_checks.as_deref(),
-            b.reject_co_authored_by,
-            &actor,
-        )
-        .map_err(ApiError::internal)
+        let change = ProtectionChange {
+            protected_branches: b.protected_branches.as_deref(),
+            require_checks: b.require_checks.as_deref(),
+            reject_co_authored_by: b.reject_co_authored_by,
+        };
+        svc.set_protection_with_token(&repo, &change, owner_token.as_deref(), &actor)
+            .map_err(|err| {
+                if err.is::<WeakeningRefused>() {
+                    ApiError(StatusCode::FORBIDDEN, err.to_string())
+                } else {
+                    ApiError::internal(err)
+                }
+            })
     })
     .await?;
     st.notify();
@@ -259,6 +300,31 @@ async fn issue_create(
 ) -> ApiJson<Issue> {
     let actor = b.actor.as_deref().unwrap_or("http");
     notify_json(&st, st.service.create_issue(&repo, &b.title, &b.body, &b.labels, actor))
+}
+
+#[derive(Deserialize)]
+struct HistoryImportBody {
+    #[serde(default)]
+    issues: Vec<ImportIssue>,
+    #[serde(default)]
+    prs: Vec<ImportPr>,
+    #[serde(default)]
+    skip_existing: bool,
+    actor: Option<String>,
+}
+
+async fn history_import(
+    State(st): State<AppState>,
+    Path(repo): Path<String>,
+    Json(b): Json<HistoryImportBody>,
+) -> ApiJson<ImportSummary> {
+    let actor = actor_or_http(b.actor);
+    let req = ImportRequest {
+        issues: b.issues,
+        prs: b.prs,
+        skip_existing: b.skip_existing,
+    };
+    blocking_notify(&st, move |svc| svc.import_history(&repo, req, &actor)).await
 }
 
 #[derive(Deserialize)]
@@ -400,6 +466,7 @@ struct PrUpdateBody {
     title: Option<String>,
     body: Option<String>,
     draft: Option<bool>,
+    state: Option<String>,
     actor: Option<String>,
 }
 
@@ -408,21 +475,30 @@ async fn pr_update(
     Path((repo, n)): Path<(String, u64)>,
     Json(b): Json<PrUpdateBody>,
 ) -> ApiJson<PullRequest> {
-    AnvilService::validate_pr_update(b.title.as_deref(), b.body.as_deref(), b.draft).map_err(ApiError::bad_request)?;
+    AnvilService::validate_pr_update(b.title.as_deref(), b.body.as_deref(), b.draft, b.state.as_deref())
+        .map_err(ApiError::bad_request)?;
     require_pr(&st, &repo, n)?;
     let actor = actor_or_http(b.actor);
     blocking_notify(&st, move |svc| {
-        svc.update_pr(&repo, n, b.title.as_deref(), b.body.as_deref(), b.draft, &actor)
+        svc.update_pr(
+            &repo,
+            n,
+            b.title.as_deref(),
+            b.body.as_deref(),
+            b.draft,
+            b.state.as_deref(),
+            &actor,
+        )
     })
     .await
 }
 
 async fn pr_diff(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)>) -> ApiJson<Value> {
-    let diff = blocking(&st, move |svc| svc.pr_diff(&repo, n).map_err(ApiError::bad_request)).await?;
+    let diff = blocking(&st, move |svc| svc.pr_diff(&repo, n).map_err(|err| pr_error(&err))).await?;
     Ok(Json(json!({ "diff": diff })))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct PrMergeBody {
     #[serde(default)]
     allow_main: bool,
@@ -432,9 +508,8 @@ struct PrMergeBody {
 async fn pr_merge(
     State(st): State<AppState>,
     Path((repo, n)): Path<(String, u64)>,
-    body: Option<Json<PrMergeBody>>,
+    Json(b): Json<PrMergeBody>,
 ) -> ApiJson<PullRequest> {
-    let b = body.map_or_default(|j| j.0);
     let actor = actor_or_http(b.actor);
     blocking_notify(&st, move |svc| svc.merge_pr(&repo, n, b.allow_main, &actor)).await
 }
@@ -463,7 +538,7 @@ async fn pr_merge_reviewed(
         }
         Err(err) if err.is::<anvil_core::git::MergeConflict>() => Ok((
             StatusCode::CONFLICT,
-            Json(json!({"code": "merge_conflict", "error": err.to_string()})),
+            Json(json!({"code": "merge_conflict", "error": format!("{err:#}")})),
         )
             .into_response()),
         Err(err) => Err(pr_error(&err)),
@@ -471,7 +546,7 @@ async fn pr_merge_reviewed(
 }
 
 async fn checks_list(State(st): State<AppState>, Path((repo, sha)): Path<(String, String)>) -> ApiJson<Vec<CheckRun>> {
-    ok_json(st.service.list_checks(&repo, &sha))
+    blocking(&st, move |svc| ok_json(svc.list_checks(&repo, &sha))).await
 }
 
 #[derive(Deserialize)]
@@ -488,11 +563,11 @@ async fn check_set(
     Path((repo, sha)): Path<(String, String)>,
     Json(b): Json<CheckSetBody>,
 ) -> ApiJson<CheckRun> {
-    let actor = b.actor.as_deref().unwrap_or("http");
-    notify_json(
-        &st,
-        st.service.set_check(&repo, &sha, &b.name, &b.state, &b.summary, actor),
-    )
+    let actor = actor_or_http(b.actor);
+    blocking_notify(&st, move |svc| {
+        svc.set_check(&repo, &sha, &b.name, &b.state, &b.summary, &actor)
+    })
+    .await
 }
 
 #[derive(Deserialize)]

@@ -5,6 +5,9 @@
 - Git runs the protection hook for both filesystem and HTTP pushes. Preserve
   the existing chained hook so installing protection cannot silently drop a
   repository's earlier checks.
+- Start git only through `git_command`. It sets `GIT_NO_REPLACE_OBJECTS=1`, so
+  a stored `refs/replace/*` cannot make a review or leak scan read other
+  objects than a merge or mirror push sends.
 - A branch or tag can contain slashes. Resolve the full reference first, then
   try the longest matching branch or tag before treating the first segment as
   a commit. A directory can have the same name as part of a ref.
@@ -18,13 +21,41 @@
 
 - `BrowseError::NotFound` — The repo, ref, path or commit does not exist.
 
+- `BrowseError::TooLarge` — The file is over `MAX_RAW_BYTES`. `raw` checks the size before it reads the object. The HTTP
+  API returns it as `413`.
+
 - `BrowseError::Git` — git failed for another reason.
 
 ## [`crates/core/src/git.rs`](../crates/core/src/git.rs)
 
+**`bare_path`**
+
+The only way from a repo name to its directory. It lists the forge dir and needs an entry that equals `{repo}.git` byte
+for byte, because a case-insensitive filesystem opens `demo.git` for `DEMO` while the database keeps the two names
+apart, so `DEMO` would act on `demo` with default protection. Do not replace the listing with an existence check.
+
+- `RepoNotFound` — No repo has exactly this name. The HTTP API returns it as `404`.
+
+`init_bare_repo` returns an existing repo of the same spelling unchanged and refuses a name that matches another entry
+when case is ignored, on every platform.
+
+**Branch names and mirror remotes**
+
+Every function here that puts a branch name in a git command calls `validate_branch_name` first. It accepts what git
+stores under `refs/heads/`, except a leading `-`, which git allows in a pushed branch but reads as an option elsewhere.
+`mirror_push` accepts only the remotes `validate_remote_url` lists, and also sets `GIT_ALLOW_PROTOCOL`, because a named
+remote or `url.<base>.insteadOf` in the git config can still turn an accepted value into an `ext::` command.
+
 **`merge_branch`**
 
-Merge `head_branch` into `base_branch` in an isolated temporary clone and push back to bare repo.
+Merge `head_branch` into `base_branch` inside the bare repo, without a clone or a worktree.
+
+The tree comes from `git merge-tree --write-tree` and the commit from `git commit-tree`, so the cost does not grow with
+the number of files in the repo. `.gitattributes` is read from the base commit (`--attr-source`), so rules such as
+`merge=union` apply as they do in a checkout. This needs Git 2.41 or newer. Host settings that tune `git merge`
+(`merge.*`, `diff.*`) are not used, and neither are `refs/replace/*` refs in the bare repo (`GIT_NO_REPLACE_OBJECTS=1`),
+so what lands is the content of the checked SHA. `commit.gpgSign` still signs the merge. A refused merge can leave
+unreferenced objects in the bare repo, which Git's normal garbage collection removes.
 
 Feature heads are squashed into one commit titled `message` (see `MergeStrategy::for_head`). `staging`/`main`/
 `master` heads get a `--no-ff` merge commit so the base keeps the head's full ancestry. Commits are written as
@@ -40,21 +71,24 @@ Two exceptions apply to guarded production branches and approved snapshots:
   `guarded promotion requires approved base`.
 - When the push environment carries `ANVIL_PROMOTION_BASE`, the merge is an approved snapshot: the snapshot is
   verified against that base and always lands as a merge commit with both parents and the snapshot's exact tree,
-  whatever the head branch is called. A normal `--no-ff` merge is tried first. If it fails or gives another tree, the
-  commit is written directly with the snapshot's tree, but only when the base is proven to hold nothing of its own
-  (see `ensure_base_contained`).
+  whatever the head branch is called. A normal merge is computed first. If it fails or gives another tree, the
+  snapshot's tree still lands, but only when the base is proven to hold nothing of its own (see
+  `ensure_base_contained`).
 
-The head is fetched as `refs/heads/<head_branch>` and must exist at `expected_head`, otherwise `HeadChanged`; a
-same-named tag never stands in for a deleted branch. The clone must be on `refs/heads/<base_branch>` and the base must
-be a plain (non-symbolic) branch, so a symbolic `staging` -> `main` cannot advance production. The exact merge SHA is
-pushed as `<sha>^{commit}` with a lease on the cloned base SHA: a stale lease or a base that moved during receive-pack
-is `BaseMoved` (retryable); other push failures such as hook rejections keep Git's message.
+The head is read as `refs/heads/<head_branch>` and must exist at `expected_head`, otherwise `HeadChanged`; a
+same-named tag never stands in for a deleted branch. The base must be a plain
+(non-symbolic) `refs/heads/<base_branch>`, so a symbolic `staging` -> `main` cannot advance production. The bare repo
+then pushes the exact merge SHA to itself as `<sha>^{commit}`, so the receive hooks run as for any push, with a lease
+on the base SHA the merge was computed from: a stale lease or a base that moved during receive-pack is `BaseMoved`
+(retryable); other push failures such as hook rejections keep Git's message. A client-side `pre-push` hook in the bare
+repo does not run.
 
 - `HeadChanged` — The live or fetched head differs from the commit approved for this merge.
 
-- `BaseMoved` — The base branch moved or was deleted between the merge clone and the push.
+- `BaseMoved` — The base branch moved or was deleted while the merge was computed (the push lease failed).
 
-- `MergeConflict` — Git left unresolved index entries. Only this failure warrants a rebase.
+- `MergeConflict` — Git could not merge the contents cleanly; the message names the conflicting files. Only this failure
+  warrants a rebase.
 
 The protection hook rejects every push to a symbolic branch ref, protected or not.
 
@@ -110,14 +144,63 @@ more results really exist. A repo that fails is recorded in `repos_failed` and s
 
 ## [`crates/core/src/service.rs`](../crates/core/src/service.rs)
 
+**`import_history`**
+
+The whole request is checked before the write transaction starts, and what depends on stored rows is checked inside it, so a
+refused import leaves no row and emits no event. Issues and PRs share one number sequence and comments are stored by number
+alone, so a number held by the other kind is refused even with `skip_existing`; skipping it would mix two threads. An open
+PR for a head and base branch that already have one is refused with `DuplicatePrError`, like `create_pr`. Imported numbers
+are capped at 2147483647 so that numbering can always continue. An open PR takes `head_sha` from its live branch when that
+branch exists, because a stored head that differs would count as a move on the next read and change `updated_at`. The HTTP
+contract is in [api.md](api.md#history-import).
+
+**`create_pr`**
+
+Refuses with `DuplicatePrError` when an open PR already has the same head and base branch. The check and the insert are
+one SQL statement, so two processes cannot both create one.
+
+**`update_pr`**
+
+`state` moves a PR between `open` and `closed`. The current state is read again under the PR lock, so a close that waited
+for a running merge finds the PR merged and is refused. Reopening refuses with `DuplicatePrError`, like `create_pr`.
+
+**`merge_pr`**
+
+After the merge is recorded and its PR lock is released, every other open PR with the same head and base branch is closed
+under its own lock. Holding both locks at once could deadlock two merges of the same pair. The merge has already landed at
+that point, so a duplicate that cannot be closed (its lock stays busy) is reported as a `pr.close_failed` event and does
+not fail the merge.
+
 **`merge_reviewed`**
 
 Land only the checked, reviewed head; never authorizes a production promotion. Refuses with `HeadChanged` when the
 head branch is gone or no longer points at the PR's `head_sha`. The PR is recorded as merged with the head actually
 fetched and merged, even if a concurrent read refreshed the branch tip.
 
+**`set_protection` and `set_protection_with_token`**
+
+`set_protection` is for trusted callers: the CLI, run as the forge's user. Anything that takes requests from the network
+must call `set_protection_with_token`. It returns `WeakeningRefused` (HTTP `403`) and changes nothing when the change
+drops a branch pattern or required check, or turns `reject_co_authored_by` off, without the repo's owner token. Settings
+are read, compared and written in one write transaction, so two processes cannot undo each other's change.
+
+**`set_check` and `list_checks`**
+
+`verify_required_checks` compares the stored SHA with the PR's full head, so both functions first resolve `sha` with
+`resolve_commit_id`. Git prefers a branch or tag named like a short SHA over the commit itself, so an id that resolves to
+a commit not starting with it is refused. `set_check` fails before it writes: `BrowseError::NotFound` (HTTP `404`) for an
+unknown repo or commit, any other error (HTTP `400`) for a malformed SHA or `state`. `list_checks` falls back to the
+stored rows for a full SHA git no longer has, because the head of a merged and deleted branch can be pruned.
+
 **`rotate_owner_token`**
 
 Mint a new owner promotion/hotfix token for `repo` (replacing any previous one) and return it. Only its
 sha256 is stored. Pass the token as `ANVIL_OWNER_TOKEN` or `git push -o anvil-owner-token=...`. On failure the
 previous token stays valid in both the DB and the hook.
+
+## [`crates/core/src/webhook.rs`](../crates/core/src/webhook.rs)
+
+A webhook URL is an argument to `curl`, which supports many protocols and reads a leading `-` as an option.
+`validate_webhook_url` accepts only `http` and `https` URLs with a host. `add_webhook` calls it before storing, and
+`curl_command` calls it again because the database can hold URLs stored before the check existed. Such a subscription is
+skipped without an error. Validation errors do not repeat the URL, which can contain credentials.

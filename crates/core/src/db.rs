@@ -1,6 +1,9 @@
+use crate::import;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, Issue, IssueComment, LineAnchor, PullRequest, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, ImportComment, ImportIssue, ImportPr, ImportRequest,
+    ImportSummary, Issue, IssueComment, LineAnchor, PrState, PullRequest, WebhookSub,
 };
+use crate::service::parse_issue_state;
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -235,7 +238,7 @@ impl AnvilStore {
         p: P,
         f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let rows = stmt.query_map(p, f)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -246,7 +249,11 @@ impl AnvilStore {
         p: P,
         f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>> {
-        Ok(self.conn.query_row(sql, p, f).optional()?)
+        Ok(self.conn.prepare_cached(sql)?.query_row(p, f).optional()?)
+    }
+
+    fn execute_cached<P: rusqlite::Params>(&self, sql: &str, p: P) -> Result<usize> {
+        Ok(self.conn.prepare_cached(sql)?.execute(p)?)
     }
 
     pub(crate) fn get_repo_stats(&self, repo: &str, sha: &str, version: u32) -> Result<Option<(String, i64)>> {
@@ -297,6 +304,13 @@ impl AnvilStore {
         )
     }
 
+    pub(crate) fn with_write_tx<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let out = op()?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     fn next_number(&self, repo: &str) -> Result<u64> {
         let max_n: i64 = self.conn.query_row(
             "SELECT MAX(n) FROM (
@@ -307,7 +321,10 @@ impl AnvilStore {
             params![repo],
             |r| r.get(0),
         )?;
-        Ok(u64::try_from(max_n + 1).unwrap_or(1))
+        let next = max_n
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("{repo} has no issue or PR number left after {max_n}"))?;
+        Ok(u64::try_from(next)?)
     }
 
     pub(crate) fn all_repo_counts(&self) -> Result<HashMap<String, (u64, u64)>> {
@@ -347,21 +364,23 @@ impl AnvilStore {
     }
 
     pub fn create_issue(&self, repo: &str, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
-        let number = self.next_number(repo)?;
-        let now = Self::now_ts();
-        self.conn.execute(
-            "INSERT INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?6, NULL)",
-            params![
-                repo,
-                i64::try_from(number)?,
-                title,
-                body,
-                serde_json::to_string(labels)?,
-                now
-            ],
-        )?;
-        self.get_issue(repo, number)
+        self.with_write_tx(|| {
+            let number = self.next_number(repo)?;
+            let now = Self::now_ts();
+            self.conn.execute(
+                "INSERT INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?6, NULL)",
+                params![
+                    repo,
+                    i64::try_from(number)?,
+                    title,
+                    body,
+                    serde_json::to_string(labels)?,
+                    now
+                ],
+            )?;
+            self.get_issue(repo, number)
+        })
     }
 
     pub fn update_issue(
@@ -373,26 +392,28 @@ impl AnvilStore {
         state: Option<&str>,
         labels: Option<&[String]>,
     ) -> Result<Issue> {
-        let cur = self.get_issue(repo, number)?;
-        let now = Self::now_ts();
-        let new_state = state.map(str::to_lowercase).unwrap_or(cur.state);
-        let new_labels = serde_json::to_string(labels.unwrap_or(&cur.labels))?;
-        let closed_at = (new_state == "closed").then(|| cur.closed_at.unwrap_or(now));
-        self.conn.execute(
-            "UPDATE issues SET title = ?1, body = ?2, state = ?3, labels = ?4, updated_at = ?5, closed_at = ?6
-             WHERE repo = ?7 AND number = ?8",
-            params![
-                title.unwrap_or(&cur.title),
-                body.unwrap_or(&cur.body),
-                new_state,
-                new_labels,
-                now,
-                closed_at,
-                repo,
-                i64::try_from(number)?
-            ],
-        )?;
-        self.get_issue(repo, number)
+        self.with_write_tx(|| {
+            let cur = self.get_issue(repo, number)?;
+            let now = Self::now_ts();
+            let new_state = state.map(str::to_lowercase).unwrap_or(cur.state);
+            let new_labels = serde_json::to_string(labels.unwrap_or(&cur.labels))?;
+            let closed_at = (new_state == "closed").then(|| cur.closed_at.unwrap_or(now));
+            self.conn.execute(
+                "UPDATE issues SET title = ?1, body = ?2, state = ?3, labels = ?4, updated_at = ?5, closed_at = ?6
+                 WHERE repo = ?7 AND number = ?8",
+                params![
+                    title.unwrap_or(&cur.title),
+                    body.unwrap_or(&cur.body),
+                    new_state,
+                    new_labels,
+                    now,
+                    closed_at,
+                    repo,
+                    i64::try_from(number)?
+                ],
+            )?;
+            self.get_issue(repo, number)
+        })
     }
 
     pub fn list_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
@@ -477,6 +498,133 @@ impl AnvilStore {
             .ok_or_else(|| anyhow!("PR {repo} #{number} not found"))
     }
 
+    /// Validate the whole request, then import it in one transaction: either every item is stored or none is.
+    pub fn import_history(&self, repo: &str, req: &ImportRequest) -> Result<ImportSummary> {
+        import::validate(req)?;
+        self.with_write_tx(|| {
+            let mut summary = ImportSummary::default();
+            for item in &req.issues {
+                self.import_one_issue(repo, item, req.skip_existing, &mut summary)?;
+            }
+            for item in &req.prs {
+                self.import_one_pr(repo, item, req.skip_existing, &mut summary)?;
+            }
+            Ok(summary)
+        })
+    }
+
+    fn already_imported(&self, repo: &str, kind: &str, num: i64, skip_existing: bool) -> Result<bool> {
+        let taken_by: Option<String> = self.query_opt(
+            "SELECT kind FROM (
+               SELECT 'issue' AS kind FROM issues WHERE repo = ?1 AND number = ?2
+               UNION ALL
+               SELECT 'PR' AS kind FROM prs WHERE repo = ?1 AND number = ?2
+             ) ORDER BY kind = ?3 DESC LIMIT 1",
+            params![repo, num, kind],
+            |r| r.get(0),
+        )?;
+        let Some(taken_by) = taken_by else {
+            return Ok(false);
+        };
+        let article = if taken_by == "issue" { "an" } else { "a" };
+        anyhow::ensure!(
+            skip_existing && taken_by == kind,
+            "cannot import {kind} {repo} #{num}: {article} {taken_by} already has that number"
+        );
+        Ok(true)
+    }
+
+    fn insert_imported_comments(&self, repo: &str, num: i64, comments: &[ImportComment]) -> Result<usize> {
+        let mut oldest_first: Vec<_> = comments.iter().collect();
+        oldest_first.sort_by_key(|c| c.created_at);
+        for c in oldest_first {
+            self.execute_cached(
+                "INSERT INTO issue_comments (repo, number, author, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![repo, num, &c.author, &c.body, c.created_at],
+            )?;
+        }
+        Ok(comments.len())
+    }
+
+    fn import_one_issue(
+        &self,
+        repo: &str,
+        item: &ImportIssue,
+        skip_existing: bool,
+        summary: &mut ImportSummary,
+    ) -> Result<()> {
+        let num = i64::try_from(item.number)?;
+        if self.already_imported(repo, "issue", num, skip_existing)? {
+            summary.issues_skipped += 1;
+            return Ok(());
+        }
+        let state = parse_issue_state(&item.state)?;
+        let labels_json = serde_json::to_string(&item.labels)?;
+        self.execute_cached(
+            "INSERT INTO issues (repo, number, title, body, state, labels, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                repo,
+                num,
+                &item.title,
+                &item.body,
+                state,
+                labels_json,
+                item.created_at,
+                item.updated_at,
+                item.closed_at
+            ],
+        )?;
+        summary.issues_imported += 1;
+        summary.comments_imported += self.insert_imported_comments(repo, num, &item.comments)?;
+        Ok(())
+    }
+
+    fn import_one_pr(
+        &self,
+        repo: &str,
+        item: &ImportPr,
+        skip_existing: bool,
+        summary: &mut ImportSummary,
+    ) -> Result<()> {
+        let num = i64::try_from(item.number)?;
+        if self.already_imported(repo, "PR", num, skip_existing)? {
+            summary.prs_skipped += 1;
+            return Ok(());
+        }
+        let state = import::parse_pr_state(&item.state)?;
+        let (head, base) = (&item.head_branch, &item.base_branch);
+        if state == "open" && !self.open_prs_between(repo, head, base)?.is_empty() {
+            return Err(self.duplicate_pr_error(repo, head, base)?);
+        }
+        let labels_json = serde_json::to_string(&item.labels)?;
+        self.execute_cached(
+            "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                repo,
+                num,
+                item.issue.map(i64::try_from).transpose()?,
+                head,
+                base,
+                &item.title,
+                &item.body,
+                &item.head_sha,
+                state,
+                labels_json,
+                &item.merge_sha,
+                item.created_at,
+                item.updated_at,
+                item.merged_at,
+                i64::from(item.draft)
+            ],
+        )?;
+        summary.prs_imported += 1;
+        summary.comments_imported += self.insert_imported_comments(repo, num, &item.comments)?;
+        Ok(())
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "PR insert takes all normalized metadata columns directly"
@@ -492,27 +640,55 @@ impl AnvilStore {
         head_sha: &str,
         draft: bool,
     ) -> Result<PullRequest> {
-        let number = self.next_number(repo)?;
-        let now = Self::now_ts();
-        self.conn.execute(
-            "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', '[]', NULL, ?9, ?9, NULL, ?10)",
-            params![
-                repo,
-                i64::try_from(number)?,
-                issue.map(i64::try_from).transpose()?,
-                head_branch,
-                base_branch,
-                title,
-                body,
-                head_sha,
-                now,
-                i64::from(draft)
-            ],
-        )?;
-        self.get_pr(repo, number)
+        self.with_write_tx(|| {
+            let number = self.next_number(repo)?;
+            let now = Self::now_ts();
+            let inserted = self.conn.execute(
+                "INSERT INTO prs (repo, number, issue, head_branch, base_branch, title, body, head_sha, state, labels, merge_sha, created_at, updated_at, merged_at, draft)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', '[]', NULL, ?9, ?9, NULL, ?10
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM prs WHERE repo = ?1 AND head_branch = ?4 AND base_branch = ?5 AND LOWER(state) = 'open')",
+                params![
+                    repo,
+                    i64::try_from(number)?,
+                    issue.map(i64::try_from).transpose()?,
+                    head_branch,
+                    base_branch,
+                    title,
+                    body,
+                    head_sha,
+                    now,
+                    i64::from(draft)
+                ],
+            )?;
+            if inserted == 0 {
+                return Err(self.duplicate_pr_error(repo, head_branch, base_branch)?);
+            }
+            self.get_pr(repo, number)
+        })
     }
 
+    pub(crate) fn open_prs_between(
+        &self,
+        repo: &str,
+        head_branch: &str,
+        base_branch: &str,
+    ) -> Result<Vec<PullRequest>> {
+        let sql = format!(
+            "{PR_SELECT} WHERE repo = ?1 AND head_branch = ?2 AND base_branch = ?3 AND LOWER(state) = 'open' ORDER BY number"
+        );
+        self.query_vec(&sql, params![repo, head_branch, base_branch], row_to_pr)
+    }
+
+    fn duplicate_pr_error(&self, repo: &str, head_branch: &str, base_branch: &str) -> Result<anyhow::Error> {
+        let open = self.open_prs_between(repo, head_branch, base_branch)?;
+        Ok(open.into_iter().next().map_or_else(
+            || anyhow!("another PR from `{head_branch}` into `{base_branch}` in {repo} just closed; try again"),
+            |pr| anyhow::Error::new(crate::service::DuplicatePrError::new(pr)),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "PR update takes each editable column directly")]
     pub(crate) fn update_pr(
         &self,
         repo: &str,
@@ -520,21 +696,45 @@ impl AnvilStore {
         title: Option<&str>,
         body: Option<&str>,
         draft: Option<bool>,
+        state: Option<PrState>,
     ) -> Result<PullRequest> {
         let draft_int = draft.map(i64::from);
         let changed = self.conn.execute(
-            "UPDATE prs SET title = COALESCE(?1, title), body = COALESCE(?2, body), draft = COALESCE(?3, draft), updated_at = ?4
-             WHERE repo = ?5 AND number = ?6 AND LOWER(state) = 'open'",
-            params![title, body, draft_int, Self::now_ts(), repo, i64::try_from(number)?],
+            "UPDATE prs SET title = COALESCE(?1, title), body = COALESCE(?2, body), draft = COALESCE(?3, draft), updated_at = ?4,
+               state = COALESCE(?7, state)
+             WHERE repo = ?5 AND number = ?6 AND (LOWER(state) = 'open' OR (?7 = 'open' AND LOWER(state) = 'closed'
+               AND NOT EXISTS (
+                 SELECT 1 FROM prs AS other WHERE other.repo = prs.repo AND other.head_branch = prs.head_branch
+                   AND other.base_branch = prs.base_branch AND LOWER(other.state) = 'open')))",
+            params![
+                title,
+                body,
+                draft_int,
+                Self::now_ts(),
+                repo,
+                i64::try_from(number)?,
+                state.map(PrState::as_str)
+            ],
         )?;
         if changed == 0 {
             let cur = self.get_pr(repo, number)?;
+            if state == Some(PrState::Open) && cur.state.eq_ignore_ascii_case("closed") {
+                return Err(self.duplicate_pr_error(repo, &cur.head_branch, &cur.base_branch)?);
+            }
             return Err(anyhow!(
                 "PR {repo} #{number} is {}; only open PRs can be edited",
                 cur.state
             ));
         }
         self.get_pr(repo, number)
+    }
+
+    pub(crate) fn close_open_pr(&self, repo: &str, number: u64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE prs SET state = 'closed', updated_at = ?1 WHERE repo = ?2 AND number = ?3 AND LOWER(state) = 'open'",
+            params![Self::now_ts(), repo, i64::try_from(number)?],
+        )?;
+        Ok(changed > 0)
     }
 
     pub(crate) fn update_pr_head_sha(&self, repo: &str, number: u64, old_sha: &str, new_sha: &str) -> Result<bool> {
@@ -905,6 +1105,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numbering_stops_with_an_error_when_no_number_is_left() -> Result<()> {
+        let store = AnvilStore::open_memory()?;
+        store.create_issue("demo", "First", "", &[])?;
+        store.conn.execute("UPDATE issues SET number = ?1", [i64::MAX])?;
+        let err = failed(store.create_issue("demo", "Next", "", &[]))?;
+        assert!(err.to_string().contains("no issue or PR number left"), "{err}");
+        assert_eq!(store.list_issues("demo", false)?.len(), 1);
+        Ok(())
+    }
+
+    const LEGACY_PROTECTION: &str = "CREATE TABLE repo_protection (
+          repo TEXT PRIMARY KEY,
+          protected_branches TEXT NOT NULL,
+          require_checks TEXT NOT NULL DEFAULT '[]',
+          owner_token_hash TEXT,
+          updated_at INTEGER NOT NULL
+    );
+    INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
+    VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);";
+
+    fn failed<T>(result: Result<T>) -> Result<anyhow::Error> {
+        result.err().ok_or_else(|| anyhow!("expected an error"))
+    }
+
+    fn race<T: Send + 'static>(
+        db: &Path,
+        writers: usize,
+        job: impl Fn(usize, &AnvilStore) -> Result<T> + Copy + Send + 'static,
+    ) -> Result<Vec<T>> {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
+        let handles = (0..writers)
+            .map(|writer| {
+                let (store, barrier) = (AnvilStore::open(db)?, std::sync::Arc::clone(&barrier));
+                Ok(std::thread::spawn(move || {
+                    barrier.wait();
+                    job(writer, &store)
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let join = |h: std::thread::JoinHandle<Result<T>>| h.join().map_err(|_| anyhow!("writer thread panicked"))?;
+        handles.into_iter().map(join).collect()
+    }
+
+    #[test]
     fn migrates_legacy_prs_without_draft() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
@@ -936,9 +1180,9 @@ mod tests {
         tx.commit()?;
         let pr = store.get_pr("legacy", 1)?;
         assert!(!pr.draft);
-        let drafted = store.update_pr("legacy", 1, None, None, Some(true))?;
+        let drafted = store.update_pr("legacy", 1, None, None, Some(true), None)?;
         assert!(drafted.draft);
-        let ready = store.update_pr("legacy", 1, None, None, Some(false))?;
+        let ready = store.update_pr("legacy", 1, None, None, Some(false), None)?;
         assert!(!ready.draft);
         Ok(())
     }
@@ -946,17 +1190,7 @@ mod tests {
     #[test]
     fn migrates_legacy_repo_protection_without_reject_co_authored_by() -> Result<()> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE repo_protection (
-               repo TEXT PRIMARY KEY,
-               protected_branches TEXT NOT NULL,
-               require_checks TEXT NOT NULL DEFAULT '[]',
-               owner_token_hash TEXT,
-               updated_at INTEGER NOT NULL
-             );
-             INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
-             VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);",
-        )?;
+        conn.execute_batch(LEGACY_PROTECTION)?;
         let store = AnvilStore::init(conn)?;
         let (prot, _) = store
             .get_protection("legacy")?
@@ -977,10 +1211,7 @@ mod tests {
         let store = AnvilStore::open_memory()?;
         let pr = store.create_pr("demo", None, "feat/1", "staging", "Draft PR", "", "abc123", true)?;
 
-        let draft_err = store
-            .mark_pr_merged("demo", pr.number, "abc123", "deadbeef")
-            .err()
-            .ok_or_else(|| anyhow!("expected draft PR merge to fail"))?;
+        let draft_err = failed(store.mark_pr_merged("demo", pr.number, "abc123", "deadbeef"))?;
         assert!(draft_err.is::<crate::service::DraftMergeError>(), "{draft_err:#}");
         let still_draft = store.get_pr("demo", pr.number)?;
         assert_eq!(still_draft.state, "open");
@@ -988,15 +1219,12 @@ mod tests {
         assert_eq!(still_draft.merge_sha, None);
         assert_eq!(still_draft.merged_at, None);
 
-        store.update_pr("demo", pr.number, None, None, Some(false))?;
-        store.update_pr("demo", pr.number, None, None, Some(true))?;
-        let re_draft_err = store
-            .mark_pr_merged("demo", pr.number, "abc123", "deadbeef")
-            .err()
-            .ok_or_else(|| anyhow!("expected re-drafted PR merge to fail"))?;
+        store.update_pr("demo", pr.number, None, None, Some(false), None)?;
+        store.update_pr("demo", pr.number, None, None, Some(true), None)?;
+        let re_draft_err = failed(store.mark_pr_merged("demo", pr.number, "abc123", "deadbeef"))?;
         assert!(re_draft_err.is::<crate::service::DraftMergeError>(), "{re_draft_err:#}");
 
-        store.update_pr("demo", pr.number, None, None, Some(false))?;
+        store.update_pr("demo", pr.number, None, None, Some(false), None)?;
         assert!(store.update_pr_head_sha("demo", pr.number, "abc123", "later-tip")?);
         let merged = store.mark_pr_merged("demo", pr.number, "abc123", "deadbeef")?;
         assert_eq!(merged.head_sha, "abc123");
@@ -1005,24 +1233,15 @@ mod tests {
         assert_eq!(merged.merge_sha.as_deref(), Some("deadbeef"));
         assert!(merged.merged_at.is_some());
 
-        let again_err = store
-            .mark_pr_merged("demo", pr.number, "abc123", "cafebabe")
-            .err()
-            .ok_or_else(|| anyhow!("expected already-merged PR mark_pr_merged to fail"))?;
+        let again_err = failed(store.mark_pr_merged("demo", pr.number, "abc123", "cafebabe"))?;
         assert!(again_err.to_string().contains("is not open"), "{again_err:#}");
         assert_eq!(store.get_pr("demo", pr.number)?.merge_sha.as_deref(), Some("deadbeef"));
 
-        let edit_err = store
-            .update_pr("demo", pr.number, None, None, Some(true))
-            .err()
-            .ok_or_else(|| anyhow!("expected editing merged PR to fail"))?;
+        let edit_err = failed(store.update_pr("demo", pr.number, None, None, Some(true), None))?;
         assert!(edit_err.to_string().contains("merged"), "{edit_err:#}");
         assert!(!store.get_pr("demo", pr.number)?.draft);
 
-        let missing_err = store
-            .mark_pr_merged("demo", 999, "abc123", "cafebabe")
-            .err()
-            .ok_or_else(|| anyhow!("expected missing PR mark_pr_merged to fail"))?;
+        let missing_err = failed(store.mark_pr_merged("demo", 999, "abc123", "cafebabe"))?;
         assert!(missing_err.to_string().contains("not found"), "{missing_err:#}");
         Ok(())
     }
@@ -1076,18 +1295,9 @@ mod tests {
                created_at INTEGER NOT NULL
              );
              INSERT INTO issue_comments (repo, number, author, body, created_at)
-             VALUES ('demo', 1, 'old', 'hi', 5);
-             CREATE TABLE repo_protection (
-               repo TEXT PRIMARY KEY,
-               protected_branches TEXT NOT NULL,
-               require_checks TEXT NOT NULL DEFAULT '[]',
-               owner_token_hash TEXT,
-               updated_at INTEGER NOT NULL
-             );
-             INSERT INTO repo_protection (repo, protected_branches, require_checks, owner_token_hash, updated_at)
-             VALUES ('legacy', '[\"main\"]', '[\"gatekeeper\"]', NULL, 1234);",
+             VALUES ('demo', 1, 'old', 'hi', 5);",
         )?;
-        Ok(())
+        Ok(conn.execute_batch(LEGACY_PROTECTION)?)
     }
 
     #[test]
@@ -1235,6 +1445,62 @@ mod tests {
         assert!(!is_sqlite_lock_contention(&direct_err));
 
         drop(direct_conn);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_stores_allocate_disjoint_issue_and_pr_numbers() -> Result<()> {
+        const PER_WRITER: usize = 25;
+        let base = temp_db_dir("number-race")?;
+        let db = base.join("anvil.db");
+        let taken = race(&db, 4, |writer, store| {
+            (0..PER_WRITER)
+                .map(|i| {
+                    let name = format!("w{writer}-{i}");
+                    if writer % 2 == 0 {
+                        return Ok(store.create_issue("demo", &name, "", &[])?.number);
+                    }
+                    let pr = store.create_pr("demo", None, &name, "staging", &name, "", "abc123", false)?;
+                    Ok(pr.number)
+                })
+                .collect::<Result<Vec<u64>>>()
+        })?;
+        let mut numbers = taken.concat();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (1..=100).collect::<Vec<u64>>());
+
+        let store = AnvilStore::open(&db)?;
+        assert_eq!(store.list_issues("demo", false)?.len(), 2 * PER_WRITER);
+        assert_eq!(store.list_prs("demo", false)?.len(), 2 * PER_WRITER);
+        drop(store);
+        drop(std::fs::remove_dir_all(&base));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_update_issue_keeps_edits_to_distinct_fields() -> Result<()> {
+        let base = temp_db_dir("update-race")?;
+        let db = base.join("anvil.db");
+        let number = AnvilStore::open(&db)?.create_issue("demo", "0", "0", &[])?.number;
+        race(&db, 2, move |writer, store| {
+            let edits_title = writer == 0;
+            for i in 1..=100 {
+                let text = i.to_string();
+                let (title, body) = if edits_title {
+                    (Some(text.as_str()), None)
+                } else {
+                    (None, Some(text.as_str()))
+                };
+                let before = store.get_issue("demo", number)?;
+                let own = if edits_title { before.title } else { before.body };
+                anyhow::ensure!(own == (i - 1).to_string(), "edit {} was overwritten by {own}", i - 1);
+                store.update_issue("demo", number, title, body, None, None)?;
+            }
+            Ok(())
+        })?;
+        let last = AnvilStore::open(&db)?.get_issue("demo", number)?;
+        assert_eq!((last.title.as_str(), last.body.as_str()), ("100", "100"));
         drop(std::fs::remove_dir_all(&base));
         Ok(())
     }

@@ -46,6 +46,8 @@ flowchart TD
 7. **Promote.** The candidate is a snapshot: one `staging` commit whose `ci.yml` and `nightly.yml` runs are green on
    GitHub. It goes to `main` through a pull request from `promotion/<sha>`, and the owner approves that exact commit
    against the current `main`. Drover prepares the snapshot. `staging` can move on in the meantime.
+   A run that failed only because GitHub had no runner for it is retried by itself, up to four times over about five
+   hours; after that, re-run its failed jobs by hand.
 8. **Release.** GitHub Actions builds the binaries, signs and notarizes the macOS one (not for `staging` prereleases),
    then makes `SHA256SUMS`. `anvil self-update` checks the sums before it swaps the binary. The owner can also tag a
    commit on `main` as a [milestone release](../CONTRIBUTING.md#milestone-releases).

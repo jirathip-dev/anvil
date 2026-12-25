@@ -1,7 +1,6 @@
-use crate::support::{write_script, TempDir};
+use crate::support::{run_script, write_script, TempDir};
 use anyhow::{ensure, Context, Result};
 use std::fs;
-use std::process::Command;
 
 const SCRIPT: &str = include_str!("../../../../scripts/release-sign.sh");
 const WORKFLOW: &str = include_str!("../../../../.github/workflows/release.yml");
@@ -36,19 +35,14 @@ fn sign(name: &str, key: &str, value: &str) -> Result<(bool, String, String)> {
         write_script(&tmp.0.join(tool), FAKE_TOOL)?;
     }
     fs::write(tmp.0.join("log"), "")?;
-    let out = Command::new("sh")
-        .current_dir(&tmp.0)
-        .args(["-c", SCRIPT, "release-sign.sh", "log"])
-        .env("PATH", format!("{}:{}", tmp.0.display(), std::env::var("PATH")?))
-        .env("TMPDIR", &scratch)
-        .envs(SECRETS)
-        .envs([
-            ("FAIL", "no such call"),
-            ("STATUS", "Accepted"),
-            ("SIGNATURE", SIGNATURE),
-        ])
-        .env(key, value)
-        .output()?;
+    let scratch_dir = scratch.to_string_lossy();
+    let fakes = [
+        ("FAIL", "no such call"),
+        ("STATUS", "Accepted"),
+        ("SIGNATURE", SIGNATURE),
+    ];
+    let env = [&SECRETS[..], &fakes, &[("TMPDIR", &*scratch_dir), (key, value)]].concat();
+    let out = run_script(&tmp.0, SCRIPT, &["log"], &env)?;
     let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     let printed = |secret: &str| said.contains(secret);
     ensure!(
