@@ -45,6 +45,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- List branches with one git command for all ahead and behind counts instead of one per branch, so
+  `GET /api/v1/repos/{repo}/branches` no longer takes seconds on a repo with hundreds of branches. The response is the
+  same. Git older than 2.41 still counts branch by branch (#139).
 - Resolve a check's SHA to the full commit, and refuse a check for an unknown repo or commit (`404`), a malformed SHA or a
   `state` other than `pending`, `pass` or `fail` (`400`), over REST and MCP. A short or uppercase SHA, or a state such as
   `success`, was stored but never counted, so the merge reported the check as missing. Checks stored that way before still

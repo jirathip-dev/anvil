@@ -1,3 +1,4 @@
+mod branches;
 mod checks;
 mod fixture;
 mod merge;

@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "tests share one process: set it on the child `Command` instead" },
+    { path = "std::env::remove_var", reason = "tests share one process: use `Command::env_remove` instead" },
+    { path = "std::env::set_current_dir", reason = "tests share one process: use `Command::current_dir` instead" },
+]

@@ -15,6 +15,8 @@ const MAX_STDERR_BYTES: u64 = 16 * 1024;
 pub const DEFAULT_LOG_LIMIT: usize = 50;
 pub const MAX_LOG_LIMIT: usize = 500;
 
+const BRANCH_FORMAT: &str =
+    "--format=%(refname:lstrip=2)%00%(objectname)%00%(contents:subject)%00%(authorname)%00%(committerdate:unix)";
 const BINARY_SNIFF_BYTES: usize = 8000;
 const README_NAMES: &[&str] = &["readme.md", "readme.markdown", "readme", "readme.txt"];
 
@@ -472,15 +474,35 @@ fn count_lines(text: &str) -> u64 {
     u64::try_from(text.lines().count()).unwrap_or(u64::MAX)
 }
 
+fn branch_records(repo: &Repo, default_commit: Option<&str>) -> BrowseResult<String> {
+    if let Some(base) = default_commit {
+        let format = format!("{BRANCH_FORMAT}%00%(ahead-behind:{base})");
+        if let Some(out) = repo.try_bytes(&["for-each-ref", &format, "refs/heads"])? {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    repo.text(&["for-each-ref", BRANCH_FORMAT, "refs/heads"])
+}
+
+fn parse_ahead_behind(counts: &str) -> Option<(u64, u64)> {
+    let (ahead, behind) = counts.split_once(' ')?;
+    Some((ahead.parse().ok()?, behind.parse().ok()?))
+}
+
+fn count_ahead_behind(repo: &Repo, base: &str, head: &str) -> BrowseResult<(u64, u64)> {
+    let range = format!("{base}...{head}");
+    let counts = repo.text(&["rev-list", "--left-right", "--count", "--end-of-options", &range, "--"])?;
+    let mut it = counts.split_whitespace();
+    let behind = parse_u64(it.next().unwrap_or_default());
+    let ahead = parse_u64(it.next().unwrap_or_default());
+    Ok((ahead, behind))
+}
+
 pub fn list_branches(forge_dir: &Path, repo: &str) -> BrowseResult<Vec<Branch>> {
     let repo = Repo::open(forge_dir, repo)?;
     let default_full_ref = repo.default_ref();
     let default_commit = repo.resolve_full_ref_commit(&default_full_ref).ok();
-    let out = repo.text(&[
-        "for-each-ref",
-        "--format=%(refname:lstrip=2)%00%(objectname)%00%(contents:subject)%00%(authorname)%00%(committerdate:unix)",
-        "refs/heads",
-    ])?;
+    let out = branch_records(&repo, default_commit.as_deref())?;
     let mut branches = Vec::new();
     for line in out.lines().filter(|l| !l.is_empty()) {
         let mut f = line.split('\0');
@@ -490,18 +512,12 @@ pub fn list_branches(forge_dir: &Path, repo: &str) -> BrowseResult<Vec<Branch>> 
         let author = f.next().unwrap_or_default().to_string();
         let timestamp = parse_i64(f.next().unwrap_or_default());
         let is_default = default_full_ref.strip_prefix("refs/heads/") == Some(name.as_str());
-        let (behind, ahead) = if is_default {
-            (0, 0)
-        } else if let Some(ref base_sha) = default_commit {
-            let range = format!("{base_sha}...{sha}");
-            let counts = repo.text(&["rev-list", "--left-right", "--count", &range, "--"])?;
-            let mut it = counts.split_whitespace();
-            (
-                parse_u64(it.next().unwrap_or_default()),
-                parse_u64(it.next().unwrap_or_default()),
-            )
-        } else {
-            (0, 0)
+        let (ahead, behind) = match default_commit.as_deref().filter(|_| !is_default) {
+            Some(base) => match f.next().and_then(parse_ahead_behind) {
+                Some(counts) => counts,
+                None => count_ahead_behind(&repo, base, &sha)?,
+            },
+            None => (0, 0),
         };
         branches.push(Branch {
             name,
@@ -874,11 +890,7 @@ pub fn compare(forge_dir: &Path, repo: &str, spec: &str, limit: usize) -> Browse
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let range = format!("{base_sha}...{head_sha}");
-    let counts = repo.text(&["rev-list", "--left-right", "--count", "--end-of-options", &range, "--"])?;
-    let mut it = counts.split_whitespace();
-    let behind_by = parse_u64(it.next().unwrap_or_default());
-    let ahead_by = parse_u64(it.next().unwrap_or_default());
+    let (ahead_by, behind_by) = count_ahead_behind(&repo, &base_sha, &head_sha)?;
 
     let n = format!("--max-count={}", limit.clamp(1, MAX_LOG_LIMIT));
     let excl = format!("^{base_sha}");
