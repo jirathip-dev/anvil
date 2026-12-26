@@ -105,6 +105,7 @@ whitespace, gets a `400` and changes nothing. Filing an issue in a repo that doe
 | `GET` | `/api/v1/repos/{repo}/prs/{n}/diff` | | the unified diff |
 | `POST` | `/api/v1/repos/{repo}/prs/{n}/merge` | `{"allow_main"?}` | the merged PR |
 | `POST` | `/api/v1/repos/{repo}/prs/{n}/merge-reviewed` | `{"expected_head", "actor"?}` | the merged PR at that head |
+| `GET` | `/api/v1/prs/failing` | | open PRs with a failed check, in every repo |
 | `GET` | `/api/v1/repos/{repo}/checks/{sha}` | | check runs for a commit |
 | `POST` | `/api/v1/repos/{repo}/checks/{sha}` | `{"name", "state", "summary"?}` | the check run |
 
@@ -126,6 +127,28 @@ that is not 4 to 64 hex digits gets a `400`. An unknown repo, or an id that is u
 `state` is `pending`, `pass` or `fail`, in any case and stored lowercase. Any other value, such as GitHub's `success`,
 gets a `400`. A refused check stores nothing. Only `pass` satisfies a required check. Posting the same `name` for the
 same commit again replaces it.
+
+`GET /api/v1/prs/failing` lists every open, non-draft PR in any repo that has at least one failed check on its newest
+commit. The newest `updated_at` is first, there is no limit on rows, and the answer is `[]` when there are none:
+
+```json
+[
+  {
+    "repo": "demo",
+    "number": 13,
+    "title": "Parse dates in UTC",
+    "head_branch": "feature/utc",
+    "base_branch": "staging",
+    "head_sha": "<full sha>",
+    "updated_at": 1798209647,
+    "failed_checks": 1
+  }
+]
+```
+
+A failed check is one that `checks.failed` in the repo's stats counts too. Heads are re-read from the branches first, so a
+failure on an older commit does not count; a PR whose branch is deleted keeps its last known head. If the repo or branch of
+an open, non-draft PR cannot be read, the whole request is a `500` with an error that names the repo.
 
 A merge refuses a draft PR with
 `409 Conflict` (`"cannot merge a draft pull request"`), refuses a `main` or `master` base without
@@ -255,6 +278,7 @@ is fixed for a build and reads neither git nor the database.
 | `protection` | `/api/v1/repos/{repo}/protection` |
 | `stats` | `/api/v1/repos/{repo}/stats[/{ref}]` |
 | `raw` | `/api/v1/repos/{repo}/raw/{ref}/{path}` |
+| `failing_prs` | `/api/v1/prs/failing` |
 
 A name that is missing means the server does not have those routes. A server without `features` is older than this list, so
 probe it instead.

@@ -75,6 +75,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `GET /api/v1/prs/failing` lists every open, non-draft PR in any repo with a failed check on its newest commit, newest
+  first, so a client needs one request instead of one per repo and commit. A repo that cannot be read fails the request by
+  name. `features` in `/api/v1/health` lists it as `failing_prs` (#149).
 - Gzip the web UI's files and large JSON answers for clients that accept it, so the first load is quick on a phone: the
   1.8 MB `anvil_web_bg.wasm` is sent as 0.7 MB. Each content is compressed once with the system `gzip` and kept in memory;
   `/git/` answers are unchanged (#141).

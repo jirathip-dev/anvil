@@ -254,7 +254,7 @@ mod tests {
         Ok(())
     }
 
-    const FEATURE_ROUTES: [(&str, &[&str]); 10] = [
+    const FEATURE_ROUTES: [(&str, &[&str]); 11] = [
         ("repos", &["repos"]),
         ("issues", &["repos/demo/issues"]),
         ("prs", &["repos/demo/prs"]),
@@ -276,6 +276,7 @@ mod tests {
         ("protection", &["repos/demo/protection"]),
         ("stats", &["repos/demo/stats", "repos/demo/stats/main"]),
         ("raw", &["repos/demo/raw/main/README.md"]),
+        ("failing_prs", &["prs/failing"]),
     ];
 
     #[tokio::test]
@@ -294,6 +295,36 @@ mod tests {
                 assert_eq!(resp.status(), StatusCode::OK, "{name}: {uri}");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failing_prs_answers_over_http_and_names_an_unreadable_repo() -> Result<()> {
+        let (base, svc, app) = seeded_app("failing-prs")?;
+        let uri = "/api/v1/prs/failing";
+        assert_eq!(get_json(&app, uri).await?, json!([]));
+
+        let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "More", "", false, "test")?;
+        for (name, state) in [("lint", "fail"), ("test", "fail"), ("fmt", "pass"), ("docs", "pending")] {
+            svc.set_check("demo", &pr.head_sha, name, state, "", "test")?;
+        }
+        let want = json!([{
+            "repo": "demo",
+            "number": pr.number,
+            "title": "More",
+            "head_branch": "drover/issue-3",
+            "base_branch": "main",
+            "head_sha": pr.head_sha,
+            "updated_at": pr.updated_at,
+            "failed_checks": 2,
+        }]);
+        assert_eq!(get_json(&app, uri).await?, want);
+
+        std::fs::rename(base.join("forge/demo.git"), base.join("gone.git"))?;
+        let (status, _, body) = get(&app, uri).await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let err: Value = serde_json::from_slice(&body)?;
+        assert!(error_text(&err).contains("repo `demo`"), "{err}");
         Ok(())
     }
 

@@ -1,9 +1,10 @@
 use crate::import;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, ImportComment, ImportIssue, ImportPr, ImportRequest,
-    ImportSummary, Issue, IssueComment, LineAnchor, PrState, PullRequest, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, FailingPr, ForgeEvent, ImportComment, ImportIssue, ImportPr,
+    ImportRequest, ImportSummary, Issue, IssueComment, LineAnchor, PrState, PullRequest, WebhookSub,
 };
 use crate::service::parse_issue_state;
+use crate::stats::FAILED_CHECK_STATES;
 use crate::webhook::hex_encode;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -787,6 +788,34 @@ impl AnvilStore {
                 })
             },
         )
+    }
+
+    pub(crate) fn open_ready_prs(&self) -> Result<Vec<PullRequest>> {
+        let sql = format!("{PR_SELECT} WHERE LOWER(state) = 'open' AND draft = 0 ORDER BY repo, number");
+        self.query_vec(&sql, [], row_to_pr)
+    }
+
+    pub(crate) fn failing_prs(&self) -> Result<Vec<FailingPr>> {
+        let failed = FAILED_CHECK_STATES.map(|_| "?").join(", ");
+        let sql = format!(
+            "SELECT p.repo, p.number, p.title, p.head_branch, p.base_branch, p.head_sha, p.updated_at, COUNT(*)
+             FROM prs AS p JOIN checks AS c ON c.repo = p.repo AND c.sha = p.head_sha
+             WHERE LOWER(p.state) = 'open' AND p.draft = 0 AND c.state IN ({failed})
+             GROUP BY p.repo, p.number
+             ORDER BY p.updated_at DESC, p.repo, p.number"
+        );
+        self.query_vec(&sql, FAILED_CHECK_STATES, |r| {
+            Ok(FailingPr {
+                repo: r.get(0)?,
+                number: r.get(1)?,
+                title: r.get(2)?,
+                head_branch: r.get(3)?,
+                base_branch: r.get(4)?,
+                head_sha: r.get(5)?,
+                updated_at: r.get(6)?,
+                failed_checks: r.get(7)?,
+            })
+        })
     }
 
     pub fn set_check(&self, repo: &str, sha: &str, name: &str, state: &str, summary: &str) -> Result<CheckRun> {

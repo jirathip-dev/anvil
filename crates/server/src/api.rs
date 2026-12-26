@@ -1,7 +1,7 @@
 use anvil_core::browse::BrowseError;
 use anvil_core::model::{
-    BranchProtection, CheckRun, ForgeEvent, ImportIssue, ImportPr, ImportRequest, ImportSummary, Issue, IssueComment,
-    PullRequest, RepoInfo, WebhookSub,
+    BranchProtection, CheckRun, FailingPr, ForgeEvent, ImportIssue, ImportPr, ImportRequest, ImportSummary, Issue,
+    IssueComment, PullRequest, RepoInfo, WebhookSub,
 };
 use anvil_core::protect::{WeakeningRefused, OWNER_TOKEN_HEADER};
 use anvil_core::{AnvilService, DraftMergeError, DuplicatePrError, PrLockBusyError, ProtectionChange};
@@ -61,7 +61,7 @@ impl IntoResponse for ApiError {
 
 type ApiJson<T> = Result<Json<T>, ApiError>;
 
-const FEATURES: [&str; 10] = [
+const FEATURES: [&str; 11] = [
     "repos",
     "issues",
     "prs",
@@ -72,6 +72,7 @@ const FEATURES: [&str; 10] = [
     "protection",
     "stats",
     "raw",
+    "failing_prs",
 ];
 
 pub(crate) fn router(import_limit: usize) -> Router<AppState> {
@@ -99,6 +100,7 @@ pub(crate) fn router(import_limit: usize) -> Router<AppState> {
             .route("/health", get(health))
             .route("/repos", get(repos_list).post(repo_create))
             .nest("/repos/{repo}", repo_routes)
+            .route("/prs/failing", get(prs_failing))
             .route("/webhooks", get(webhooks_list).post(webhook_add))
             .route("/webhooks/{id}", delete(webhook_remove))
             .route("/events", get(events_list))
@@ -421,6 +423,14 @@ async fn prs_list(
     Query(q): Query<OpenFilter>,
 ) -> ApiJson<Vec<PullRequest>> {
     ok_json(st.service.list_prs(&repo, q.open.unwrap_or(true)))
+}
+
+async fn prs_failing(State(st): State<AppState>) -> ApiJson<Vec<FailingPr>> {
+    let failing = blocking(&st, |svc| {
+        svc.failing_prs().map_err(|err| ApiError::internal(format!("{err:#}")))
+    })
+    .await?;
+    Ok(Json(failing))
 }
 
 async fn pr_get(State(st): State<AppState>, Path((repo, n)): Path<(String, u64)>) -> ApiJson<PullRequest> {

@@ -164,6 +164,13 @@ one SQL statement, so two processes cannot both create one.
 `state` moves a PR between `open` and `closed`. The current state is read again under the PR lock, so a close that waited
 for a running merge finds the PR merged and is refused. Reopening refuses with `DuplicatePrError`, like `create_pr`.
 
+**`failing_prs`**
+
+An empty answer means that nothing failed, so a repo that cannot be read fails the whole call with an error that names it.
+`list_prs` keeps the stored head when a branch cannot be read, but here a stale head would hide or invent a failure.
+A missing repo, an unreadable config or `packed-refs`, and a broken branch ref are errors. A deleted branch is not: its PR
+keeps the stored head. The failed states are `FAILED_CHECK_STATES` in `stats.rs`, which `ChecksSummary` counts too.
+
 **`merge_pr`**
 
 After the merge is recorded and its PR lock is released, every other open PR with the same head and base branch is closed
