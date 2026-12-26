@@ -3,6 +3,8 @@ pub mod browse;
 mod comment_tests;
 pub mod db;
 mod diff_lines;
+#[cfg(test)]
+mod failing_prs_tests;
 pub mod git;
 mod import;
 pub mod model;

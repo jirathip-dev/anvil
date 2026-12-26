@@ -101,6 +101,8 @@ pub struct RepoStats {
     pub gatekeeper: GatekeeperBaselines,
 }
 
+pub(crate) const FAILED_CHECK_STATES: [&str; 6] = ["fail", "failure", "error", "cancelled", "canceled", "timed_out"];
+
 /// Overall state and counts of the check runs recorded on the stats commit (read live, never cached).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChecksSummary {
@@ -119,7 +121,7 @@ impl ChecksSummary {
     pub(crate) fn from_runs(runs: Vec<CheckRun>) -> Self {
         let count = |states: &[&str]| len_u64(runs.iter().filter(|r| states.contains(&r.state.as_str())).count());
         let passed = count(&["pass", "success"]);
-        let failed = count(&["fail", "failure", "error", "cancelled", "canceled", "timed_out"]);
+        let failed = count(&FAILED_CHECK_STATES);
         let skipped = count(&["skipped", "neutral"]);
         let total = len_u64(runs.len());
         let pending = total

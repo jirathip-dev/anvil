@@ -1824,6 +1824,39 @@ pub(crate) fn resolve_branch_heads<'a>(
     Ok(resolve_branch_heads_files(&bare, branches, object_format))
 }
 
+pub(crate) fn resolve_branch_heads_strict<'a>(
+    forge_dir: &Path,
+    repo: &str,
+    branches: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<BTreeMap<String, String>> {
+    let bare = bare_path(forge_dir, repo)?;
+    let _ = std::fs::symlink_metadata(bare.join("HEAD")).context("reading HEAD")?;
+    let mut heads = resolve_branch_heads(forge_dir, repo, branches.clone())?;
+    let cfg = read_repo_config(&bare)?;
+    if uses_non_files_ref_storage_with_config(&bare, &cfg) {
+        return Ok(heads);
+    }
+    let object_format = cfg.object_format()?;
+    for branch in branches {
+        if heads.contains_key(branch) || !is_valid_branch_name(branch.as_bytes()) {
+            continue;
+        }
+        let full_ref = format!("refs/heads/{branch}");
+        let found = match follow_loose_ref_chain(&bare, full_ref.as_bytes(), MAX_SYMREF_DEPTH, object_format) {
+            LooseChainOutcome::Oid(oid) => Some(oid),
+            LooseChainOutcome::CheckPacked(target) => find_packed_ref(&bare, &target, object_format)?,
+            LooseChainOutcome::Invalid => bail!("branch `{branch}` is a broken ref"),
+            LooseChainOutcome::Unreadable { err, .. } => {
+                return Err(err).with_context(|| format!("reading branch `{branch}`"));
+            }
+        };
+        if let Some(oid) = found {
+            heads.insert(branch.to_string(), oid);
+        }
+    }
+    Ok(heads)
+}
+
 /// Resolve `refs/heads/{branch}` to its commit SHA (pure Rust on `files` repos; `git show-ref --verify` fallback on non-`files` backends such as `reftable`).
 pub fn branch_head_sha(forge_dir: &Path, repo: &str, branch: &str) -> Result<String> {
     let bare = bare_path(forge_dir, repo)?;

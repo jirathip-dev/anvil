@@ -72,6 +72,19 @@ pub struct PullRequest {
     pub merged_at: Option<i64>,
 }
 
+/// An open, non-draft PR with at least one failed check on its newest commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailingPr {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub head_sha: String,
+    pub updated_at: i64,
+    pub failed_checks: u64,
+}
+
 /// A state an edit can move a PR to. `merged` is missing on purpose: only a merge sets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrState {

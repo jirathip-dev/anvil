@@ -2,14 +2,14 @@ use crate::browse::{BrowseError, BrowseResult};
 use crate::db::AnvilStore;
 use crate::git;
 use crate::model::{
-    AgentKeyInfo, BranchProtection, CheckRun, ForgeEvent, HookReport, Issue, IssueComment, LineAnchor, PrState,
-    PullRequest, RepoInfo, WebhookSub,
+    AgentKeyInfo, BranchProtection, CheckRun, FailingPr, ForgeEvent, HookReport, Issue, IssueComment, LineAnchor,
+    PrState, PullRequest, RepoInfo, WebhookSub,
 };
 use crate::stats::{self, ChecksSummary, RepoStats, StatsReport, STATS_VERSION};
 use crate::{browse, db, diff_lines, import, protect, webhook};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, LazyLock, Mutex};
@@ -471,13 +471,33 @@ impl AnvilService {
             None
         };
         if let Some(heads) = heads {
-            for pr in &mut prs {
-                if let Some(live_sha) = heads.get(&pr.head_branch) {
-                    let _ = self.apply_live_pr_head(pr, live_sha, "anvil")?;
-                }
-            }
+            self.apply_live_pr_heads(&mut prs, &heads)?;
         }
         Ok(prs)
+    }
+
+    fn apply_live_pr_heads(&self, prs: &mut [PullRequest], heads: &BTreeMap<String, String>) -> Result<()> {
+        for pr in prs {
+            if let Some(live_sha) = heads.get(&pr.head_branch) {
+                let _ = self.apply_live_pr_head(pr, live_sha, "anvil")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every open, non-draft PR in any repo with a failed check on its live head, newest `updated_at` first. Fails, naming the repo, when a repo's branches cannot be read.
+    pub fn failing_prs(&self) -> Result<Vec<FailingPr>> {
+        let mut open = self.with_store(|s| s.open_ready_prs())?;
+        for prs in open.chunk_by_mut(|a, b| a.repo == b.repo) {
+            let Some(repo) = prs.first().map(|pr| pr.repo.clone()) else {
+                continue;
+            };
+            let branches = prs.iter().map(|pr| pr.head_branch.as_str());
+            let heads = git::resolve_branch_heads_strict(&self.forge_dir, &repo, branches)
+                .with_context(|| format!("cannot read the open PR branches of repo `{repo}`"))?;
+            self.apply_live_pr_heads(prs, &heads)?;
+        }
+        self.with_store(|s| s.failing_prs())
     }
 
     /// Refresh `head_sha` on every open PR in `repo` (e.g. right after a push) and return the PRs whose head moved. Each moved PR emits `pr.synchronize`.
