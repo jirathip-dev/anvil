@@ -1330,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_open_of_old_db_enables_wal_and_applies_schema_migration_once() -> Result<()> {
+    fn bug_71_concurrent_open_of_old_db_enables_wal_and_applies_schema_migration_once() -> Result<()> {
         let base = temp_db_dir("concurrent-wal-once")?;
         let single_db = base.join("single.db");
         let race_db = base.join("race.db");
@@ -1381,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_while_busy_recovers_from_transient_exclusive_lock() -> Result<()> {
+    fn bug_71_retry_while_busy_recovers_from_transient_exclusive_lock() -> Result<()> {
         let base = temp_db_dir("transient-lock")?;
         let db = base.join("anvil.db");
         create_old_rollback_db(&db)?;
@@ -1479,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_stores_allocate_disjoint_issue_and_pr_numbers() -> Result<()> {
+    fn bug_65_concurrent_stores_allocate_disjoint_issue_and_pr_numbers() -> Result<()> {
         const PER_WRITER: usize = 25;
         let base = temp_db_dir("number-race")?;
         let db = base.join("anvil.db");
@@ -1508,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_update_issue_keeps_edits_to_distinct_fields() -> Result<()> {
+    fn bug_65_concurrent_update_issue_keeps_edits_to_distinct_fields() -> Result<()> {
         let base = temp_db_dir("update-race")?;
         let db = base.join("anvil.db");
         let number = AnvilStore::open(&db)?.create_issue("demo", "0", "0", &[])?.number;

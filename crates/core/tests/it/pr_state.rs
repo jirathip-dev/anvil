@@ -154,7 +154,7 @@ fn a_second_open_pr_for_the_same_branches_is_refused() -> Result<()> {
 }
 
 #[test]
-fn a_merge_closes_only_the_duplicates_of_its_branches() -> Result<()> {
+fn bug_89_a_merge_closes_only_the_duplicates_of_its_branches() -> Result<()> {
     let fx = Fixture::new("pr-merge-duplicates")?;
     let merged = fx.open_pr("feat/1", "staging", "Title")?.number;
     let other_base = fx.open_pr("feat/1", "main", "Title")?.number;

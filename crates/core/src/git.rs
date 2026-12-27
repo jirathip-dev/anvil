@@ -2726,7 +2726,7 @@ mod tests {
     }
 
     #[test]
-    fn leak_scan_allows_bare_prefixes_short_values_and_scanner_regexes() -> Result<()> {
+    fn bug_35_leak_scan_allows_bare_prefixes_short_values_and_scanner_regexes() -> Result<()> {
         let fx = LeakFixture::new("false-positives")?;
         let ghp = concat!("gh", "p_");
         let gh_pat = concat!("github_", "pat_");
@@ -2896,7 +2896,7 @@ mod tests {
     }
 
     #[test]
-    fn mirror_push_never_runs_a_command_from_the_remote() -> Result<()> {
+    fn bug_63_mirror_push_never_runs_a_command_from_the_remote() -> Result<()> {
         let fx = LeakFixture::new("mirror-injection")?;
         fx.commit_file("a.txt", "a\n")?;
         let marker = fx.base.join("marker");
@@ -2920,7 +2920,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_arguments_refuse_options_and_revision_expressions() -> Result<()> {
+    fn bug_63_branch_arguments_refuse_options_and_revision_expressions() -> Result<()> {
         let fx = LeakFixture::new("branch-args")?;
         fx.commit_file("a.txt", "a\n")?;
         let option = "--upload-pack=/srv/exec.sh";
@@ -4071,7 +4071,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_repo_with_multiline_config_lists_and_resolves_branches() -> Result<()> {
+    fn bug_70_sha256_repo_with_multiline_config_lists_and_resolves_branches() -> Result<()> {
         let root = temp_base("sha256-multiline");
         let forge = root.join("forge");
         std::fs::create_dir_all(&forge)?;
@@ -4596,7 +4596,32 @@ mod tests {
     }
 
     #[test]
-    fn merging_and_refusing_a_conflict_use_no_clone_and_no_worktree() -> Result<()> {
+    fn bug_62_listing_repos_and_prs_starts_no_git_process() -> Result<()> {
+        let fx = LeakFixture::new("no-forks")?;
+        let svc = crate::AnvilService::open_memory(fx.forge.clone())?;
+        for branch in ["main", "one", "two"] {
+            fx.commit_file("a.txt", branch)?;
+            let _ = run_git(&["push", "-q", "origin", &format!("HEAD:{branch}")], Some(&fx.work))?;
+        }
+        for (head, base) in [("one", "main"), ("two", "main"), ("one", "two")] {
+            svc.create_pr("demo", None, head, base, "t", "", false, "test")?;
+        }
+        let moved = fx.commit_file("a.txt", "moved")?;
+        let _ = fx.git_bare(&["update-ref", "refs/heads/one", &moved])?;
+        for pack in [false, true] {
+            if pack {
+                let _ = fx.git_bare(&["pack-refs", "--all"])?;
+            }
+            let ((repos, prs), calls) = record_git_calls(|| (svc.list_repos(), svc.list_prs("demo", true)));
+            assert_eq!(repos?.first().map(|repo| repo.branches.len()), Some(3));
+            assert_eq!(prs?.iter().filter(|pr| pr.head_sha == moved).count(), 2);
+            assert_eq!(calls, Vec::<Vec<String>>::new());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bug_105_merging_and_refusing_a_conflict_use_no_clone_and_no_worktree() -> Result<()> {
         let root = temp_base("merge-in-bare");
         let bare = root.join("demo.git");
         let _ = run_git(&["init", "--bare", "-q", &bare.to_string_lossy()], None)?;
@@ -4629,7 +4654,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn test_git_subprocesses_do_not_inherit_host_identity() -> Result<()> {
+    fn bug_76_test_git_subprocesses_do_not_inherit_host_identity() -> Result<()> {
         let root = temp_base("no-host-identity");
         let bare = root.join("demo.git");
         let bare_s = bare.to_string_lossy().into_owned();

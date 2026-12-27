@@ -532,7 +532,7 @@ mod tests {
     const UNCHANGED: (StatusCode, &str) = (StatusCode::NOT_MODIFIED, "");
 
     #[tokio::test]
-    async fn ui_assets_support_etag_conditional_304() -> Result<()> {
+    async fn bug_62_ui_assets_support_etag_conditional_304() -> Result<()> {
         let (_base, _, app) = ui_app("ui-etag")?;
 
         let h = ui_expect(&app, BUNDLE, None, BUNDLE_V1).await?;
@@ -744,7 +744,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rest_pr_create_persists_issue_link() -> Result<()> {
+    async fn bug_1_rest_pr_create_persists_issue_link() -> Result<()> {
         let (_base, svc) = seed_feature_branch("pr", std::time::Duration::from_secs(2))?;
         svc.create_issue("demo", "Add b.txt", "", &[], "test")?;
         let (app, _) = build_router(Arc::clone(&svc));
@@ -916,7 +916,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_pr_update_closes_and_reopens_but_never_a_merged_pr() -> Result<()> {
+    async fn bug_89_mcp_pr_update_closes_and_reopens_but_never_a_merged_pr() -> Result<()> {
         let (_base, svc) = seeded_service("mcp-close")?;
         let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Close me", "", false, "test")?;
         let with_state = |state: Value| json!({ "repo": "demo", "number": pr.number, "state": state });
@@ -1001,7 +1001,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_refuses_mistyped_optional_args_and_changes_nothing() -> Result<()> {
+    async fn bug_67_mcp_refuses_mistyped_optional_args_and_changes_nothing() -> Result<()> {
         let (_base, svc) = seeded_service("mcp-mistyped")?;
         let pr = svc.create_pr("demo", None, "drover/issue-3", "main", "Original", "", false, "test")?;
         let mut cases = vec![
@@ -1038,7 +1038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_ticks_the_stream_only_after_a_successful_write() -> Result<()> {
+    async fn bug_67_mcp_ticks_the_stream_only_after_a_successful_write() -> Result<()> {
         let (base, svc, app) = seeded_app("mcp-ticks")?;
         let mirror = base.join("mirror.git").to_string_lossy().into_owned();
         git(&base, &["init", "--bare", &mirror])?;
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_updates_preserve_explicit_empty_strings() -> Result<()> {
+    async fn bug_67_mcp_updates_preserve_explicit_empty_strings() -> Result<()> {
         let (_base, svc) = seeded_service("mcp-empty-body")?;
         assert_mcp_pr_empty_body_updates(&svc)?;
 
@@ -1149,7 +1149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_writes_refuse_unknown_repos_states_and_blank_titles() -> Result<()> {
+    async fn bug_109_issue_writes_refuse_unknown_repos_states_and_blank_titles() -> Result<()> {
         let (_base, svc) = seeded_service("issue-refused")?;
         let bad = StatusCode::BAD_REQUEST;
         let lost = json!({ "repo": "ghost", "title": "lost" });
@@ -1175,7 +1175,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_short_or_uppercase_sha_check_satisfies_a_required_check() -> Result<()> {
+    async fn bug_83_a_short_or_uppercase_sha_check_satisfies_a_required_check() -> Result<()> {
         for (len, over_mcp) in [(10, false), (10, true), (40, false), (40, true)] {
             let r = Reviewed::seed("check-sha")?;
             let (svc, app, head) = (&r.svc, &r.app, &r.head);
@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_writes_refuse_unknown_repos_commits_and_states_and_store_nothing() -> Result<()> {
+    async fn bug_83_check_writes_refuse_unknown_repos_commits_and_states_and_store_nothing() -> Result<()> {
         let (base, svc, app) = seeded_app("check-refused")?;
         let head = &git(&base.join("work"), &["rev-parse", "HEAD"])?;
         let unknown = &"0".repeat(40);
@@ -1449,7 +1449,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn weakening_protection_over_http_needs_the_owner_token() -> Result<()> {
+    async fn bug_91_weakening_protection_over_http_needs_the_owner_token() -> Result<()> {
         let (base, work, svc, server) = serve_demo("weaken").await?;
         push_change(&work, "base")?;
         svc.set_protection("demo", None, Some(&["ci".into(), "lint".into()]), Some(true), "test")?;
@@ -1586,7 +1586,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webhook_add_refuses_a_non_http_url_with_400_and_stores_nothing() -> Result<()> {
+    async fn bug_66_webhook_add_refuses_a_non_http_url_with_400_and_stores_nothing() -> Result<()> {
         let (_base, _, app) = seeded_app("webhook-url")?;
         for url in ["file:///etc/passwd", "-o/tmp/x", "http://"] {
             let want = (StatusCode::BAD_REQUEST, "invalid webhook url");
@@ -1612,7 +1612,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreign_host_is_refused_everywhere_but_mcp() -> Result<()> {
+    async fn bug_82_foreign_host_is_refused_everywhere_but_mcp() -> Result<()> {
         let (base, svc) = seeded_service("guard-host")?;
         std::fs::write(base.join("index.html"), "ui")?;
         let app = guarded(&svc, Some(&base.to_path_buf()))?;
@@ -1657,7 +1657,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cross_site_writes_are_refused_and_change_nothing() -> Result<()> {
+    async fn bug_82_cross_site_writes_are_refused_and_change_nothing() -> Result<()> {
         let (_base, svc, n) = seed_mergeable_pr("guard-origin", std::time::Duration::from_secs(2))?;
         let app = guarded(&svc, None)?;
         let merge = format!("/api/v1/repos/demo/prs/{n}/merge");
@@ -1718,7 +1718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smart_http_serves_only_the_exact_repo_name() -> Result<()> {
+    async fn bug_107_smart_http_serves_only_the_exact_repo_name() -> Result<()> {
         let (_base, _, app) = seeded_app("git-spelling")?;
         let refs = "info/refs?service=git-receive-pack";
         for (repo, want) in [
@@ -1739,7 +1739,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn smart_http_push_updates_pr_head_and_emits_synchronize() -> Result<()> {
+    async fn bug_2_smart_http_push_updates_pr_head_and_emits_synchronize() -> Result<()> {
         let (_base, work, svc, server) = serve_demo("push").await?;
         push_change(&work, "base")?;
         git(&work, &["checkout", "-q", "-b", "feat/1"])?;
@@ -1782,7 +1782,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn smart_http_clones_and_fetches_many_branches_with_gzip_and_protocol_v2() -> Result<()> {
+    async fn bug_64_smart_http_clones_and_fetches_many_branches_with_gzip_and_protocol_v2() -> Result<()> {
         let (base, work, _svc, server) = serve_demo("many-branches").await?;
         let remote = git(&work, &["remote", "get-url", "origin"])?;
         let forge_repo = base.join("forge/demo.git");

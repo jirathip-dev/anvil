@@ -1,5 +1,7 @@
 pub mod browse;
 #[cfg(test)]
+mod bug_tests;
+#[cfg(test)]
 mod comment_tests;
 pub mod db;
 mod diff_lines;
@@ -267,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_head_sha_follows_direct_push_and_emits_synchronize() -> Result<()> {
+    fn bug_2_pr_head_sha_follows_direct_push_and_emits_synchronize() -> Result<()> {
         let (base, svc) = seed_demo("sync")?;
         let work = base.join("work");
         let first = commit_and_push(&work, "b.txt", "v1\n")?;

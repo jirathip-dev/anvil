@@ -156,3 +156,62 @@ async fn enforce(State(policy): State<Arc<Policy>>, req: Request, next: Next) ->
 pub(crate) fn attach(router: Router, policy: Policy) -> Router {
     router.layer(from_fn_with_state(Arc::new(policy), enforce))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug_82_no_edit_of_an_own_address_is_answered_as_host_or_origin() -> anyhow::Result<()> {
+        let extra = ["forge.example".parse()?, "dev.example:5173".parse()?];
+        let policy = Policy::new("127.0.0.1:7781".parse()?, &extra);
+        let own = [
+            "127.0.0.1:7781",
+            "localhost:7781",
+            "[::1]:7781",
+            "forge.example",
+            "forge.example:7781",
+            "dev.example:5173",
+        ];
+        let edits = [
+            "a",
+            "9",
+            ".",
+            "-",
+            "_",
+            "@",
+            "/",
+            "#",
+            "?",
+            " ",
+            "\t",
+            "%",
+            "a.",
+            ".evil.example",
+            "evil@",
+            "\u{e9}",
+        ];
+        for name in own {
+            assert!(policy.allows(name, &[HTTP_PORT, HTTPS_PORT]), "{name}");
+            assert!(policy.allows(&name.to_uppercase(), &[HTTP_PORT, HTTPS_PORT]), "{name}");
+            let mut foreign = Vec::new();
+            for (at, _) in name.char_indices().chain([(name.len(), ' ')]) {
+                let (head, tail) = name.split_at(at);
+                foreign.extend(edits.map(|edit| format!("{head}{edit}{tail}")));
+                foreign.extend(tail.get(1..).map(|rest| format!("{head}{rest}")));
+            }
+            for text in foreign {
+                assert!(!policy.allows(&text, &[HTTP_PORT, HTTPS_PORT]), "{text:?} as Host");
+                for scheme in ["http", "https"] {
+                    let origin = format!("{scheme}://{text}");
+                    assert!(!policy.allows_origin(&origin), "{origin:?} as Origin");
+                }
+            }
+            for scheme in ["", "null", "ws://", "file://", "HTTP://", "http:/", "//"] {
+                let origin = format!("{scheme}{name}");
+                assert!(!policy.allows_origin(&origin), "{origin:?} as Origin");
+            }
+        }
+        Ok(())
+    }
+}

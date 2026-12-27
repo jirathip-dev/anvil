@@ -180,7 +180,9 @@ fn reconcile_backfills_hooks_and_chains_existing_hooks() -> Result<()> {
     let fx = fixture("backfill")?;
     let (legacy, custom) = (bare_repo(&fx, "legacy")?, bare_repo(&fx, "custom")?);
     let both = bare_repo(&fx, "both")?;
-    let foreign = "#!/bin/sh\nwhile read -r o n r; do echo \"guard saw $r\" >&2; done\nexit 1\n";
+    let foreign =
+        "#!/bin/sh\n: 'the hook of a company guard, longer than the line that marks the hooks anvil manages itself'\n\
+                   while read -r o n r; do echo \"guard saw $r\" >&2; done\nexit 1\n";
     let foreign_hook = custom.join("hooks/pre-receive");
     std::fs::write(&foreign_hook, foreign)?;
     std::fs::write(both.join("hooks/pre-receive"), "#!/bin/sh\n")?;
@@ -208,7 +210,7 @@ fn reconcile_backfills_hooks_and_chains_existing_hooks() -> Result<()> {
 }
 
 #[test]
-fn another_spelling_never_reaches_the_repo_or_its_hook() -> Result<()> {
+fn bug_107_another_spelling_never_reaches_the_repo_or_its_hook() -> Result<()> {
     let fx = fixture("spelling")?;
     let (branches, checks) = (["release/*".to_string()], ["ci".to_string()]);
     fx.svc
@@ -220,7 +222,9 @@ fn another_spelling_never_reaches_the_repo_or_its_hook() -> Result<()> {
         .svc
         .create_pr("demo", None, "feat/1", "staging", "t", "", false, "test")?;
 
-    for other in ["DEMO", "Demo"] {
+    for mask in 1..16_u32 {
+        let upper = |(i, c): (usize, char)| if mask >> i & 1 == 1 { c.to_ascii_uppercase() } else { c };
+        let other = &"demo".chars().enumerate().map(upper).collect::<String>();
         let refused = fx.svc.create_repo(other, "main", "test");
         assert!(refused.is_err_and(|e| e.to_string().contains("`demo.git` already exists")));
         assert!(!fx.svc.repo_exists(other));
@@ -458,7 +462,7 @@ fn raw_receive_pack(bare: &Path, old: &str, new: &str, refname: &str) -> Result<
 }
 
 #[test]
-fn case_variants_of_protected_branches_are_refused_loose_and_packed() -> Result<()> {
+fn bug_106_case_variants_of_protected_branches_are_refused_loose_and_packed() -> Result<()> {
     let (fx, bare, main) = seeded_main("case")?;
     let staging = remote_sha(&fx, "staging")?;
     let token = fx.svc.rotate_owner_token("demo", "test")?;
@@ -493,7 +497,7 @@ fn case_variants_of_protected_branches_are_refused_loose_and_packed() -> Result<
 }
 
 #[test]
-fn raw_updates_and_deletes_of_case_variants_are_refused_loose_and_packed() -> Result<()> {
+fn bug_106_raw_updates_and_deletes_of_case_variants_are_refused_loose_and_packed() -> Result<()> {
     let (fx, bare, main) = seeded_main("raw")?;
     let feat = remote_sha(&fx, "feat/1")?;
     for packed in [false, true] {
