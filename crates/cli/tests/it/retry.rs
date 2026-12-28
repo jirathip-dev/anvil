@@ -77,7 +77,7 @@ fn verdict(attempt: u32, env: &[(&str, &str)]) -> Result<String> {
 }
 
 #[test]
-fn only_a_run_lost_to_capacity_is_retried() -> Result<()> {
+fn bug_110_only_a_run_lost_to_capacity_is_retried() -> Result<()> {
     for (jobs, want) in [
         (vec![LOST], "retry"),
         (vec![LOST, PASSED, SKIPPED, LOST], "retry"),
@@ -117,7 +117,7 @@ fn cancelled_and_pull_request_runs_and_old_ci_commits_are_not_retried() -> Resul
 }
 
 #[test]
-fn retries_are_spaced_out_and_capped() -> Result<()> {
+fn bug_110_retries_are_spaced_out_and_capped() -> Result<()> {
     let (said, log) = retry("watch", 1, &[])?;
     assert_eq!(waits(&log), ["900", "60", "1800", "3600"], "{said}");
     assert_eq!(log.matches("runs/7/rerun-failed-jobs\n").count(), 3, "{said}");

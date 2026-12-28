@@ -447,4 +447,139 @@ mod tests {
         }
         Ok(())
     }
+
+    fn subsets(names: &[&str]) -> Vec<Vec<String>> {
+        names.iter().fold(vec![Vec::new()], |all, name| {
+            all.iter()
+                .flat_map(|set| [set.clone(), [set.as_slice(), &[(*name).to_string()]].concat()])
+                .collect()
+        })
+    }
+
+    #[test]
+    fn bug_91_every_weakening_and_only_a_weakening_needs_the_owner_token() {
+        let mut all = Vec::new();
+        for protected_branches in subsets(&["main", "staging", "release/*"]) {
+            for require_checks in subsets(&["ci", "CI"]) {
+                all.extend([false, true].map(|reject_co_authored_by| BranchProtection {
+                    repo: String::new(),
+                    protected_branches: protected_branches.clone(),
+                    require_checks: require_checks.clone(),
+                    reject_co_authored_by,
+                    owner_token_set: false,
+                    updated_at: None,
+                }));
+            }
+        }
+        let hash = sha256_hex("token");
+        for (why, hint) in [
+            (WeakeningRefused::NoOwnerToken, "run `anvil repos protect`"),
+            (
+                WeakeningRefused::MissingToken,
+                "send the repo's owner token in the `X-Anvil-Owner-Token` header",
+            ),
+            (WeakeningRefused::WrongToken, "is not the repo's owner token"),
+        ] {
+            assert!(why.to_string().contains(hint), "{why}");
+        }
+        for (prev, next) in all.iter().flat_map(|prev| all.iter().map(move |next| (prev, next))) {
+            let mut next = next.clone();
+            next.protected_branches
+                .iter_mut()
+                .for_each(|b| b.make_ascii_uppercase());
+            let keeps = |old: &[String], new: &[String]| old.iter().all(|o| new.contains(o));
+            let safe = prev
+                .protected_branches
+                .iter()
+                .all(|b| next.protected_branches.contains(&b.to_uppercase()))
+                && keeps(&prev.require_checks, &next.require_checks)
+                && prev.reject_co_authored_by <= next.reject_co_authored_by;
+            let try_with = |hash: Option<&str>, token| authorize_change(prev, &next, hash, token);
+            let refused = |why| if safe { Ok(()) } else { Err(why) };
+            for (hash, token, want) in [
+                (None, None, refused(WeakeningRefused::NoOwnerToken)),
+                (None, Some("token"), refused(WeakeningRefused::NoOwnerToken)),
+                (Some(hash.as_str()), None, refused(WeakeningRefused::MissingToken)),
+                (Some(&hash), Some("wrong"), refused(WeakeningRefused::WrongToken)),
+                (Some(&hash), Some(""), refused(WeakeningRefused::WrongToken)),
+                (Some(&hash[..63]), Some("token"), refused(WeakeningRefused::WrongToken)),
+                (Some(&hash), Some("token"), Ok(())),
+            ] {
+                assert_eq!(try_with(hash, token), want, "{prev:?} -> {next:?} with {token:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bug_106_the_hook_folds_every_spelling_of_a_protected_branch_onto_it() -> Result<()> {
+        let mut spellings = Vec::new();
+        for name in DEFAULT_PROTECTED {
+            for mask in 0..1_u32 << name.len() {
+                let upper = |(i, c): (usize, char)| if mask >> i & 1 == 1 { c.to_ascii_uppercase() } else { c };
+                spellings.push(name.chars().enumerate().map(upper).collect::<String>());
+            }
+            for (from, to) in ASCII_FOLDS {
+                let places = (0..=name.len()).filter(|at| name[*at..].starts_with(to));
+                spellings.extend(places.map(|at| format!("{}{from}{}", &name[..at], &name[at + to.len()..])));
+            }
+        }
+        let others = ["mai", "main2", "xmain", "main/x", "feat/main", "stagin", "m\u{e4}in"].map(String::from);
+        let protected: Vec<String> = DEFAULT_PROTECTED.iter().map(|name| (*name).to_string()).collect();
+        let script = format!(
+            "{}\n{}\nfold | while read -r b; do if is_protected \"$b\"; then echo yes; else echo no; fi; done",
+            render_fold(),
+            render_is_protected(&protected)
+        );
+        let input = [spellings.as_slice(), &others].concat().join("\n") + "\n";
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        std::io::Write::write_all(&mut child.stdin.take().context("sh stdin")?, input.as_bytes())?;
+        let out = String::from_utf8(child.wait_with_output()?.stdout)?;
+        let verdicts: Vec<&str> = out.lines().collect();
+        assert_eq!(verdicts.len(), spellings.len() + others.len());
+        for (name, verdict) in spellings.iter().chain(&others).zip(verdicts) {
+            assert_eq!(verdict == "yes", spellings.contains(name), "{name:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn patterns_and_check_names_take_only_safe_characters_up_to_200_bytes() {
+        for c in (0..0x180).filter_map(char::from_u32) {
+            let safe = c.is_ascii_alphanumeric() || "-_./*".contains(c);
+            assert_eq!(validate_branch_pattern(&format!("a{c}")).is_ok(), safe, "{c:?}");
+            assert_eq!(
+                validate_branch_pattern(&c.to_string()).is_ok(),
+                safe && c != '-',
+                "{c:?}"
+            );
+            assert_eq!(validate_check_name(&format!("a{c}")).is_ok(), !c.is_control(), "{c:?}");
+        }
+        for (len, ok) in [
+            (0, false),
+            (1, true),
+            (199, true),
+            (200, true),
+            (201, false),
+            (400, false),
+        ] {
+            assert_eq!(validate_branch_pattern(&"a".repeat(len)).is_ok(), ok, "{len}");
+            assert_eq!(validate_check_name(&"a".repeat(len)).is_ok(), ok, "{len}");
+        }
+        assert!(validate_check_name(" \u{a0} ").is_err());
+    }
+
+    #[test]
+    fn hashes_match_only_when_every_byte_does_even_if_the_differences_cancel_out() {
+        let texts = (0..3).fold(vec![String::new()], |all, _| {
+            let longer = all.iter().flat_map(|t| ["0", "1", "2", "3"].map(|c| format!("{t}{c}")));
+            all.iter().cloned().chain(longer).collect()
+        });
+        for (a, b) in texts.iter().flat_map(|a| texts.iter().map(move |b| (a, b))) {
+            assert_eq!(same_hash(a, b), a == b, "{a:?} {b:?}");
+        }
+    }
 }

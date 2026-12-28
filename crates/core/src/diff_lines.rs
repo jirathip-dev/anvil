@@ -191,4 +191,43 @@ diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"
             assert!(!diff_shows(DIFF, &at(path, line, side)), "{path}:{line} {side}");
         }
     }
+
+    #[test]
+    fn every_short_hunk_shows_exactly_the_lines_git_numbers_on_each_side() {
+        let hunks = (0..5).scan(vec![String::new()], |hunks, _| {
+            *hunks = hunks
+                .iter()
+                .flat_map(|h| [' ', '-', '+', '\\'].map(|kind| format!("{h}{kind}")))
+                .collect();
+            Some(hunks.clone())
+        });
+        for hunk in hunks.flatten().filter(|h| !h.ends_with('\\')) {
+            let (mut old, mut new) = (3..3, 7..7);
+            for kind in hunk.chars() {
+                if matches!(kind, ' ' | '-') {
+                    old.end += 1;
+                }
+                if matches!(kind, ' ' | '+') {
+                    new.end += 1;
+                }
+            }
+            let lines: String = hunk.chars().map(|kind| format!("{kind}@@ -1 +1 @@\n")).collect();
+            let diff = format!(
+                "--- a/x\n+++ b/x\n@@ -3,{} +7,{} @@\n{lines}--- a/y\n+++ b/y\n@@ -20 +20 @@\n-y\n+y\n",
+                old.end - old.start,
+                new.end - new.start
+            );
+            for line in 0..25_u64 {
+                let shown = |path, side| diff_shows(&diff, &at(path, line, side));
+                let want = (old.contains(&line), new.contains(&line), line == 20, line == 20);
+                let got = (
+                    shown("x", "old"),
+                    shown("x", "new"),
+                    shown("y", "old"),
+                    shown("y", "new"),
+                );
+                assert_eq!(got, want, "{hunk:?} line {line}");
+            }
+        }
+    }
 }

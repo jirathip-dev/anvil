@@ -41,7 +41,7 @@ impl Swapped {
 }
 
 #[test]
-fn only_branches_and_tags_can_be_pushed_and_other_refs_only_deleted() -> Result<()> {
+fn bug_108_only_branches_and_tags_can_be_pushed_and_other_refs_only_deleted() -> Result<()> {
     let s = Swapped::new("replace-push")?;
     let work = &s.fx.work;
     let replace = format!("refs/replace/{}", s.real);
@@ -75,7 +75,7 @@ fn only_branches_and_tags_can_be_pushed_and_other_refs_only_deleted() -> Result<
 }
 
 #[test]
-fn a_stored_replace_ref_does_not_change_what_review_and_browse_show() -> Result<()> {
+fn bug_108_a_stored_replace_ref_does_not_change_what_review_and_browse_show() -> Result<()> {
     let s = Swapped::new("replace-read")?;
     s.plant()?;
     let forge = &s.fx.forge;
@@ -94,7 +94,7 @@ fn a_stored_replace_ref_does_not_change_what_review_and_browse_show() -> Result<
 }
 
 #[test]
-fn a_stored_replace_ref_cannot_get_a_secret_past_the_mirror_scan() -> Result<()> {
+fn bug_108_a_stored_replace_ref_cannot_get_a_secret_past_the_mirror_scan() -> Result<()> {
     let s = Swapped::new("replace-mirror")?;
     s.plant()?;
     let remote = s.fx.base.join("remote.git");

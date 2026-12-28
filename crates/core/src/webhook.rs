@@ -128,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn curl_gets_only_http_protocols_and_the_url_after_the_options() -> Result<()> {
+    fn bug_66_curl_gets_only_http_protocols_and_the_url_after_the_options() -> Result<()> {
         let cmd = curl_command("https://example.com/hook", "push", Some("sha256=ab"))?;
         let args: Vec<_> = cmd.get_args().filter_map(|a| a.to_str()).collect();
         let tail = "--proto =http,https --proto-redir =http,https --data-binary @- -- https://example.com/hook";

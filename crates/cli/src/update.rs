@@ -895,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ui_tarball_with_a_leading_dist_dir_is_unpacked_without_it() -> Result<()> {
+    fn bug_14_a_ui_tarball_with_a_leading_dist_dir_is_unpacked_without_it() -> Result<()> {
         let files = [("dist/index.html", "new"), ("dist/@/app.js", "js")];
         let (dir, ui, p, fake) = live_ui("uidist", "build-66a4faf", &files)?;
         let out = pass(&fake, &p)?;
@@ -907,6 +907,35 @@ mod tests {
         assert!(!ui.join("dist").exists());
         assert_eq!(fs::read_to_string(ui.join(UI_MARKER))?.trim(), "build-66a4faf");
         assert!(!dir.join("dist.new").exists() && !dir.join("dist.new.unpack").exists());
+        remove(&dir)
+    }
+
+    #[test]
+    fn bug_14_the_ui_root_is_found_in_every_layout_of_index_dist_and_extra_files() -> Result<()> {
+        let dir = temp("uilayouts")?;
+        for layout in 0..16_u32 {
+            let has = |bit: u32| layout >> bit & 1 == 1;
+            let unpack = dir.join(layout.to_string());
+            fs::create_dir_all(&unpack)?;
+            if has(0) {
+                fs::write(unpack.join("index.html"), "x")?;
+            }
+            if has(1) {
+                fs::create_dir_all(unpack.join("dist/@"))?;
+            }
+            if has(1) && has(2) {
+                fs::write(unpack.join("dist/index.html"), "x")?;
+            }
+            if has(3) {
+                fs::write(unpack.join("extra.txt"), "x")?;
+            }
+            let want = if has(0) {
+                Some(unpack.clone())
+            } else {
+                (has(1) && has(2) && !has(3)).then(|| unpack.join("dist"))
+            };
+            assert_eq!(ui_root(&unpack)?, want, "layout {layout:04b}");
+        }
         remove(&dir)
     }
 }

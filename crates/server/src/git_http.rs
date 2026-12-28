@@ -144,7 +144,7 @@ mod tests {
     use tokio::process::Command;
 
     #[tokio::test]
-    async fn output_is_drained_while_a_large_input_is_written() -> anyhow::Result<()> {
+    async fn bug_64_output_is_drained_while_a_large_input_is_written() -> anyhow::Result<()> {
         let input = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
         let run = output_with_input(Command::new("cat"), input.clone());
         let output = tokio::time::timeout(Duration::from_secs(30), run).await??;

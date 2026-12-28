@@ -205,7 +205,7 @@ fn merge_branch_tells_a_hook_rejection_from_a_base_moved_at_receive_time() -> Re
 
 #[cfg(unix)]
 #[test]
-fn merge_branch_keeps_a_base_deleted_or_moved_before_the_push() -> Result<()> {
+fn bug_105_merge_branch_keeps_a_base_deleted_or_moved_before_the_push() -> Result<()> {
     for change in ["-d refs/heads/staging", "refs/heads/staging refs/heads/feat/1"] {
         let fx = fixture("base-race")?;
         let wrapper = fx.base.join("change-then-receive");
@@ -963,7 +963,7 @@ fn promote_err(fx: &Fixture, head: &str) -> Result<String> {
 }
 
 #[test]
-fn squashed_promotions_do_not_block_the_next_snapshots() -> Result<()> {
+fn bug_100_squashed_promotions_do_not_block_the_next_snapshots() -> Result<()> {
     for (content, conflicts) in [("v3", true), ("base", false)] {
         let fx = fixture(&format!("squashed-{conflicts}"))?;
         release(&fx, &["v1", "v2"])?;
@@ -982,7 +982,7 @@ fn squashed_promotions_do_not_block_the_next_snapshots() -> Result<()> {
 }
 
 #[test]
-fn main_only_change_is_refused_by_name_until_staging_merges_it() -> Result<()> {
+fn bug_100_main_only_change_is_refused_by_name_until_staging_merges_it() -> Result<()> {
     let fx = fixture("main-only")?;
     release(&fx, &["v1"])?;
     advance(&fx, "main", "hotfix.txt", "urgent hotfix")?;
